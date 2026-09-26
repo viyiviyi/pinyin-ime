@@ -319,6 +319,51 @@ public class PinyinImeAndroidTest {
         assertEquals("lu|xygwqf", service.composingViewTextForTest());
     }
 
+    /**
+     * 补全拼音之后候选必须跟着重算，不能还摆着补全前那一批。
+     *
+     * 用户报的正是这件事："修改拼音是有了，但候选没更新"。所以这里不只看
+     * 「落」在不在（补全前后它都在候选里，第 55 名也在 250 个之内），
+     * 而是直接比**整个候选列表是不是变了**。
+     *
+     * 滚动那一环（OnScrollChangedListener）在 Robolectric 里触发不了 ——
+     * View 没有真正 layout，scrollTo 滚不动，所以直接调 enterEditModeForTest()
+     * 走它触发的同一段逻辑。
+     */
+    @Test
+    public void 补全拼音之后候选要跟着重算() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue("引擎加载超时", waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        assertNull(service.loadErrorForTest());
+
+        for (char c : "lxygwqf".toCharArray()) {
+            service.onLetter(c);
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        List<String> before = service.visibleCandidatesForTest();
+        assertFalse("补全前也该有候选", before.isEmpty());
+        int rankBefore = before.indexOf("落");
+        assertTrue("前提：「落」在补全前该排在很后面，实际第 " + (rankBefore + 1), rankBefore > 30);
+
+        service.enterEditModeForTest();          // 等价于用户滑了一下候选栏
+        service.onLetter('u');
+        service.onLetter('o');
+        shadowOf(Looper.getMainLooper()).idle();
+
+        assertEquals("luoxygwqf", service.composingForTest());
+        List<String> after = service.visibleCandidatesForTest();
+        assertFalse("候选列表必须跟着新拼音重算，不能还是补全前那一批"
+                        + "\n补全前前 5 个：" + before.subList(0, Math.min(5, before.size()))
+                        + "\n补全后前 5 个：" + after.subList(0, Math.min(5, after.size())),
+                after.equals(before));
+
+        int rankAfter = after.indexOf("落");
+        assertTrue("「落」该从第 " + (rankBefore + 1) + " 名前移到前面，实际第 "
+                + (rankAfter + 1), rankAfter >= 0 && rankAfter < rankBefore);
+    }
+
     @Test
     public void 拼音打完再按键会接着算候选() throws Exception {
         PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();

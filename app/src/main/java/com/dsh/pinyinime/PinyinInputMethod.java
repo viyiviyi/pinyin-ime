@@ -650,7 +650,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         candidateBar.removeAllViews();
         // 候选重算之后要把横向滚动退回开头。用户刚选掉一个词，接下来这一屏是
         // 全新的候选，停在上一轮的滚动位置上没有意义，还会让人以为前面没词了。
-        if (candidateScroll != null) {
+        //
+        // 但**正在补全拼音的时候不能退**：用户是滑到一半发现"这段拼音不对"才进
+        // 编辑模式的，每敲一个字母就把他弹回开头，等于每敲一下都要重新滑一遍。
+        if (candidateScroll != null && editCursor < 0) {
             candidateScroll.scrollTo(0, 0);
         }
         // 面板打开的时候，候选栏让给"回键盘"那个图标
