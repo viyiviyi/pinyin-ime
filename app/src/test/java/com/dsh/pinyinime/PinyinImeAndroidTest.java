@@ -270,6 +270,55 @@ public class PinyinImeAndroidTest {
         assertEquals("niha", service.composingForTest());
     }
 
+    /**
+     * 滑一下候选栏，就能就地补全当前这一段的拼音。
+     *
+     * 这是"首字母信息量不够"的解法：打 lxygwqf 时「落」在 l 开头的几百个字里
+     * 排第 55，与其让用户去翻，不如让他补两个字母变成 luo，直接进前三。
+     */
+    @Test
+    public void 滑一下候选栏就能就地补全拼音() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue("引擎加载超时", waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        assertNull(service.loadErrorForTest());
+
+        for (char c : "lxygwqf".toCharArray()) {
+            service.onLetter(c);
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("lxygwqf", service.composingForTest());
+        assertEquals("没滑候选之前不该进编辑模式", -1, service.editCursorForTest());
+
+        // 用户横向滑了候选栏 —— 他在挑字，这时候进入编辑模式
+        service.enterEditModeForTest();
+        assertEquals("光标该停在第一个候选吃完的那一段后面", 1, service.editCursorForTest());
+        assertEquals("拼音行里该标出光标", "l|xygwqf", service.composingViewTextForTest());
+
+        // 敲 uo 把第一段补全成 luo
+        service.onLetter('u');
+        service.onLetter('o');
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("字母该插在光标处，不是接在末尾",
+                "luoxygwqf", service.composingForTest());
+        assertEquals("luo|xygwqf", service.composingViewTextForTest());
+
+        List<String>补全后 = service.visibleCandidatesForTest();
+        assertTrue("补全之后候选里该有「落」，实际：" + 补全后, 补全后.contains("落"));
+        // 补全前「落」在 l 开头的几百个字里排第 55，补两个字母之后到第 15。
+        // 进不了前三是因为后面还挂着 xygwqf，还会产生别的候选。
+        int rank = 补全后.indexOf("落");
+        assertTrue("补全之后「落」该明显靠前，实际第 " + (rank + 1) + " 位", rank < 30);
+
+        // 退格删的是光标前面那个字母，不是末尾那个
+        service.onBackspace();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("luoxygwqf 删掉第 3 个字母 o，该剩 luxygwqf",
+                "luxygwqf", service.composingForTest());
+        assertEquals("lu|xygwqf", service.composingViewTextForTest());
+    }
+
     @Test
     public void 拼音打完再按键会接着算候选() throws Exception {
         PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();

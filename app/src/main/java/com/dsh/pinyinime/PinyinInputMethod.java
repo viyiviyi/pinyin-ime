@@ -175,6 +175,18 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private boolean selectMode;
 
     private String composing = "";
+    /**
+     * 拼音的编辑光标位置；-1 表示"没在编辑，新字母接在末尾"。
+     *
+     * 用户打 `lxygwqf` 想拼「落霞与孤鹜齐飞」，而「落」在 l 开头的几百个字里
+     * 排第 55 —— 一个首字母的信息量根本不够定位中低频字。与其让用户去几百个
+     * 候选里翻，不如让他就地补全：**开始横向滑候选**（说明他在挑字）时，把光标
+     * 移到当前这一段（第一个候选吃掉的那几个字母）后面，再敲的字母就插在这里。
+     * 于是 `lxygwqf` + 敲 `uo` 变成 `luoxygwqf`，「落」从第 55 名升到第 15 名。
+     *
+     * 选完一个字之后光标复位，因为他要处理的已经是下一段了。
+     */
+    private int editCursor = -1;
     private boolean english;
     private List<ImeEngine.Candidate> currentCandidates = Collections.emptyList();
     /** 联想开关。默认开着 —— 一个中文输入法上屏之后不接着猜下一个词是说不过去的。 */
@@ -237,6 +249,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         scroll.addView(candidateBar, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         candidateScroll = scroll;
+
+        // 用户开始横向滑候选 = 他在挑字，这时候进入"补全当前这一段"的编辑模式。
+        // 用 ViewTreeObserver 而不是 setOnScrollChangeListener：后者要 API 23，
+        // 而这个输入法 minSdk 是 21。
+        scroll.getViewTreeObserver().addOnScrollChangedListener(() -> {
+            if (scroll.getScrollX() > 0) {
+                enterEditModeAtCurrentSegment();
+            }
+        });
 
         // 工具按钮单独一排，不放进上面那个滚动区里。
         // 放一起的话，联想词一多就把它们顶到屏幕外，用户想找设置得先滑一段。
@@ -588,11 +609,38 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         if (composing.isEmpty()) {
+            editCursor = -1;
             composingView.setVisibility(View.GONE);
         } else {
             composingView.setVisibility(View.VISIBLE);
-            composingView.setText(composing);
+            composingView.setText(markedComposing());
         }
+    }
+
+    /**
+     * 拼音串的显示形式：编辑光标处插一根竖线。
+     *
+     * 没进编辑模式时（editCursor 为 -1）显示的就是原来的拼音串，和以前一样。
+     */
+    private String markedComposing() {
+        if (editCursor < 0 || editCursor > composing.length()) {
+            return composing;
+        }
+        return composing.substring(0, editCursor) + "|" + composing.substring(editCursor);
+    }
+
+    /**
+     * 进入"补全当前这一段"的编辑模式：光标停在第一个候选吃掉的那几个字母后面。
+     *
+     * 取第一个候选的 consumed 是因为那正是"目前能确认的这一段" —— 打 lxygwqf 时
+     * 第一个候选是「了」（吃掉 l），光标就落在 l 后面，再敲 uo 就成了 luo。
+     */
+    private void enterEditModeAtCurrentSegment() {
+        if (editCursor >= 0 || currentCandidates.isEmpty() || composing.isEmpty()) {
+            return;
+        }
+        editCursor = Math.min(Math.max(currentCandidates.get(0).consumed, 0), composing.length());
+        refreshComposing();
     }
 
     private void refreshCandidates() {
@@ -1392,7 +1440,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (composing.isEmpty()) {
             syncPackage();
         }
-        composing = composing + Character.toLowerCase(c);
+        char lower = Character.toLowerCase(c);
+        // 编辑模式下标在光标处，否则接在末尾
+        int at = (editCursor >= 0 && editCursor <= composing.length())
+                ? editCursor : composing.length();
+        composing = composing.substring(0, at) + lower + composing.substring(at);
+        if (editCursor >= 0) {
+            editCursor = at + 1;
+        }
         refreshComposing();
         refreshCandidates();
     }
@@ -1409,7 +1464,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 删拼音串里的字母根本不碰输入框，所以不能因为拿不到 InputConnection
         // 就把这一步也挡掉 —— 那样用户会发现自己退格退不动拼音
         if (!composing.isEmpty()) {
-            composing = composing.substring(0, composing.length() - 1);
+            // 编辑模式删光标前面那个字母，否则删末尾
+            if (editCursor > 0 && editCursor <= composing.length()) {
+                composing = composing.substring(0, editCursor - 1) + composing.substring(editCursor);
+                editCursor--;
+                if (editCursor <= 0) {
+                    editCursor = -1;   // 退到开头就当退出编辑模式
+                }
+            } else {
+                composing = composing.substring(0, composing.length() - 1);
+            }
             refreshComposing();
             refreshCandidates();
             return;
@@ -1681,6 +1745,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
         // 剩下没被吃掉的字母要留在输入框里接着拼，而不是跟着一起清空
         composing = normalized.substring(consumed);
+        // 这一个字已经选完了，接下来要处理的是下一段 —— 光标复位
+        editCursor = -1;
         refreshComposing();
         refreshCandidates();
         syncPrecedingText();
@@ -1741,6 +1807,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 当前正在拼的拼音串。 */
     String composingForTest() {
         return composing;
+    }
+
+    /** 测试用：模拟"用户开始横向滑候选栏"。 */
+    void enterEditModeForTest() {
+        enterEditModeAtCurrentSegment();
+    }
+
+    /** 测试用：当前拼音编辑光标的位置；-1 表示没在编辑。 */
+    int editCursorForTest() {
+        return editCursor;
+    }
+
+    /** 测试用：候选栏上方那行拼音此刻显示成什么样（含光标竖线）。 */
+    String composingViewTextForTest() {
+        return composingView == null || composingView.getText() == null
+                ? "" : composingView.getText().toString();
     }
 
     /** 候选栏里此刻显示的词（不含没候选时那排工具按钮）。 */
