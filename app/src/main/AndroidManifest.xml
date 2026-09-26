@@ -5,6 +5,8 @@
         android:allowBackup="true"
         android:label="@string/app_name"
         android:supportsRtl="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.DeviceDefault.Light">
 
         <!-- 输入法本体：系统只允许持有 BIND_INPUT_METHOD 的进程绑定它 -->

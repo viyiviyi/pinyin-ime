@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 8.0（API 26）及以上走这个自适应图标：底色由 background 层给，
+  键盘小人画在 foreground 层。这样启动器无论套圆形、圆角方形还是方形遮罩，
+  边角都由系统自己裁，不会出现"方形图标被硬塞进圆形里"那种白边。
+
+  低于 26 的设备没有 adaptive-icon 这个东西，会退回用 mipmap-*/ic_launcher.png
+  （同一套像素图，图标自己带圆角）。
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>

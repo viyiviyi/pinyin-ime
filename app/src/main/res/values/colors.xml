@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 自适应图标的底色。和 tools/gen-icon/MakeIcon.java 里的 'B' 保持同一个值：
+         前景层是透明的，图标四周那一圈深棕就是从这里来的。 -->
+    <color name="ic_launcher_background">#FF33200F</color>
+</resources>
