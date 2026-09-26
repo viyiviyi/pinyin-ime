@@ -1,0 +1,1885 @@
+package com.dsh.pinyinime;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
+
+import android.app.Application;
+import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.widget.ImageView;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+
+import com.dsh.pinyin.engine.ImeEngine;
+import com.dsh.pinyin.engine.ModelConfig;
+import com.dsh.pinyin.engine.ModelSerializer;
+import com.dsh.pinyin.engine.NeuralRanker;
+import com.dsh.pinyin.engine.PinyinDict;
+import com.dsh.pinyin.engine.Vocabulary;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+import java.io.InputStream;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.BooleanSupplier;
+
+/**
+ * Android 这一层的测试，跑在 JVM 上（Robolectric）。
+ *
+ * 重点验三件事：内置的 assets 真的能读出来、自绘键盘的命中区域没算错、
+ * 输入法服务从加载引擎到算出候选这条链路是通的。
+ */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34)
+public class PinyinImeAndroidTest {
+
+    private static Application app() {
+        return RuntimeEnvironment.getApplication();
+    }
+
+    @Test
+    public void 内置词库能读出来并查到词() throws Exception {
+        try (InputStream in = app().getAssets().open("pinyin.dict")) {
+            PinyinDict dict = PinyinDict.load(in);
+            assertTrue("词条数应该过两万，实际 " + dict.size(), dict.size() > 20000);
+            assertTrue("应该能查到「你好」", contains(dict.exact("ni'hao"), "你好"));
+            assertTrue("应该能查到「中国」", contains(dict.exact("zhong'guo"), "中国"));
+        }
+    }
+
+    @Test
+    public void 内置模型能读出来并打分() throws Exception {
+        PinyinDict dict;
+        try (InputStream in = app().getAssets().open("pinyin.dict")) {
+            dict = PinyinDict.load(in);
+        }
+        Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
+
+        try (InputStream in = app().getAssets().open("pinyin.model")) {
+            NeuralRanker ranker = ModelSerializer.load(in, vocab);
+            assertEquals(ModelConfig.CHARS, ranker.charCount());
+            assertEquals("参数量应当是约 0.5M", 483376, ModelConfig.paramCount());
+
+            NeuralRanker.Context ctx = ranker.context(null, 0);
+            float first = ranker.score(ctx, vocab.charsOf("实施"));
+            assertFalse("打分不该是 NaN", Float.isNaN(first));
+            assertTrue("打分不该是无穷", Float.isFinite(first));
+            assertTrue("训练过的权重不该全是 0", ranker.weightMagnitude() > 1.0);
+        }
+    }
+
+    @Test
+    public void 词表变了模型会被拒绝加载() throws Exception {
+        PinyinDict dict;
+        try (InputStream in = app().getAssets().open("pinyin.dict")) {
+            dict = PinyinDict.load(in);
+        }
+        Vocabulary correct = Vocabulary.build(dict, ModelConfig.CHARS);
+        // 故意换一个和训练时不同的字表
+        Vocabulary tampered = Vocabulary.of(new java.util.ArrayList<>(
+                correct.chars().subList(1, correct.chars().size())));
+
+        try (InputStream in = app().getAssets().open("pinyin.model")) {
+            ModelSerializer.load(in, tampered);
+            throw new AssertionError("词表对不上时应当拒绝加载");
+        } catch (java.io.IOException expected) {
+            assertTrue("报错信息该说清楚是字表对不上：" + expected.getMessage(),
+                    expected.getMessage().contains("字表"));
+        }
+    }
+
+    // ------------------------------------------------------------ 键盘 ----
+
+    @Test
+    public void 键盘点击能命中正确的按键() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // 坐标一律按量出来的键中心取。早先这里是写死的 (55,75)/(1000,390)/(540,529)，
+        // 底排一改权重，"空格中心"就落到空隙里去了 —— 布局变了测试却看不出来。
+        tap(view, view.centerXForTest("q"), view.centerYForTest("q"));
+        assertEquals("letter:q", events.get(0));
+
+        // 第三行最后一个键（退格）
+        tap(view, view.centerXForTest("⌫"), view.centerYForTest("⌫"));
+        assertEquals("backspace", events.get(1));
+
+        // 底排的空格
+        tap(view, view.centerXForTest("空格"), view.centerYForTest("空格"));
+        assertEquals("space", events.get(2));
+    }
+
+    @Test
+    public void 手指划到别的键上松开会按那个键() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // 在 q 上按下，划到空格上再松开：这是"改主意",应该按空格
+        float qx = view.centerXForTest("q");
+        float qy = view.centerYForTest("q");
+        float sx = view.centerXForTest("空格");
+        float sy = view.centerYForTest("空格");
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, qx, qy, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, sx, sy, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, sx, sy, 0));
+        assertEquals("space", events.get(0));
+    }
+
+    @Test
+    public void 落在键与键之间的缝里也不算漏() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // q 和 w 之间那道缝。以前落在这条竖线上抬手，keyAt 返回 null，这一下就
+        // 白点了 —— 快速连点时手指落点本来就散，漏的往往正是这一下。
+        RectF q = view.boundsForTest("q");
+        RectF w = view.boundsForTest("w");
+        float gap = w.left - q.right;
+        assertTrue("q 和 w 之间本来就该留缝，实际 " + gap, gap > 0f);
+
+        float y = q.centerY();
+        tap(view, q.right + gap * 0.25f, y);
+        assertEquals("缝里偏 q 一侧该算 q", "letter:q", events.get(0));
+        tap(view, w.left - gap * 0.25f, y);
+        assertEquals("缝里偏 w 一侧该算 w", "letter:w", events.get(1));
+    }
+
+    /**
+     * 整块键盘上不该有"点不出东西"的地方。
+     *
+     * 这是上面那个漏键问题的根：判定区如果只等于画出来的矩形，按键之间的缝、
+     * 以及键盘最外圈的边距就都是死区，手指落进去这一下就白点。这里直接问几何，
+     * 把每个像素都问一遍 —— 走手势太慢，扫不完一整块键盘。
+     */
+    @Test
+    public void 键盘上没有点不出东西的死区() {
+        for (int page : new int[]{KeyboardView.PAGE_LETTERS, KeyboardView.PAGE_GRID}) {
+            KeyboardView view = newKeyboard();
+            view.setPage(page);
+            relayout(view);
+
+            int width = 1080;
+            int height = view.getMeasuredHeight();
+            assertTrue("键盘得先量出高度", height > 0);
+
+            List<String> dead = new ArrayList<>();
+            for (int y = 0; y < height && dead.size() < 5; y += 3) {
+                for (int x = 0; x < width; x += 3) {
+                    if (view.hitLabelForTest(x, y) == null) {
+                        dead.add("(" + x + "," + y + ")");
+                        if (dead.size() >= 5) {
+                            break;
+                        }
+                    }
+                }
+            }
+            assertTrue("第 " + page + " 页上这些位置按下去一个键都算不到：" + dead,
+                    dead.isEmpty());
+        }
+    }
+
+    @Test
+    public void 上滑时手指跑出键外也算数() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // 往上推大半个键高之后，手指其实已经落在键盘上方的空白处了，
+        // 但只要横向还在这个键里，就该判成上滑而不是"什么键都没按到"
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 55, 120, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, 55, 0, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, 55, 0, 0));
+        assertEquals("swipe:1", events.get(0));
+    }
+
+    @Test
+    public void 键盘高度随宽度走() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int height = view.getMeasuredHeight();
+        assertTrue("键盘高度该是宽度的一半多一点，实际 " + height,
+                height > 1080 * 0.4 && height < 1080 * 0.7);
+    }
+
+    // -------------------------------------------------------- 输入法服务 ----
+
+    @Test
+    public void 输入法服务能建出界面并算出候选() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        View inputView = service.onCreateInputView();
+        assertNotNull(inputView);
+        assertTrue(inputView instanceof LinearLayout);
+
+        assertTrue("引擎加载超时", waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        assertNull("引擎加载失败：" + service.loadErrorForTest(), service.loadErrorForTest());
+
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+            shadowOf(Looper.getMainLooper()).idle();
+        }
+        assertEquals("nihao", service.composingForTest());
+
+        List<String> candidates = service.visibleCandidatesForTest();
+        assertFalse("应该算出候选", candidates.isEmpty());
+        assertTrue("候选里应该有「你好」，实际：" + candidates, candidates.contains("你好"));
+
+        // 退格应当从拼音串尾部删掉一个字母
+        service.onBackspace();
+        assertEquals("niha", service.composingForTest());
+    }
+
+    @Test
+    public void 拼音打完再按键会接着算候选() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue(waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        assertNull(service.loadErrorForTest());
+
+        for (char c : "zhongguo".toCharArray()) {
+            service.onLetter(c);
+        }
+        List<String> candidates = service.visibleCandidatesForTest();
+        assertTrue("候选里应该有「中国」，实际：" + candidates, candidates.contains("中国"));
+    }
+
+    @Test
+    public void 切到英文后字母直接上屏不走拼音() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue(waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+
+        service.onToggleLanguage();
+        service.onLetter('a');
+        assertEquals("英文模式下不该攒拼音", "", service.composingForTest());
+    }
+
+    // ------------------------------------------------------------ 设置页 ----
+
+    @Test
+    public void 设置页能打开() {
+        SettingsActivity activity = Robolectric.buildActivity(SettingsActivity.class).create().get();
+        assertNotNull(activity);
+        assertNotNull("应该渲染出内容", activity.findViewById(android.R.id.content));
+    }
+
+    // -------------------------------------------------------- 端到端链路 ----
+
+    @Test
+    public void 选中候选会上屏并记进学习数据() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue(waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        assertNull(service.loadErrorForTest());
+
+        // 输入法平时是从系统拿 InputConnection 的，测试里替换成一个记账用的
+        final List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        List<String> candidates = service.visibleCandidatesForTest();
+        int index = candidates.indexOf("你好");
+        assertTrue("候选里应该有「你好」，实际：" + candidates, index >= 0);
+
+        service.selectCandidateForTest(index);
+
+        assertEquals("选中的词应该被送进输入框", 1, committed.size());
+        assertEquals("你好", committed.get(0));
+        assertEquals("上屏之后拼音串该清空", "", service.composingForTest());
+        assertTrue("上屏之后候选栏该清空", service.visibleCandidatesForTest().isEmpty());
+
+        ImeEngine engine = PinyinInputMethod.activeEngine();
+        assertNotNull("引擎应当还活着", engine);
+        assertTrue("这次上屏该被记进学习账本", engine.learning().totalCommits() >= 1);
+        assertEquals("应该记在这个应用名下", 1, engine.learning().wordsFor(""));
+    }
+
+    /** 把假的 InputConnection 塞进服务里 —— Android 没有给这个字段留 setter。 */
+    private static void attachInputConnection(PinyinInputMethod service, InputConnection connection)
+            throws Exception {
+        java.lang.reflect.Field field =
+                android.inputmethodservice.InputMethodService.class.getDeclaredField("mInputConnection");
+        field.setAccessible(true);
+        field.set(service, connection);
+    }
+
+    // ---------------------------------------------------- 混拼与自动建词 ----
+
+    @Test
+    public void 混拼在完整链路上也能出候选() throws Exception {
+        PinyinInputMethod service = startService();
+        for (String input : new String[]{"zg", "zguo", "zhongg", "zhongguo"}) {
+            clearComposing(service);
+            for (char c : input.toCharArray()) {
+                service.onLetter(c);
+            }
+            assertTrue("「" + input + "」应该能出「中国」，实际："
+                            + service.visibleCandidatesForTest(),
+                    service.currentCandidatesForTest().contains("中国"));
+        }
+    }
+
+    @Test
+    public void 连着上屏两个词会建出新词条并能混拼打出() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+
+        // 用「这个啦」而不是「这个是」：后者已经被 CC-CEDICT 词库收录了，
+        // 那样测的就成了查词而不是自动建词
+        typeAndPick(service, "zhege", "这个");
+        typeAndPick(service, "la", "啦");
+
+        ImeEngine engine = PinyinInputMethod.activeEngine();
+        assertNotNull(engine);
+        assertTrue("应该自动建出了词条", engine.userDictionary().size() > 0);
+
+        clearComposing(service);
+        for (char c : "zgl".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertTrue("zgl 应该能打出「这个啦」，实际：" + service.visibleCandidatesForTest(),
+                service.currentCandidatesForTest().contains("这个啦"));
+    }
+
+    @Test
+    public void 选中半截候选后剩下的字母会留着接着拼() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        List<String> candidates = service.currentCandidatesForTest();
+        int index = candidates.indexOf("你");
+        assertTrue("nihao 的候选里该有单字「你」，实际前 20 个是："
+                        + candidates.subList(0, Math.min(20, candidates.size())),
+                index >= 0);
+
+        service.selectCandidateForTest(index);
+
+        assertEquals("选了「你」之后，没被吃掉的那截该留着接着拼",
+                "hao", service.composingForTest());
+    }
+
+    @Test
+    public void 选中完整候选后输入串清空() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("你好");
+        assertTrue(index >= 0);
+        service.selectCandidateForTest(index);
+
+        assertEquals("整词被打完了，输入串该清空", "", service.composingForTest());
+    }
+
+    @Test
+    public void 键位往上滑会出数字和符号() {
+        KeyboardView view = newKeyboard();
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // 第一排：q 上滑出 1（这一排保持数字）
+        swipeUp(view, view.centerXForTest("q"), view.centerYForTest("q"));
+        assertEquals("swipe:1", events.get(0));
+
+        // 第二排：a 上滑出 ～
+        swipeUp(view, view.centerXForTest("a"), view.centerYForTest("a"));
+        assertEquals("swipe:～", events.get(1));
+
+        // 第三排：z 上滑出 +
+        swipeUp(view, view.centerXForTest("z"), view.centerYForTest("z"));
+        assertEquals("swipe:+", events.get(2));
+    }
+
+    @Test
+    public void 上滑距离不够就还是普通按键() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // 只往上挪一点点（不到键高的三分之一），该按普通字母处理
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 55, 75, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, 55, 55, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, 55, 55, 0));
+        assertEquals("letter:q", events.get(0));
+    }
+
+    @Test
+    public void 没有上滑动作的键推上去不会触发上滑() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // 退格键没有上滑字符，往上推不该冒出上滑事件
+        swipeUp(view, 1000, 390);
+        assertFalse("没有上滑动作的键不该出上滑事件，实际：" + events,
+                !events.isEmpty() && events.get(0).startsWith("swipe:"));
+    }
+
+    @Test
+    public void 选完候选之后候选栏滚动位置归零() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        service.scrollCandidatesForTest(300);
+        assertTrue("先把它滚走", service.candidateScrollXForTest() > 0);
+
+        service.selectCandidateForTest(0);
+
+        assertEquals("选完之后该回到开头，不然下一屏候选看着像是缺了前面几个",
+                0, service.candidateScrollXForTest());
+    }
+
+    @Test
+    public void 长按退格会连续删除() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // 第三行最后一个键是退格，按下去之后手指不动
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 1000, 390, 0));
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200));
+        assertTrue("刚按下去还没到长按阈值，一下都不该发：" + events, events.isEmpty());
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        int repeated = events.size();
+        assertTrue("长按该连着删，实际只发了 " + repeated + " 次", repeated >= 5);
+        for (String event : events) {
+            assertEquals("连发出来的都该是退格", "backspace", event);
+        }
+
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 1500, MotionEvent.ACTION_UP, 1000, 390, 0));
+        assertEquals("松手时不该再补一下，否则每次都多删一个", repeated, events.size());
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        assertEquals("松手之后该停下来", repeated, events.size());
+    }
+
+    @Test
+    public void 短按退格还是只删一个() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 1000, 390, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(120));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 120, MotionEvent.ACTION_UP, 1000, 390, 0));
+
+        assertEquals("点一下就删一个，实际：" + events, 1, events.size());
+        assertEquals("backspace", events.get(0));
+
+        // 松手之后定时器不能再响
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2));
+        assertEquals("松手之后不该还接着删", 1, events.size());
+    }
+
+    @Test
+    public void 长按退格时手指滑到别的键就停() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 1000, 390, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600));
+        int before = events.size();
+        assertTrue("长按该已经删了几下", before > 0);
+
+        // 手指横向挪走（挪到同一行的 m 键上）
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 700, MotionEvent.ACTION_MOVE, 800, 390, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        assertEquals("手指离开退格之后就不该再连删", before, events.size());
+    }
+
+    // ------------------------------------------------------ 键盘的分页 ----
+
+    @Test
+    public void 底排右边的符号键上滑() {
+        KeyboardView view = newKeyboard();
+
+        assertEquals("下划线上滑该出等号", "=", view.swipeLabelForTest("_"));
+        assertEquals("斜杠上滑该出反斜杠", "\\", view.swipeLabelForTest("/"));
+        assertEquals("点号上滑该出感叹号", "!", view.swipeLabelForTest("."));
+        assertEquals("句号上滑该出问号", "？", view.swipeLabelForTest("。"));
+        assertTrue("逗号上滑该绑动作（开数字键盘）", view.hasSwipeActionForTest("，"));
+
+        List<String> labels = view.labelsForTest();
+        assertEquals("逗号后面是下划线", labels.indexOf("_"), labels.indexOf("，") + 1);
+        assertEquals("下划线后面是空格", labels.indexOf("空格"), labels.indexOf("_") + 1);
+        assertEquals("空格后面是斜杠", labels.indexOf("/"), labels.indexOf("空格") + 1);
+        assertEquals("斜杠后面是点号", labels.indexOf("."), labels.indexOf("/") + 1);
+        assertEquals("点号后面是句号", labels.indexOf("。"), labels.indexOf(".") + 1);
+    }
+
+    @Test
+    public void 第二排两端加宽到一点三倍() {
+        KeyboardView view = newKeyboard();
+        float middle = view.keyWidthForTest("s");
+
+        assertEquals("a 该宽 1.3 倍", 1.3f, view.keyWidthForTest("a") / middle, 0.01f);
+        assertEquals("l 该宽 1.3 倍", 1.3f, view.keyWidthForTest("l") / middle, 0.01f);
+        assertEquals("中间那些键不动", 1.0f, view.keyWidthForTest("g") / middle, 0.01f);
+    }
+
+    @Test
+    public void 大小写收成普通宽_退格独吞多出的宽度() {
+        KeyboardView view = newKeyboard();
+        float middle = view.keyWidthForTest("z");
+
+        assertEquals("大小写切换该和字母键一样宽", 1.0f,
+                view.keyWidthForTest("⇧") / middle, 0.01f);
+        assertEquals("退格该宽 1.6 倍", 1.6f, view.keyWidthForTest("⌫") / middle, 0.01f);
+    }
+
+    /**
+     * 底排的宽度：五个符号键和中/英都跟**上一排的字母键**一样宽，空格宽一点点，
+     * 剩下的全给回车。
+     *
+     * 拿来比的字母键是上一排的 z，不是第一排的 q —— 上一排是 9 个键、底排是
+     * 8 个，两排的可用宽度（行宽减去各自的缝）本来就不一样，拿 q 去比是对不到
+     * 一起的。这一排的宽度也不是按权重表分的，而是布局时照着上一排反推出来的
+     * （见 KeyboardView.bottomRowSpecs）。
+     */
+    @Test
+    public void 底排宽度跟上一排字母键对齐() {
+        KeyboardView view = newKeyboard();
+
+        float letter = view.keyWidthForTest("z");
+        assertTrue("上一排的字母键得先量得出来", letter > 0f);
+
+        for (String symbol : new String[]{"，", "_", "/", ".", "。"}) {
+            assertEquals("符号键「" + symbol + "」该和上一排字母键一样宽",
+                    letter, view.keyWidthForTest(symbol), 0.01f);
+        }
+        assertEquals("中/英该和大小写切换一样宽",
+                view.keyWidthForTest("⇧"), view.keyWidthForTest("中/英"), 0.01f);
+        assertEquals("中/英也就是一个字母键宽",
+                letter, view.keyWidthForTest("中/英"), 0.01f);
+
+        // 回车吃掉剩下的全部：它按下去是换行，点偏的代价比别的键都大，
+        // 所以空格加宽之后它仍然是这一排最宽的键
+        float enter = view.keyWidthForTest("↵");
+        float space = view.keyWidthForTest("空格");
+        assertTrue("回车该比空格还宽，实际 " + (enter / space) + " 倍", enter > space);
+        assertTrue("回车该比字母键宽出一大截，实际 " + (enter / letter) + " 倍",
+                enter > letter * 1.5f);
+
+        // 整排加起来该正好是这一排的可用宽度
+        float q = view.keyWidthForTest("q");
+        float gap = (1080f - 10f * q) / 11f; // 第一排 10 个键、11 条缝
+        float row = view.keyWidthForTest("中/英") + view.keyWidthForTest("，")
+                + view.keyWidthForTest("_") + view.keyWidthForTest("空格")
+                + view.keyWidthForTest("/") + view.keyWidthForTest(".")
+                + view.keyWidthForTest("。") + enter;
+        assertEquals("这一排该正好铺满可用宽度（1080 减去 9 条缝）",
+                1080f - 9f * gap, row, 0.5f);
+    }
+
+    @Test
+    public void 逗号上滑会打开数字符号页() {
+        KeyboardView view = newKeyboard();
+        assertEquals(KeyboardView.PAGE_LETTERS, view.page());
+
+        swipeUp(view, view.centerXForTest("，"), view.centerYForTest("，"));
+        relayout(view);
+
+        assertEquals(KeyboardView.PAGE_GRID, view.page());
+        List<String> labels = view.labelsForTest();
+        assertTrue("左边该是一列 tab：" + labels,
+                labels.contains("数字") && labels.contains("最近"));
+        assertTrue("符号分类和数字在同一层，不用再点一次进去",
+                labels.contains("数学") && labels.contains("货币") && labels.contains("特殊"));
+        assertTrue("数字屏底下不该挂功能排 —— 九宫格自己就带退格",
+                view.functionLabelsForTest().isEmpty());
+        assertFalse("tab 列里也不该再有 ABC 那一项", labels.contains("ABC"));
+        assertEquals("默认停在数字那一格", 0, view.gridTab());
+        for (String digit : new String[]{"1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "."}) {
+            assertTrue("九宫格该有「" + digit + "」：" + labels, labels.contains(digit));
+        }
+    }
+
+    @Test
+    public void 数字是九宫格_符号一排五个() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+        assertEquals("数字用三列", 3, view.gridColumnsForTest());
+        assertFalse("数字那一屏里不该有顿号", view.labelsForTest().contains("、"));
+
+        // 「常用」是第三个 tab，在可视区里（第四个往后得滚动才看得到）
+        tap(view, view.centerXForTest("常用"), view.centerYForTest("常用"));
+        relayout(view);
+
+        assertEquals("常用是第三个 tab", 2, view.gridTab());
+        assertEquals("符号一排五个", 5, view.gridColumnsForTest());
+        assertTrue("换成常用标点了：" + view.labelsForTest(),
+                view.labelsForTest().contains("、"));
+        assertFalse("数字该让位", view.labelsForTest().contains("7"));
+    }
+
+    @Test
+    public void 网格页按数字直接上屏不走拼音() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        tap(view, view.centerXForTest("7"), view.centerYForTest("7"));
+        assertEquals("数字该当成普通字符上屏，不能进拼音串：" + events,
+                "punct:7", events.get(0));
+        assertTrue("输过的符号该记进「最近」", view.recentSymbolsForTest().contains("7"));
+    }
+
+    @Test
+    public void 功能排只挂在符号屏的最后一排() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+
+        // 数字屏：整屏都是九宫格，底下不挂功能排
+        assertTrue("数字屏没有功能排", view.functionLabelsForTest().isEmpty());
+        assertFalse("数字屏也不该有空格键", view.labelsForTest().contains("空格"));
+        assertTrue("但九宫格自己带着退格", view.labelsForTest().contains("⌫"));
+
+        tap(view, view.centerXForTest("常用"), view.centerYForTest("常用"));
+        relayout(view);
+
+        assertEquals("符号屏的最后一排该是空格、删除、回键盘",
+                java.util.Arrays.asList("空格", "⌫", "回键盘"),
+                view.functionLabelsForTest());
+    }
+
+    /**
+     * 符号面板里得有「中文」和「英文」两个分类。
+     *
+     * 英文那一类是补真正缺的一块：以前中文模式下打不出 `~` `{` `|` 这些半角符号，
+     * 只能把输入法整个切到英文模式，再从字母键的上滑里翻。
+     */
+    @Test
+    public void 符号面板有中文和英文两个分类() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+
+        List<String> tabs = view.tabLabelsForTest();
+        assertTrue("tab 里该有「中文」：" + tabs, tabs.contains("中文"));
+        assertTrue("tab 里该有「英文」：" + tabs, tabs.contains("英文"));
+
+        // 中文：一整套全角标点
+        tap(view, view.centerXForTest("中文"), view.centerYForTest("中文"));
+        relayout(view);
+        List<String> chinese = view.labelsForTest();
+        for (String symbol : new String[]{"，", "。", "、", "“", "”", "《", "》", "【", "】"}) {
+            assertTrue("中文分类该有「" + symbol + "」：" + chinese, chinese.contains(symbol));
+        }
+
+        // 英文：整套半角 ASCII 标点
+        tap(view, view.centerXForTest("英文"), view.centerYForTest("英文"));
+        relayout(view);
+        List<String> english = view.labelsForTest();
+        for (String symbol : new String[]{"!", "#", "$", "&", "*", "{", "|", "}", "~", "\\"}) {
+            assertTrue("英文分类该有「" + symbol + "」：" + english, english.contains(symbol));
+        }
+        assertFalse("英文分类里不该混进全角标点：" + english, english.contains("，"));
+    }
+
+    @Test
+    public void 括号分类里每一对的两个都在() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+        tap(view, view.centerXForTest("括号"), view.centerYForTest("括号"));
+        relayout(view);
+
+        List<String> labels = view.labelsForTest();
+        for (String pair : new String[]{"（）", "《》", "【】", "「」", "｛｝", "［］"}) {
+            assertTrue("「" + pair.charAt(0) + "」和「" + pair.charAt(1) + "」该都在：" + labels,
+                    labels.contains(String.valueOf(pair.charAt(0)))
+                            && labels.contains(String.valueOf(pair.charAt(1))));
+        }
+    }
+
+    /**
+     * 网格页右边那一列：加、减、等号，加一个回键盘。
+     *
+     * **只有数字屏才有它。** 九宫格底下不挂功能排，没有这一列就没有回字母页的路；
+     * 符号屏底下自带一排出口，再摆一列就是同一屏上两个「回键盘」。
+     */
+    @Test
+    public void 网格页右边那一列只属于数字屏() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+
+        assertEquals("数字屏右边那一列该是这四个",
+                java.util.Arrays.asList("+", "-", "=", "回键盘"), view.sideLabelsForTest());
+
+        // 数字屏上直接点它就能回字母页。这时候功能排是空的，
+        // 按文字找键只会找到右边这一列的那个
+        tap(view, view.centerXForTest("回键盘"), view.centerYForTest("回键盘"));
+        relayout(view);
+        assertEquals("数字屏右边那一列的「回键盘」得管用",
+                KeyboardView.PAGE_LETTERS, view.page());
+
+        // 加减等号直接上屏，不走拼音
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+        tap(view, view.centerXForTest("+"), view.centerYForTest("+"));
+        assertEquals("punct:+", events.get(0));
+        tap(view, view.centerXForTest("-"), view.centerYForTest("-"));
+        assertEquals("punct:-", events.get(1));
+        tap(view, view.centerXForTest("="), view.centerYForTest("="));
+        assertEquals("punct:=", events.get(2));
+
+        // 换到符号屏，这一列就该没有了 —— 符号屏的回字母页在底排那一排上
+        tap(view, view.centerXForTest("常用"), view.centerYForTest("常用"));
+        relayout(view);
+        assertTrue("符号屏不该有右边那一列，实际：" + view.sideLabelsForTest(),
+                view.sideLabelsForTest().isEmpty());
+        assertEquals("符号屏底下该自带那排出口",
+                java.util.Arrays.asList("空格", "⌫", "回键盘"),
+                view.functionLabelsForTest());
+    }
+
+    /**
+     * 数字屏左右两列一样宽，中间那片内容区因此以屏幕中线对称 —— 九宫格铺满它就已经
+     * 居中了，不用再单独算偏移。**这条只对数字屏成立**：符号屏没有右边那一列，
+     * 内容区是从 tab 列一直铺到屏幕右边的。
+     *
+     * tab 列的宽度也在这里钉住：它砍到了原来的 2/3。
+     */
+    @Test
+    public void 数字屏左右两列等宽_九宫格因此居中() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+
+        RectF tab = view.boundsForTest("数字");
+        RectF side = view.boundsForTest("+");
+        assertEquals("左右两列该一样宽", tab.width(), side.width(), 0.01f);
+        assertEquals("左边留白该和右边留白一样（否则中间那片不是居中）",
+                tab.left, 1080f - side.right, 0.01f);
+
+        // 砍宽之前是 min(屏宽 * 0.20, 行高 * 1.8)
+        float before = Math.min(1080f * 0.20f, view.rowHeightForTest() * 1.8f);
+        assertEquals("tab 列该砍到原来的 2/3", before * 2f / 3f, tab.width(), 0.01f);
+
+        // 九宫格中间那一列的中心该正好落在屏幕中线上
+        assertEquals("九宫格该以屏幕中线对称", 540f, view.boundsForTest("2").centerX(), 0.01f);
+    }
+
+    @Test
+    public void 两屏各有各的回键盘出口() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+
+        // 数字屏：底下不挂功能排，回字母页只有右边那一列这一条路
+        tap(view, view.centerXForTest("回键盘"), view.centerYForTest("回键盘"));
+        relayout(view);
+        assertEquals("数字屏右边那一列的「回键盘」", KeyboardView.PAGE_LETTERS, view.page());
+
+        // 符号屏：右边那一列没有了，出口在底排最右边那个键上
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+        tap(view, view.centerXForTest("常用"), view.centerYForTest("常用"));
+        relayout(view);
+
+        assertTrue("符号屏不该有右边那一列", view.sideLabelsForTest().isEmpty());
+        tap(view, view.centerXForTest("回键盘"), view.centerYForTest("回键盘"));
+        relayout(view);
+        assertEquals("符号屏底排的「回键盘」", KeyboardView.PAGE_LETTERS, view.page());
+    }
+
+    @Test
+    public void 最近那个tab列出刚输过的符号() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+        tap(view, view.centerXForTest("3"), view.centerYForTest("3"));
+
+        // 回字母页输一个逗号
+        view.setPage(KeyboardView.PAGE_LETTERS);
+        relayout(view);
+        tap(view, view.centerXForTest("，"), view.centerYForTest("，"));
+
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+        tap(view, view.centerXForTest("最近"), view.centerYForTest("最近"));
+        relayout(view);
+
+        assertEquals("切到「最近」那一格", 1, view.gridTab());
+        List<String> recent = view.labelsForTest();
+        assertTrue("刚输过的都该在里面：" + recent,
+                recent.contains("，") && recent.contains("3"));
+    }
+
+    @Test
+    public void 换一页会把按下的状态清干净() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // 按住退格不放
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN,
+                view.centerXForTest("⌫"), view.centerYForTest("⌫"), 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(700));
+        assertTrue("长按该已经删了几下", events.size() > 0);
+
+        // 这时候换页（用户可能顺手滑了逗号）
+        view.setPage(KeyboardView.PAGE_GRID);
+        int before = events.size();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+
+        assertEquals("换页之后长按连发该停下 —— 那个退格键已经不在这一页上了",
+                before, events.size());
+    }
+
+    /**
+     * 中英键的字要跟着模式变，而且**不重新布局也得变**。
+     *
+     * 这里刻意不去 measure/layout：原来键面上的字是在布局时算死存进 Key 的，
+     * 切模式只 invalidate 不重新布局，字就永远停在「中/英」，用户根本看不出
+     * 现在是中文还是英文。
+     */
+    @Test
+    public void 中英键会跟着当前模式变字() {
+        KeyboardView view = newKeyboard();
+
+        assertEquals("中文模式下显示「中」", "中", view.shownLabelForTest("中/英"));
+
+        view.setEnglish(true);
+        assertEquals("英文模式下显示「英」", "英", view.shownLabelForTest("中/英"));
+
+        view.setEnglish(false);
+        assertEquals("切回来还是「中」", "中", view.shownLabelForTest("中/英"));
+    }
+
+    /**
+     * 英文模式下全角标点要换成半角 —— 键面上显示的和实际打出来的都得是半角。
+     *
+     * 两件事都得改：英文里打「，」「。」说不通；而且键面要是还写着「，」、按下去
+     * 却打出「,」，那更意外。
+     */
+    @Test
+    public void 英文模式下标点出半角() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        // 中文模式：全角
+        tap(view, view.centerXForTest("，"), view.centerYForTest("，"));
+        assertEquals("punct:，", events.get(0));
+        tap(view, view.centerXForTest("。"), view.centerYForTest("。"));
+        assertEquals("punct:。", events.get(1));
+
+        // 中文模式下问号是「。」键的上滑
+        events.clear();
+        swipeUp(view, view.centerXForTest("。"), view.centerYForTest("。"));
+        assertEquals("中文模式下句号上滑该是全角问号", "swipe:？", events.get(0));
+
+        view.setEnglish(true);
+        assertEquals("英文模式下逗号键面该是半角", ",", view.shownLabelForTest("，"));
+        // 「。」转半角就是「.」，而底排本来就有个「.」键，所以它让位给反引号
+        assertEquals("英文模式下句号该让位给反引号", "`", view.shownLabelForTest("。"));
+        // 主字符让位了，但上滑的位置不动：问号在两个模式下都是「。」键的上滑
+        assertEquals("英文模式下句号键的上滑提示该是半角问号",
+                "?", view.shownSwipeForTest("。"));
+
+        events.clear();
+        tap(view, view.centerXForTest("，"), view.centerYForTest("，"));
+        assertEquals("punct:,", events.get(0));
+        tap(view, view.centerXForTest("。"), view.centerYForTest("。"));
+        assertEquals("punct:`", events.get(1));
+
+        // 上滑跟着走的是"全角转半角"，位置不变 —— 英文模式不该少一个问号
+        events.clear();
+        swipeUp(view, view.centerXForTest("。"), view.centerYForTest("。"));
+        assertEquals("英文模式下句号上滑该是半角问号", "swipe:?", events.get(0));
+
+        // 上排那些上滑同理，也只是全角转半角
+        events.clear();
+        swipeUp(view, view.centerXForTest("n"), view.centerYForTest("n"));
+        assertEquals("分号该出半角", "swipe:;", events.get(0));
+        swipeUp(view, view.centerXForTest("b"), view.centerYForTest("b"));
+        assertEquals("冒号该出半角", "swipe::", events.get(1));
+        swipeUp(view, view.centerXForTest("k"), view.centerYForTest("k"));
+        assertEquals("左括号该出半角", "swipe:(", events.get(2));
+    }
+
+    @Test
+    public void 大小写键也会跟着状态变字() {
+        KeyboardView view = newKeyboard();
+
+        assertEquals("⇧", view.shownLabelForTest("⇧"));
+
+        view.setShifted(true);
+        assertEquals("按下之后该变成 ⇪", "⇪", view.shownLabelForTest("⇧"));
+
+        view.setShifted(false);
+        assertEquals("松开又变回来", "⇧", view.shownLabelForTest("⇧"));
+    }
+
+    @Test
+    public void 切到英文之后输入法会把状态传给键盘() throws Exception {
+        PinyinInputMethod service = startService();
+        KeyboardView keyboard = service.keyboardForTest();
+        assertNotNull(keyboard);
+        // Robolectric 不会自动布局，得先给它一个尺寸，键才会真的算出来
+        relayout(keyboard);
+
+        assertEquals("一开始是中文", "中", keyboard.shownLabelForTest("中/英"));
+
+        service.onToggleLanguage();
+        assertEquals("切过去之后键面该说「英」", "英",
+                keyboard.shownLabelForTest("中/英"));
+
+        service.onToggleLanguage();
+        assertEquals("切回来", "中", keyboard.shownLabelForTest("中/英"));
+    }
+
+    /**
+     * 空格比普通键宽出半个键还多。
+     *
+     * 这里的"普通键"是上一排的字母键：底排那五个符号键和中/英都和它一样宽，
+     * 只有空格和回车另算。1.5625 = 1.25 × 1.25 —— 先在"宽四分之一"上定下来，
+     * 后来整体又加宽了四分之一。
+     */
+    @Test
+    public void 底排空格比字母键宽出半个键还多() {
+        KeyboardView view = newKeyboard();
+
+        float letter = view.keyWidthForTest("z");
+        assertTrue("字母键得先量得出来", letter > 0f);
+
+        float ratio = view.keyWidthForTest("空格") / letter;
+        assertEquals("空格该是字母键的 1.5625 倍", 1.5625f, ratio, 0.001f);
+    }
+
+    private static KeyboardView newKeyboard() {
+        KeyboardView view = new KeyboardView(app());
+        relayout(view);
+        return view;
+    }
+
+    /** 换页之后布局还没重算，测坐标之前得再量一次。 */
+    private static void relayout(KeyboardView view) {
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+    }
+
+    @Test
+    public void 网格页往下拖能滚动() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+
+        // tab 有九个、一屏只摆得下四个，靠后的那些本来在屏幕下面
+        float tabX = view.centerXForTest("数字");
+        float beforeY = view.centerYForTest("特殊");
+
+        dragVertical(view, tabX, 400, 100);
+
+        assertTrue("往下拖，下面那些 tab 该冒上来（" + beforeY + " → "
+                + view.centerYForTest("特殊") + "）",
+                view.centerYForTest("特殊") < beforeY);
+    }
+
+    @Test
+    public void 拖动滚动时不会顺手输入一个符号() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        dragVertical(view, view.centerXForTest("1"), 400, 100);
+
+        assertTrue("拖动的过程是在滚动，不该把手指经过的键都当成输入：" + events,
+                events.isEmpty());
+    }
+
+    private static void dragVertical(View view, float x, float fromY, float toY) {
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, fromY, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(
+                t, t + 30, MotionEvent.ACTION_MOVE, x, (fromY + toY) / 2f, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_MOVE, x, toY, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 90, MotionEvent.ACTION_UP, x, toY, 0));
+    }
+
+    private static void swipeUp(View view, float x, float y) {
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        // 往上推大半个键高 —— 这会儿手指其实已经跑出按键的上下范围了
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, x, y - 120, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, x, y - 120, 0));
+    }
+
+    private PinyinInputMethod startService() {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue("引擎加载超时", waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        assertNull("引擎加载失败：" + service.loadErrorForTest(), service.loadErrorForTest());
+        return service;
+    }
+
+    private static void typeAndPick(PinyinInputMethod service, String pinyin, String word) {
+        clearComposing(service);
+        for (char c : pinyin.toCharArray()) {
+            service.onLetter(c);
+        }
+        List<String> candidates = service.currentCandidatesForTest();
+        int index = candidates.indexOf(word);
+        assertTrue("候选里应该有「" + word + "」，实际：" + candidates, index >= 0);
+        service.selectCandidateForTest(index);
+    }
+
+    /** 把攒着的拼音清掉，回到可以重新输入的状态。 */
+    private static void clearComposing(PinyinInputMethod service) {
+        int guard = 0;
+        while (!service.composingForTest().isEmpty() && guard++ < 64) {
+            service.onBackspace();
+        }
+    }
+
+    // ---------------------------------------------------- 候选栏工具按钮 ----
+
+    @Test
+    public void 没在打字时候选栏摆出工具按钮() throws Exception {
+        PinyinInputMethod service = startService();
+
+        assertTrue("没在拼拼音时不该有候选", service.visibleCandidatesForTest().isEmpty());
+        assertEquals("工具按钮该是这几个，实际：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("设置", "光标", "←", "→", "Tab", "收起键盘"),
+                service.visibleToolsForTest());
+    }
+
+    /**
+     * 图标不能被撑满整个按钮。
+     *
+     * 这条是踩过坑的：自绘的 Drawable 忘了重写 getIntrinsicWidth/Height，
+     * ImageView 一看没有固有尺寸，就会在 configureBounds 里把 drawable 的 bounds
+     * 直接设成整个 View —— 传进去的图标大小等于白传，几轮"把图标改小"都没反应，
+     * 用户看到的永远是"图标占满按钮"。
+     */
+    @Test
+    public void 工具按钮的图标不会撑满整个按钮() throws Exception {
+        PinyinInputMethod service = startService();
+        View toolBar = service.toolBarForTest();
+        assertNotNull(toolBar);
+
+        // 给这一排一个真实的尺寸，ImageView 才有机会去算 drawable 的 bounds
+        toolBar.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(108, View.MeasureSpec.EXACTLY));
+        toolBar.layout(0, 0, 1080, 108);
+
+        ImageView gear = (ImageView) ((ViewGroup) toolBar).getChildAt(0);
+        Drawable icon = gear.getDrawable();
+        assertNotNull(icon);
+
+        int size = icon.getIntrinsicWidth();
+        assertTrue("图标得报出自己的固有尺寸，否则 ImageView 会把它撑满整个按钮，实际 "
+                        + size + "x" + icon.getIntrinsicHeight(),
+                size > 0);
+        assertEquals("图标该是方的", size, icon.getIntrinsicHeight());
+        assertEquals("drawable 的 bounds 该是图标自己的尺寸，不是按钮的尺寸",
+                size, icon.getBounds().width());
+        assertTrue("图标还得比按钮矮一截，不能顶满：" + size + " vs 108", size < 108);
+    }
+
+    @Test
+    public void 工具按钮是一排等分的图标按钮() throws Exception {
+        PinyinInputMethod service = startService();
+        View toolBar = service.toolBarForTest();
+        assertNotNull("该有工具按钮那一排", toolBar);
+        assertEquals(View.VISIBLE, toolBar.getVisibility());
+
+        ViewGroup group = (ViewGroup) toolBar;
+        assertEquals("六个按钮", 6, group.getChildCount());
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            LinearLayout.LayoutParams params =
+                    (LinearLayout.LayoutParams) child.getLayoutParams();
+            assertEquals("第 " + i + " 个按钮该等分宽度", 1f, params.weight, 0.001f);
+            assertEquals("宽度该交给权重算", 0, params.width);
+            assertNull("不该再套一层方框，图标直接铺在候选栏上",
+                    child.getBackground());
+            assertNotNull("每个按钮都该有个名字（无障碍也要用）",
+                    child.getContentDescription());
+        }
+
+        // 设置、光标、收起键盘这三个换成图标；左右箭头和 Tab 本来就是符号
+        assertTrue("设置该是图标", group.getChildAt(0) instanceof ImageView);
+        assertTrue("光标该是图标", group.getChildAt(1) instanceof ImageView);
+        assertTrue("收起键盘该是图标", group.getChildAt(5) instanceof ImageView);
+    }
+
+    @Test
+    public void 没有联想词时工具按钮铺满整行() throws Exception {
+        PinyinInputMethod service = startService();
+        service.setSuggestEnabledForTest(false);
+
+        assertTrue("关掉联想就没有联想词", service.visibleSuggestionsForTest().isEmpty());
+        assertEquals("联想区该收起来，把整行让给工具按钮",
+                View.GONE, service.candidateScrollForTest().getVisibility());
+        assertEquals(View.VISIBLE, service.toolBarForTest().getVisibility());
+    }
+
+    @Test
+    public void 有联想词时工具按钮让位() throws Exception {
+        PinyinInputMethod service = startService();
+        service.setPreviousWordForTest("今天");
+        assertFalse(service.visibleSuggestionsForTest().isEmpty());
+
+        assertEquals(View.VISIBLE, service.candidateScrollForTest().getVisibility());
+        assertEquals("正在往下点的时候，那一排操作图标不该挤在边上",
+                View.GONE, service.toolBarForTest().getVisibility());
+    }
+
+    @Test
+    public void 输入符号之后不再显示联想词() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+
+        service.setPreviousWordForTest("今天");
+        assertFalse("先得有联想词", service.visibleSuggestionsForTest().isEmpty());
+
+        service.onPunctuation("，");
+
+        assertEquals("符号该上屏", java.util.Arrays.asList("，"), committed);
+        assertTrue("符号落下之后不该还挂着联想词",
+                service.visibleSuggestionsForTest().isEmpty());
+        assertNull("上文也该忘掉，和按退格一个道理",
+                PinyinInputMethod.activeEngine().previousWord());
+        assertFalse("位置换回给工具按钮",
+                service.visibleToolsForTest().isEmpty());
+    }
+
+    /**
+     * 上滑出符号之后，候选栏也要清空 —— 这条原来漏了。
+     *
+     * 从字母键上滑打符号走的是 onSwipe，它只把字符写进输入框，没管候选栏，
+     * 于是屏幕上还挂着上一个词的联想词：一排和当前输入毫无关系的候选摆在那儿，
+     * 点下去就是错词。
+     */
+    @Test
+    public void 上滑出符号之后也要清空候选() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+
+        service.setPreviousWordForTest("今天");
+        assertFalse("先得有联想词", service.visibleSuggestionsForTest().isEmpty());
+        assertEquals(View.VISIBLE, service.candidateScrollForTest().getVisibility());
+
+        service.onSwipe("，");
+
+        assertEquals("符号该上屏", java.util.Arrays.asList("，"), committed);
+        assertTrue("上滑出符号之后不该还挂着联想词：" + service.visibleSuggestionsForTest(),
+                service.visibleSuggestionsForTest().isEmpty());
+        assertNull("上文也该忘掉，和按标点键一个道理",
+                PinyinInputMethod.activeEngine().previousWord());
+        assertEquals("候选那一栏该收起来",
+                View.GONE, service.candidateScrollForTest().getVisibility());
+        assertFalse("位置换回工具按钮", service.visibleToolsForTest().isEmpty());
+    }
+
+    @Test
+    public void 有联想词时按退格只收联想不动内容() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<String> deleted = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                deleted.add(beforeLength + "/" + afterLength);
+                return true;
+            }
+        });
+
+        service.setPreviousWordForTest("今天");
+        assertFalse("先得有联想词", service.visibleSuggestionsForTest().isEmpty());
+        assertEquals(View.GONE, service.toolBarForTest().getVisibility());
+
+        service.onBackspace();
+
+        assertTrue("想赶走一个猜测，不该顺手删掉已经打出来的字：" + deleted, deleted.isEmpty());
+        assertTrue("联想词该收起来", service.visibleSuggestionsForTest().isEmpty());
+        assertNull("上文也该忘掉，否则会对着一个已经删掉的词继续猜",
+                PinyinInputMethod.activeEngine().previousWord());
+        assertEquals("位置换回给工具按钮",
+                View.VISIBLE, service.toolBarForTest().getVisibility());
+        assertEquals(View.GONE, service.candidateScrollForTest().getVisibility());
+    }
+
+    @Test
+    public void 联想收起来之后再按退格才真的删字() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<String> deleted = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                deleted.add(beforeLength + "/" + afterLength);
+                return true;
+            }
+        });
+
+        service.setPreviousWordForTest("今天");
+        service.onBackspace();
+        assertTrue("第一下只是收联想", deleted.isEmpty());
+
+        service.onBackspace();
+        assertEquals("第二下没有联想了，该真的删一个", 1, deleted.size());
+        assertEquals("1/0", deleted.get(0));
+    }
+
+    /**
+     * 选中一段文字之后按退格，删的必须是选中的那段。
+     *
+     * 这里用真的 EditText 和真的 BaseInputConnection：这个 bug 就出在
+     * {@code deleteSurroundingText(1, 0)} 只认光标、看不见选区上，拿记账用的假
+     * Connection 是验不出来的 —— 它只会告诉你"删了一个"，却看不出删错了地方。
+     */
+    @Test
+    public void 选中文字后按退格删的是选中的内容() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText editor = new EditText(app());
+        editor.setText("今天天气很好");
+        // 选中「天气」（下标 2 到 4），光标停在选区末尾
+        editor.setSelection(2, 4);
+
+        // 用 EditText 自己产出的那条输入连接 —— 真机上输入法拿到的就是这一类。
+        // 手搓 new BaseInputConnection(view, true) 是接不上控件里的那篇文章的。
+        InputConnection ic = editor.onCreateInputConnection(new EditorInfo());
+        assertNotNull("EditText 该给得出输入连接", ic);
+        assertEquals("这条连接得先看得见选区", "天气", String.valueOf(ic.getSelectedText(0)));
+        attachInputConnection(service, ic);
+
+        service.onBackspace();
+
+        assertEquals("该删掉选中的那两个字，而不是光标前面那个字",
+                "今天很好", editor.getText().toString());
+        assertTrue("删完不该还留着选区",
+                editor.getSelectionStart() == editor.getSelectionEnd());
+    }
+
+    @Test
+    public void 没有选区时退格还是只删一个字() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText editor = new EditText(app());
+        editor.setText("今天天气很好");
+        // 没有选区，光标停在中间
+        editor.setSelection(4);
+
+        InputConnection ic = editor.onCreateInputConnection(new EditorInfo());
+        assertNotNull(ic);
+        assertNull("光标停着的时候就不该有选区", ic.getSelectedText(0));
+        attachInputConnection(service, ic);
+
+        service.onBackspace();
+
+        assertEquals("没选区时和以前一样，删光标前面那一个",
+                "今天天很好", editor.getText().toString());
+    }
+
+    @Test
+    public void 光标面板没有标题() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clickToolForTest("光标");
+        assertEquals("cursor", service.activePanelForTest());
+
+        List<String> labels = service.keyboardAreaLabelsForTest();
+        assertFalse("方向键和编辑键一眼就认得出来，不用再顶个标题：" + labels,
+                labels.contains("光标控制"));
+    }
+
+    @Test
+    public void 拼了拼音之后工具按钮让位给候选() throws Exception {
+        PinyinInputMethod service = startService();
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertTrue("有候选的时候不该还摆着工具按钮，实际：" + service.visibleToolsForTest(),
+                service.visibleToolsForTest().isEmpty());
+    }
+
+    @Test
+    public void 点设置按钮键盘区换成设置面板() throws Exception {
+        PinyinInputMethod service = startService();
+        assertEquals("keyboard", service.activePanelForTest());
+
+        service.clickToolForTest("设置");
+        assertEquals("settings", service.activePanelForTest());
+
+        List<String> labels = service.keyboardAreaLabelsForTest();
+        for (String expected : new String[]{"键盘高度", "主题颜色", "亮色", "暗色", "功能设置"}) {
+            assertTrue("设置面板里该有「" + expected + "」，实际：" + labels,
+                    labels.contains(expected));
+        }
+    }
+
+    @Test
+    public void 面板打开时返回键换成候选栏上的图标() throws Exception {
+        PinyinInputMethod service = startService();
+        assertFalse("还没开面板，不该有返回键", service.backToKeyboardShownForTest());
+
+        service.clickToolForTest("设置");
+        assertEquals("settings", service.activePanelForTest());
+        assertTrue("那一排该只剩「返回键盘」这一个图标", service.backToKeyboardShownForTest());
+        assertEquals("而且只摆它一个",
+                java.util.Arrays.asList("返回键盘"), service.visibleToolsForTest());
+        assertFalse("面板标题里不该再摆一个文字版返回按钮",
+                service.keyboardAreaLabelsForTest().contains("返回键盘"));
+
+        service.clickToolForTest("返回键盘");
+        assertEquals("keyboard", service.activePanelForTest());
+        assertFalse("回到键盘之后它就收起来", service.backToKeyboardShownForTest());
+    }
+
+    @Test
+    public void 点光标按钮键盘区换成光标面板() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clickToolForTest("光标");
+        assertEquals("cursor", service.activePanelForTest());
+
+        List<String> labels = service.keyboardAreaLabelsForTest();
+        // 左边一组编辑键、中间方向键、右边一组剪贴操作
+        for (String expected : new String[]{"Home", "End", "Del", "选择",
+                "↑", "←", "↓", "→", "全选", "剪切", "复制", "粘贴"}) {
+            assertTrue("光标面板里该有「" + expected + "」，实际：" + labels,
+                    labels.contains(expected));
+        }
+    }
+
+    /**
+     * 光标面板的键大小。
+     *
+     * 这一页最容易被摆坏：方向键那两行如果垫了空白格、或者中列给窄了，
+     * 方向键就会又小又扁地夹在两边宽键中间 —— 光看渲染图不一定看得出来，
+     * 得把量出来的 dp 卡住。
+     */
+    @Test
+    public void 光标面板的键大小合理() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clickToolForTest("光标");
+
+        View area = service.keyboardAreaForTest();
+        float density = area.getResources().getDisplayMetrics().density;
+        // 按 360dp 宽的标准手机来量。Robolectric 默认是 mdpi，直接写 1080 的话
+        // 等于铺了一块 1080dp 宽的虚拟屏，键宽会量出三倍多（踩过）
+        int width = Math.round(360 * density);
+        area.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        area.layout(0, 0, width, area.getMeasuredHeight());
+
+        int panelHeightDp = Math.round(area.getMeasuredHeight() / density);
+        java.util.Map<String, int[]> sizes = service.keyboardAreaSizesForTest();
+
+        // 方向键是这一页的主操作：又高又大，手指够得着
+        for (String arrow : new String[]{"↑", "←", "↓", "→"}) {
+            int[] size = sizes.get(arrow);
+            assertNotNull("该有「" + arrow + "」，实际：" + sizes.keySet(), size);
+            assertTrue("方向键「" + arrow + "」该有 50dp 宽，实际 " + size[0] + "dp",
+                    size[0] >= 50);
+            // 一格只有 36dp 上下，能到 70dp 就说明它确实占了两格高，没被空白格挤着
+            assertTrue("方向键「" + arrow + "」该占两格高（70dp 以上），实际 " + size[1] + "dp",
+                    size[1] >= 70);
+        }
+
+        // ↑ 该和 ↓ 一样宽，不然上下两个箭头的边缘对不齐（踩过：↑ 分到 59dp、↓ 54dp）
+        int upWidth = sizes.get("↑")[0];
+        int downWidth = sizes.get("↓")[0];
+        assertTrue("↑ 该和 ↓ 一样宽，实际 ↑ " + upWidth + "dp / ↓ " + downWidth + "dp",
+                Math.abs(upWidth - downWidth) <= 1);
+
+        // 文字键：够高能点，也别宽得把中间挤没
+        for (String label : new String[]{
+                "Home", "End", "Del", "选择", "全选", "剪切", "复制", "粘贴"}) {
+            int[] size = sizes.get(label);
+            assertNotNull("该有「" + label + "」，实际：" + sizes.keySet(), size);
+            assertTrue("文字键「" + label + "」该有 34dp 高，实际 " + size[1] + "dp",
+                    size[1] >= 34);
+            assertTrue("文字键「" + label + "」别超过 90dp 宽，实际 " + size[0] + "dp",
+                    size[0] <= 90);
+        }
+
+        // 整页比字母键盘还高就太占地方了
+        assertTrue("光标面板别超过 200dp，实际 " + panelHeightDp + "dp", panelHeightDp <= 200);
+    }
+
+    @Test
+    public void 面板打开时底部修饰键条还在() throws Exception {
+        PinyinInputMethod service = startService();
+        List<String> expected = java.util.Arrays.asList("Ctrl", "Alt", "Shift", "剪贴板");
+        assertEquals("底部该是这几个键，实际：" + service.visibleModifiersForTest(),
+                expected, service.visibleModifiersForTest());
+
+        service.clickToolForTest("设置");
+        assertEquals("打开面板之后这一排也不该消失",
+                expected, service.visibleModifiersForTest());
+    }
+
+    // ------------------------------------------------------------ 联想 ----
+
+    @Test
+    public void 上屏一个词之后候选栏会接着联想() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("你好");
+        assertTrue("候选里该有「你好」", index >= 0);
+        service.selectCandidateForTest(index);
+
+        assertFalse("上屏之后该接着猜下一个词，实际："
+                        + service.visibleSuggestionsForTest(),
+                service.visibleSuggestionsForTest().isEmpty());
+        assertTrue("此刻摆在候选栏上的是联想词，不是拼音候选",
+                service.visibleCandidatesForTest().isEmpty());
+        assertEquals("引擎里记的上文该是刚上屏的那个词", "你好",
+                PinyinInputMethod.activeEngine().previousWord());
+    }
+
+    @Test
+    public void 点了联想词之后会接着往下联想() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+
+        service.setPreviousWordForTest("今天");
+        List<String> first = service.visibleSuggestionsForTest();
+        assertFalse("该有联想词", first.isEmpty());
+
+        String picked = first.get(0);
+        service.clickSuggestionForTest(picked);
+
+        assertEquals("联想词该上屏", java.util.Arrays.asList(picked), committed);
+        assertEquals("上文该换成刚选的这个词", picked,
+                PinyinInputMethod.activeEngine().previousWord());
+        assertFalse("选完之后该顺着新词接着联想，这就是连续联想",
+                service.visibleSuggestionsForTest().isEmpty());
+    }
+
+    @Test
+    public void 关掉联想之后候选栏只剩工具按钮() throws Exception {
+        PinyinInputMethod service = startService();
+        service.setPreviousWordForTest("今天");
+        assertFalse("默认该是开着的", service.visibleSuggestionsForTest().isEmpty());
+
+        service.setSuggestEnabledForTest(false);
+
+        assertTrue("关掉之后不该再有联想词", service.visibleSuggestionsForTest().isEmpty());
+        assertFalse("工具按钮还得在", service.visibleToolsForTest().isEmpty());
+        assertFalse("这个开关该被记住",
+                app().getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
+                        .getBoolean("suggest", true));
+    }
+
+    // ------------------------------------------------------------ 主题 ----
+
+    @Test
+    public void 设置面板能切到暗色主题并且记住了() throws Exception {
+        PinyinInputMethod service = startService();
+        assertFalse("默认该是亮色", service.themeForTest().dark);
+
+        service.clickToolForTest("设置");
+        service.clickInKeyboardAreaForTest("暗色");
+
+        assertTrue("点了暗色该立刻生效", service.themeForTest().dark);
+        assertTrue("该记进偏好设置，下次开键盘还是暗的",
+                app().getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
+                        .getBoolean("dark", false));
+    }
+
+    @Test
+    public void 键盘高度滑块落在当前设置上() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clickToolForTest("设置");
+
+        View found = service.findInKeyboardAreaForTest("keyboardHeight");
+        assertNotNull("设置面板里该有键盘高度滑块", found);
+        android.widget.SeekBar bar = (android.widget.SeekBar) found;
+        assertEquals("滑块位置该对应默认的「标准」档",
+                KeyboardMetrics.progressFromScale(
+                        KeyboardMetrics.scaleForStep(KeyboardMetrics.DEFAULT_STEP)),
+                bar.getProgress());
+    }
+
+    // -------------------------------------------------- 粘滞修饰键 ----
+
+    @Test
+    public void 点亮Ctrl之后按字母发的是组合键() throws Exception {
+        PinyinInputMethod service = startService();
+
+        final List<String> keyEvents = new ArrayList<>();
+        final List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                    keyEvents.add(event.getKeyCode() + "@" + event.getMetaState());
+                }
+                return true;
+            }
+
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+
+        assertFalse(service.modifierActiveForTest(PinyinInputMethod.ctrlForTest()));
+        service.toggleModifierForTest(PinyinInputMethod.ctrlForTest());
+        assertTrue("点一下该亮起来",
+                service.modifierActiveForTest(PinyinInputMethod.ctrlForTest()));
+
+        service.onLetter('c');
+
+        int expectedMeta = android.view.KeyEvent.META_CTRL_ON
+                | android.view.KeyEvent.META_CTRL_LEFT_ON;
+        assertTrue("该发出去一个 Ctrl+C，实际：" + keyEvents,
+                keyEvents.contains(android.view.KeyEvent.KEYCODE_C + "@" + expectedMeta));
+        assertTrue("组合键不该走拼音", service.composingForTest().isEmpty());
+        assertTrue("也不该当成普通字符上屏", committed.isEmpty());
+        assertFalse("发完该自动熄灭",
+                service.modifierActiveForTest(PinyinInputMethod.ctrlForTest()));
+    }
+
+    @Test
+    public void 同时点亮Ctrl和Shift会带上两个修饰位() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> metas = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                    metas.add(event.getMetaState());
+                }
+                return true;
+            }
+        });
+
+        service.toggleModifierForTest(PinyinInputMethod.ctrlForTest());
+        service.toggleModifierForTest(PinyinInputMethod.shiftForTest());
+        service.onLetter('a');
+
+        assertEquals("一次组合键该只有一个按下事件", 1, metas.size());
+        int meta = metas.get(0);
+        assertTrue("该带 Ctrl 位", (meta & android.view.KeyEvent.META_CTRL_ON) != 0);
+        assertTrue("该带 Shift 位", (meta & android.view.KeyEvent.META_SHIFT_ON) != 0);
+    }
+
+    // ------------------------------------------------------------ 剪贴板 ----
+
+    @Test
+    public void 工具栏的左右键和Tab发的是按键事件() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> codes = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                    codes.add(event.getKeyCode());
+                }
+                return true;
+            }
+        });
+
+        service.clickToolForTest("←");
+        service.clickToolForTest("→");
+        service.clickToolForTest("Tab");
+
+        assertEquals("该依次发左、右、Tab 三个按键",
+                java.util.Arrays.asList(
+                        android.view.KeyEvent.KEYCODE_DPAD_LEFT,
+                        android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+                        android.view.KeyEvent.KEYCODE_TAB),
+                codes);
+    }
+
+    @Test
+    public void 光标面板的选择模式让方向键带上Shift() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> metas = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                    metas.add(event.getMetaState());
+                }
+                return true;
+            }
+        });
+
+        service.clickToolForTest("光标");
+
+        // 没开选择模式时，方向键就是纯移动光标
+        service.clickInKeyboardAreaForTest("→");
+        assertEquals(1, metas.size());
+        assertEquals("没开选择时不该带修饰位", 0, metas.get(0).intValue());
+
+        service.clickInKeyboardAreaForTest("选择");
+        service.clickInKeyboardAreaForTest("→");
+        assertEquals(2, metas.size());
+        assertTrue("开了选择之后方向键该按住 shift 划选",
+                (metas.get(1) & android.view.KeyEvent.META_SHIFT_ON) != 0);
+    }
+
+    @Test
+    public void 复制之后剪贴板历史会记下来() throws Exception {
+        PinyinInputMethod service = startService();
+        assertTrue("一开始该是空的", service.clipboardForTest().isEmpty());
+
+        android.content.ClipboardManager manager =
+                (android.content.ClipboardManager) app()
+                        .getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+        manager.setPrimaryClip(
+                android.content.ClipData.newPlainText("label", "复制的一段话"));
+
+        service.captureClipboardForTest();
+
+        assertEquals(1, service.clipboardForTest().size());
+        assertEquals("复制的一段话", service.clipboardForTest().get(0));
+    }
+
+    @Test
+    public void 点剪贴板键换成剪贴板面板() throws Exception {
+        PinyinInputMethod service = startService();
+        View clipboardKey = service.findInModifierBarForTest("clipboard");
+        assertNotNull("底部条上该有剪贴板键", clipboardKey);
+        clipboardKey.performClick();
+
+        assertEquals("clipboard", service.activePanelForTest());
+        List<String> labels = service.keyboardAreaLabelsForTest();
+        assertTrue("剪贴板面板该有标题，实际：" + labels, labels.contains("剪贴板"));
+        assertTrue("返回键在候选栏上", service.backToKeyboardShownForTest());
+    }
+
+    @Test
+    public void 剪贴板历史里点一条会粘进输入框() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+
+        service.clipboardForTest().add("先前复制的地址");
+        service.findInModifierBarForTest("clipboard").performClick();
+        assertEquals("clipboard", service.activePanelForTest());
+
+        service.clickInKeyboardAreaForTest("先前复制的地址");
+
+        assertEquals("该把那条内容粘出去",
+                java.util.Arrays.asList("先前复制的地址"), committed);
+        assertEquals("粘完该回到键盘", "keyboard", service.activePanelForTest());
+    }
+
+    // ------------------------------------------------------------ 工具 ----
+
+    private static boolean contains(List<PinyinDict.Entry> list, String word) {
+        for (PinyinDict.Entry entry : list) {
+            if (entry.word.equals(word)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void tap(View view, float x, float y) {
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 40, MotionEvent.ACTION_UP, x, y, 0));
+    }
+
+    /**
+     * 等一个条件成立。引擎是在后台线程加载的，加载完往主线程 post 一个结果，
+     * 所以要一边 sleep 一边把主线程的任务跑掉，不然那个 post 永远轮不到执行。
+     */
+    private static boolean waitFor(BooleanSupplier condition, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle();
+            if (condition.getAsBoolean()) {
+                return true;
+            }
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        return condition.getAsBoolean();
+    }
+
+    /** 把所有按键回调记成字符串，方便断言。 */
+    private static final class RecordingListener implements KeyboardView.Listener {
+        private final List<String> events;
+
+        RecordingListener(List<String> events) {
+            this.events = events;
+        }
+
+        @Override
+        public void onLetter(char c) {
+            events.add("letter:" + c);
+        }
+
+        @Override
+        public void onShiftChanged(boolean shifted) {
+            events.add("shift:" + shifted);
+        }
+
+        @Override
+        public void onBackspace() {
+            events.add("backspace");
+        }
+
+        @Override
+        public void onEnter() {
+            events.add("enter");
+        }
+
+        @Override
+        public void onSpace() {
+            events.add("space");
+        }
+
+        @Override
+        public void onToggleLanguage() {
+            events.add("lang");
+        }
+
+        @Override
+        public void onPunctuation(String text) {
+            events.add("punct:" + text);
+        }
+
+        @Override
+        public void onSwipe(String text) {
+            events.add("swipe:" + text);
+        }
+    }
+}

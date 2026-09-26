@@ -1,0 +1,8 @@
+# 源码统一用 LF 存，Windows 上不再自动转 CRLF，
+# 免得每次检出都把每个文件标成"已修改"。
+* text=auto eol=lf
+
+# 词库、模型、语料压缩包一律按二进制对待，不做换行转换
+*.dict binary
+*.model binary
+*.gz binary

@@ -1,0 +1,28 @@
+# 构建工具链：JDK 17 / Android SDK / Gradle 缓存，共约 3 GB。
+# 由 tools\setup-toolchain.ps1 生成，随时可以重新拉一份，不该进仓库。
+tools-cache/
+
+# Gradle 与 Android 的构建产物
+.gradle/
+build/
+local.properties
+
+# 打包出来的 APK。每次构建都能重新生成，而且二进制没法 diff，
+# 所以历史版本留在 dist\ 里但不入库。
+dist/
+
+# 临时诊断输出
+diag.txt
+*.log
+
+# 词库构建过程中的中间产物与探查输出：
+# .probe\cedict.txt 是 data\cedict.txt.gz 解压出来的，*.law 是早期
+# 法律语料版本的模型，其余是各次实验的日志，都能重新生成。
+tools/dict/.probe/
+
+# 编辑器与操作系统
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

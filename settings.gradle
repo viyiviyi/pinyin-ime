@@ -1,0 +1,28 @@
+pluginManagement {
+    repositories {
+        // 国内网络：dl.google.com / repo1.maven.org 直连不通，走阿里云镜像
+        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = 'pinyin-ime'
+// 纯 Java 的输入法核心：拼音切分、词典、候选排序、端侧模型、在线学习。
+// 不依赖 Android，所以能在 JVM 上直接跑单元测试。
+include ':engine'
+// Android 外壳：InputMethodService、键盘界面、模型资产的加载与落盘。
+include ':app'

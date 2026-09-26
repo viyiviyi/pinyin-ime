@@ -1,0 +1,1567 @@
+package com.dsh.pinyinime;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.AttributeSet;
+import android.view.MotionEvent;
+import android.view.View;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+
+/**
+ * 自绘的 QWERTY 键盘。
+ *
+ * 没有用一堆 Button 拼：输入法每次弹出都要重新测量布局，按钮越多越慢，
+ * 而且按键的按下反馈、圆角、字号在一堆 View 里很难统一。自己画的话，
+ * 整个键盘就是一次 onDraw，触摸命中也是自己算，反而更简单。
+ *
+ * 每个键支持**上滑**：按住某个键往上一推，送出的不是字母而是它右上角标着的
+ * 那个字符。第一排是数字 1-0，后两排是常用的符号 —— 这样不用切键盘就能打
+ * 数字和标点。
+ *
+ * 高度按宽度推出来（大约宽度的 0.55 倍），这样在手机上单手够得着，
+ * 也不会把输入框挤没。
+ */
+public class KeyboardView extends View {
+
+    /** 按键回调。 */
+    public interface Listener {
+        void onLetter(char c);
+
+        void onShiftChanged(boolean shifted);
+
+        void onBackspace();
+
+        void onEnter();
+
+        void onSpace();
+
+        void onToggleLanguage();
+
+        void onPunctuation(String text);
+
+        /** 上滑出来的字符（数字、符号）。 */
+        void onSwipe(String text);
+    }
+
+    /** 特殊键的动作码，用负数避开普通字符。 */
+    private static final int CODE_SHIFT = -1;
+    private static final int CODE_BACKSPACE = -2;
+    private static final int CODE_ENTER = -3;
+    private static final int CODE_SPACE = -4;
+    private static final int CODE_LANGUAGE = -5;
+    /** 切到数字页 / 符号页 / 字母页。 */
+    private static final int CODE_PAGE_NUMBERS = -6;
+    private static final int CODE_PAGE_SYMBOLS = -7;
+    private static final int CODE_PAGE_LETTERS = -8;
+    /**
+     * 网格页左侧 tab 的基址。
+     *
+     * tab 需要知道自己是第几个，而动作码只有一个整数可用，所以用
+     * {@code CODE_GRID_TAB - 下标} 来编码：比这个基址还小的码一律当成 tab。
+     */
+    private static final int CODE_GRID_TAB = -200;
+
+    /** 键盘当前摆的是哪一页。 */
+    public static final int PAGE_LETTERS = 0;
+    /**
+     * 数字 + 符号。
+     *
+     * 它们合在一页里：左边一列 tab（数字 / 最近 / 各种符号分类），右边是按格排的
+     * 内容。做成上下两级（先进数字页、再按"符号"进符号页）的话，从数字跳到某个
+     * 符号分类要点两次，回来又要再点两次。
+     */
+    public static final int PAGE_GRID = 1;
+
+    /** 键盘上的键分属哪一块。 */
+    private static final int AREA_MAIN = 0;
+    private static final int AREA_TAB = 1;
+    private static final int AREA_GRID = 2;
+    /** 网格页右边那一列（加减等号、回键盘）。 */
+    private static final int AREA_SIDE = 3;
+
+    /** 一行按键：标签 + 上滑字符 + 宽度权重 + 动作码。 */
+    private static final class KeySpec {
+        final String label;
+        /** 上滑时输出的字符；null 表示这个键没有上滑动作。 */
+        final String swipeLabel;
+        final float weight;
+        final int code;
+        /** 上滑触发的是动作而不是字符时，动作码写在这里；0 表示上滑就是出字符。 */
+        final int swipeCode;
+        /**
+         * 英文模式下换用的主字符；null 表示只做"全角转半角"。
+         *
+         * 需要它的原因：中文的「。」转半角就是「.」，而底排本来就有一个「.」键
+         * （上滑出感叹号）—— 两个键会一模一样。所以「。」在英文模式下让位给
+         * 反引号，底排于是成为 `, _ / .` 加一个反引号。
+         *
+         * 只有主字符需要这个口子。上滑一律走"全角转半角"（见 {@link #swipeOutputOf}）：
+         * 问号、冒号、分号、括号的中文形在英文模式下正好都该出半角，没有哪个键的
+         * 上滑需要换成别的字符。
+         */
+        final String englishLabel;
+
+        KeySpec(String label, String swipeLabel, float weight, int code, int swipeCode,
+                String englishLabel) {
+            this.label = label;
+            this.swipeLabel = swipeLabel;
+            this.weight = weight;
+            this.code = code;
+            this.swipeCode = swipeCode;
+            this.englishLabel = englishLabel;
+        }
+
+        KeySpec(String label, String swipeLabel, float weight, int code, int swipeCode) {
+            this(label, swipeLabel, weight, code, swipeCode, null);
+        }
+
+        KeySpec(String label, String swipeLabel, float weight, int code) {
+            this(label, swipeLabel, weight, code, 0);
+        }
+
+        KeySpec(String label, String swipeLabel, int code) {
+            this(label, swipeLabel, 1f, code, 0);
+        }
+
+        KeySpec(String label, float weight, int code) {
+            this(label, null, weight, code, 0);
+        }
+
+        KeySpec(String label, int code) {
+            this(label, null, 1f, code, 0);
+        }
+
+        /**
+         * 照抄一份，只换宽度权重。
+         *
+         * 底排的宽度得照着**上一排**的字母键反推，静态表里写不出来
+         * （见 {@link #bottomRowSpecs}），只能在布局的时候现造。
+         */
+        KeySpec withWeight(float newWeight) {
+            return new KeySpec(label, swipeLabel, newWeight, code, swipeCode, englishLabel);
+        }
+    }
+
+    /** 字母页：主键盘。 */
+    private static final KeySpec[][] LETTERS_LAYOUT = {
+            {
+                    new KeySpec("q", "1", 'q'), new KeySpec("w", "2", 'w'),
+                    new KeySpec("e", "3", 'e'), new KeySpec("r", "4", 'r'),
+                    new KeySpec("t", "5", 't'), new KeySpec("y", "6", 'y'),
+                    new KeySpec("u", "7", 'u'), new KeySpec("i", "8", 'i'),
+                    new KeySpec("o", "9", 'o'), new KeySpec("p", "0", 'p'),
+            },
+            {
+                    // a 和 l 加宽 1.3 倍。它们在小指最外侧，又挨着屏幕边缘，
+                    // 标准宽度下最容易点偏 —— 而点偏的代价是整整一个字母。
+                    //
+                    // 上滑这一排是「～@#$%&*（）」，正好九个符号对九个键。
+                    // 括号用了全角，英文模式下会自动转成半角（见 toHalfWidth）。
+                    new KeySpec("a", "～", 1.3f, 'a'), new KeySpec("s", "@", 's'),
+                    new KeySpec("d", "#", 'd'), new KeySpec("f", "$", 'f'),
+                    new KeySpec("g", "%", 'g'), new KeySpec("h", "&", 'h'),
+                    new KeySpec("j", "*", 'j'), new KeySpec("k", "（", 'k'),
+                    new KeySpec("l", "）", 1.3f, 'l'),
+            },
+            {
+                    // 大小写切换收成和字母键一样宽（它按得远不如字母频繁），
+                    // 让出来的宽度全给退格 —— 退格要长按连发，而且点偏的代价是删错字，
+                    // 是最该宽的那一个。
+                    new KeySpec("⇧", 1.0f, CODE_SHIFT),
+                    // 上滑这一排是「+-'"：；、」，七个符号对七个键
+                    new KeySpec("z", "+", 'z'), new KeySpec("x", "-", 'x'),
+                    new KeySpec("c", "'", 'c'), new KeySpec("v", "\"", 'v'),
+                    new KeySpec("b", "：", 'b'), new KeySpec("n", "；", 'n'),
+                    new KeySpec("m", "、", 'm'),
+                    new KeySpec("⌫", 1.6f, CODE_BACKSPACE),
+            },
+            {
+                    // 底排：中/英、逗号、下划线、空格、斜杠、点号、句号、回车。
+                    //
+                    // 注意：**这一排的权重表里写多少都不作数**。别的排是"行内按权重
+                    // 分"，这一排要的是"和外一排的键一样宽" —— 五个符号键和中/英都
+                    // 跟上一排的字母键对齐，空格比它宽一点点，剩下的全给回车。
+                    // 上一排是 9 个键、这一排是 8 个，两边的可用宽度和总权重都不
+                    // 一样，比例还随键盘高度系数轻微变化，权重表里凑不出精确值。
+                    // 真正生效的是 bottomRowSpecs()，它按上一排的字母键反推像素宽。
+                    new KeySpec("中/英", 1f, CODE_LANGUAGE),
+                    // 逗号上滑开数字键盘
+                    new KeySpec("，", "123", 1f, 0, CODE_PAGE_NUMBERS),
+                    // 下划线键，上滑是等号
+                    new KeySpec("_", "=", 1f, 0),
+                    new KeySpec("空格", 1f, CODE_SPACE),
+                    // 斜杠键，上滑是反斜杠
+                    new KeySpec("/", "\\", 1f, 0),
+                    // 点号键，上滑是感叹号
+                    new KeySpec(".", "!", 1f, 0),
+                    // 句号键，上滑是问号。
+                    // 英文模式下主字符换用反引号 —— 因为「。」转半角就是「.」，
+                    // 而左边已经有一个「.」键了，两个键一模一样没意义。
+                    // 上滑不另配：英文模式下「？」自己会转成半角的「?」，
+                    // 位置和中文模式完全一致。
+                    new KeySpec("。", "？", 1f, 0, 0, "`"),
+                    new KeySpec("↵", 1f, CODE_ENTER),
+            },
+    };
+
+    /**
+     * 网格页左侧的 tab。
+     *
+     * 头两个是「数字」和「最近」，后面才是各个符号分类 —— "数字键盘和符号分类放到
+     * 同一个操作层级"就是这个意思：它们都是这一列里平级的选项，而不是"先进数字页、
+     * 再想办法找符号"。
+     *
+     * 这里没有"回字母页"那一项：出口挪到右边那一列的最后一格了，不用在一列
+     * 可滚动的选项里翻找。
+     *
+     * 名字都压在两个字以内：这一列被收窄到了 144 像素（屏宽的 13%），四个字排不下，
+     * 绘制时会被自动压成很小的一号字。所以「中文符号」「英文符号」在这儿的标签是
+     * 「中文」「英文」—— 在符号面板这个上下文里，不会跟输入模式的中英切换搞混。
+     */
+    private static final String[] GRID_TABS = {
+            "数字", "最近", "常用", "中文", "英文",
+            "括号", "数学", "货币", "箭头", "序号", "特殊",
+    };
+
+    /** 网格页最下面那一排：空格、删除、回键盘。只有符号屏才有它。 */
+    private static final String[] GRID_FUNCTION_LABELS = {"空格", "⌫", "回键盘"};
+    private static final int[] GRID_FUNCTION_CODES = {
+            CODE_SPACE, CODE_BACKSPACE, CODE_PAGE_LETTERS,
+    };
+    private static final float[] GRID_FUNCTION_WEIGHTS = {3f, 1.5f, 1.5f};
+
+    /**
+     * 数字屏右边那一列：加减等号，外加一个回键盘 —— 一行一个。
+     *
+     * 加减等号直接用字符码当动作码：它们不走拼音，和九宫格里的数字是同一条路。
+     *
+     * **只有数字屏才有这一列。** 数字屏底下不挂功能排（九宫格自带退格就够了），
+     * 没有这一列就没有回字母页的路。符号屏底下本来就挂着一排
+     * （空格/删除/回键盘），再摆一列就是同一屏上两个「回键盘」。
+     */
+    private static final String[] GRID_SIDE_LABELS = {"+", "-", "=", "回键盘"};
+    private static final int[] GRID_SIDE_CODES = {'+', '-', '=', CODE_PAGE_LETTERS};
+
+    /** 数字 tab 的内容：九宫格。 */
+    private static final KeySpec[] NUMBER_GRID = {
+            new KeySpec("1", '1'), new KeySpec("2", '2'), new KeySpec("3", '3'),
+            new KeySpec("4", '4'), new KeySpec("5", '5'), new KeySpec("6", '6'),
+            new KeySpec("7", '7'), new KeySpec("8", '8'), new KeySpec("9", '9'),
+            new KeySpec(".", 0), new KeySpec("0", '0'), new KeySpec("⌫", CODE_BACKSPACE),
+    };
+    /** 九宫格三列，符号一格五个。 */
+    private static final int NUMBER_COLUMNS = 3;
+    private static final int SYMBOL_COLUMNS = 5;
+    /**
+     * 网格页一共几行 —— 和别的页一样四行，切页时键盘高度不跳。
+     *
+     * 注意这四行里头，数字屏整屏都是格子；符号屏的**最后一排**要留给空格和删除，
+     * 所以只剩三行给符号。
+     */
+    private static final int GRID_CONTENT_ROWS = 4;
+    /** 「最近」那个 tab 最多记多少个符号。 */
+    private static final int MAX_RECENT_SYMBOLS = 40;
+
+    /**
+     * 符号页的内容，一个分类一行五个。数目不必一样：中文是二十个铺四行，
+     * 英文是三十二个（整套 ASCII 标点）铺七行，滚一下就能看全。
+     *
+     * 分类的切法照着百度输入法那个符号面板：先分**中英文**，再按用途分
+     * （括号、数学、货币、箭头、序号、特殊）。
+     *
+     * 「常用」和「中文」看着像，其实切的角度不同：常用是"日常最高频的混排那一批"，
+     * 中文是"中文排版里一整套全角标点"，收得比常用更全（右侧的 `】` 之类只有在这里
+     * 才找得到）。分类之间本来就允许重叠 —— 同一个符号从哪个入口进去都能拿到，
+     * 比"只此一处"好找。
+     *
+     * 「英文」补的是真正缺的那一块：全套半角 ASCII 标点。以前想在中文模式下打一个
+     * `~` 或者 `{`，只能先把输入法整个切到英文模式，再从字母键的上滑里去找。
+     */
+    private static final String[][] SYMBOL_CATEGORIES = {
+            {
+                    "，", "。", "、", "；", "：", "？", "！", "…", "—", "～",
+                    "·", "“", "”", "‘", "’", "（", "）", "《", "》", "【",
+            },
+            {
+                    // 中文：一整套全角标点。比「常用」多出收尾的那几个
+                    "，", "。", "、", "；", "：", "？", "！", "…", "—", "～",
+                    "“", "”", "‘", "’", "（", "）", "《", "》", "【", "】",
+            },
+            {
+                    // 英文：整套半角 ASCII 标点，按码位排，找起来有规律
+                    "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*",
+                    "+", ",", "-", ".", "/", ":", ";", "<", "=", ">",
+                    "?", "@", "[", "\\", "]", "^", "_", "`", "{", "|",
+                    "}", "~",
+            },
+            {
+                    // 括号：每一对的两个都摆出来。以前这里只有收尾的那一半，
+                    // 开头的「（」「《」得回「常用」里找，凑不成对。
+                    "（", "）", "《", "》", "【", "】", "「", "」", "『", "』",
+                    "〈", "〉", "〔", "〕", "〖", "〗", "｛", "｝", "［", "］",
+                    "﹙", "﹚", "﹝", "﹞", "〝",
+            },
+            {
+                    "＋", "－", "×", "÷", "＝", "≠", "≈", "≤", "≥", "±",
+                    "∞", "∑", "∏", "√", "∫", "∴", "∵", "∈", "∪", "∩",
+            },
+            {
+                    "￥", "＄", "€", "£", "₩", "₽", "¢", "₪", "₫", "₴",
+                    "₦", "₱", "฿", "₭", "₮", "₲", "₸", "₺", "₼", "₾",
+            },
+            {
+                    "←", "→", "↑", "↓", "↔", "↕", "⇐", "⇒", "⇔", "⇧",
+                    "⇩", "⇦", "⇨", "↗", "↘", "↙", "↖", "↩", "↪", "↻",
+            },
+            {
+                    "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
+                    "⑴", "⑵", "⑶", "⑷", "⑸", "⑹", "⑺", "⑻", "⑼", "⑽",
+            },
+            {
+                    "※", "★", "☆", "♥", "♦", "♣", "♠", "♂", "♀", "℃",
+                    "°", "§", "¶", "©", "®", "™", "✓", "✗", "✚", "✖",
+            },
+    };
+
+    /** 布局算好之后的一个按键。 */
+    private static final class Key {
+        /**
+         * 普通键对应的那条规格；网格页里现造的键这里是 null。
+         *
+         * 留着它，是因为键面上的字并非一成不变 —— 中英切换要显示「中」还是「英」、
+         * 大小写要显示 ⇧ 还是 ⇪，都得到绘制那一刻才算。之前把 label 在布局时就
+         * 算死存进 Key，结果切换状态只 invalidate 不重新布局，键面上的字压根不刷新，
+         * 用户当然"看不出现在是中文还是英文"。
+         */
+        final KeySpec spec;
+        /** 基础文字。测试和无障碍描述用这个。 */
+        final String label;
+        final String swipeLabel;
+        final int code;
+        /** 上滑触发的动作码；0 表示上滑就是出 swipeLabel 那个字符。 */
+        final int swipeCode;
+        /** 这个键属于哪一块：普通键、左侧 tab、还是右侧格子。 */
+        final int area;
+        final RectF bounds = new RectF();
+
+        Key(KeySpec spec, int area) {
+            this.spec = spec;
+            this.label = spec.label;
+            this.swipeLabel = spec.swipeLabel;
+            this.code = spec.code;
+            this.swipeCode = spec.swipeCode;
+            this.area = area;
+        }
+
+        /** 网格页里现造的键（tab、符号格子），文字是固定的。 */
+        Key(String label, int code, int area) {
+            this.spec = null;
+            this.label = label;
+            this.swipeLabel = null;
+            this.code = code;
+            this.swipeCode = 0;
+            this.area = area;
+        }
+    }
+
+    private final Paint keyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final List<Key> keys = new ArrayList<>();
+
+    private ImeTheme theme = ImeTheme.of(ImeTheme.LIGHT);
+    /** 键盘高度的缩放系数，由设置里的滑块给。 */
+    private float heightScale = 1f;
+
+    private Listener listener;
+    private boolean shifted;
+    private boolean english;
+    /** 当前摆的是哪一页。 */
+    private int page = PAGE_LETTERS;
+    /**
+     * 当前这一页的行布局。
+     *
+     * 不每次现算，是因为网格页之外的三页都是固定的几张表，而 onMeasure 和 onDraw
+     * 都会被调用不止一次。
+     */
+    private KeySpec[][] activeLayout = LETTERS_LAYOUT;
+
+    // ---- 网格页（数字 + 符号）----
+
+    /** 左侧那一列 tab，以及右侧那一片格子。分开存是因为它们的坐标算法不一样。 */
+    private final List<Key> tabKeys = new ArrayList<>();
+    private final List<Key> gridKeys = new ArrayList<>();
+    /** 最下面那一排功能键。它们横跨整个宽度，单独放，免得和左边的 tab 区撞上。 */
+    private final List<Key> functionKeys = new ArrayList<>();
+    /** 右边那一列（加减等号、回键盘）。 */
+    private final List<Key> sideKeys = new ArrayList<>();
+    /** 当前选中的 tab：0 是数字，1 是最近，2 往后是各个符号分类。 */
+    private int gridTab = 0;
+    /** 两侧各自的纵向滚动偏移。 */
+    private float tabScroll;
+    private float gridScroll;
+    /** 网格页这次触摸是不是已经变成滚动了。滚过就不算点选。 */
+    private boolean gridScrolling;
+    /** 中间那片内容区的左右边界，用来区分这次触摸落的是 tab、内容还是右边那一列。 */
+    private float gridLeft;
+    private float gridRight;
+    /** 曾经输入过的符号，最近的在最前面。 */
+    private final Deque<String> recentSymbols = new ArrayDeque<>();
+    /** 手指按下时按到的键。整段手势都以它为参照，不跟着手指跑。 */
+    private Key downKey;
+    /** 手指当前所在（用来画高亮）。 */
+    private Key pressedKey;
+    private float rowHeight;
+    private float keyGap;
+
+    /** 手指按下的位置和"已经推上去"的状态，用来判断上滑。 */
+    private float downY;
+    private boolean swipeArmed;
+    private float swipeThreshold;
+
+    /** 长按多久之后开始连续触发。 */
+    private static final long REPEAT_START_DELAY_MS = 400L;
+    /** 连续触发的间隔。 */
+    private static final long REPEAT_INTERVAL_MS = 55L;
+
+    private final Handler repeatHandler = new Handler(Looper.getMainLooper());
+    private Runnable repeatTask;
+    /** 这一次长按有没有真的连续触发过。触发过的话，抬手时就不再补一下了。 */
+    private boolean repeated;
+
+    public KeyboardView(Context context) {
+        this(context, null);
+    }
+
+    public KeyboardView(Context context, AttributeSet attrs) {
+        super(context, attrs);
+        textPaint.setColor(theme.keyText);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        keyPaint.setStyle(Paint.Style.FILL);
+        setFocusable(true);
+    }
+
+    public void setListener(Listener listener) {
+        this.listener = listener;
+    }
+
+    /** 换配色。整套界面自己画，所以换主题只要重画一次。 */
+    public void setTheme(ImeTheme theme) {
+        this.theme = theme == null ? ImeTheme.of(ImeTheme.LIGHT) : theme;
+        textPaint.setColor(this.theme.keyText);
+        invalidate();
+        requestLayout();
+    }
+
+    public ImeTheme theme() {
+        return theme;
+    }
+
+    /**
+     * 键盘高度系数。高度是按宽度推出来的，这里乘一下就能整体长高长矮。
+     * 改了要重新测量，不然只有下一次布局才生效。
+     */
+    public void setHeightScale(float scale) {
+        float bounded = KeyboardMetrics.sanitize(scale);
+        if (Math.abs(bounded - heightScale) < 0.001f) {
+            return;
+        }
+        heightScale = bounded;
+        requestLayout();
+        invalidate();
+    }
+
+    public float heightScale() {
+        return heightScale;
+    }
+
+    public boolean isShifted() {
+        return shifted;
+    }
+
+    public void setShifted(boolean shifted) {
+        this.shifted = shifted;
+        invalidate();
+    }
+
+    /** 英文模式下字母直接上屏，不做拼音。 */
+    public void setEnglish(boolean english) {
+        this.english = english;
+        invalidate();
+    }
+
+    // --------------------------------------------------------- 尺寸 ----
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int width = MeasureSpec.getSize(widthMeasureSpec);
+        if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) {
+            width = getResources().getDisplayMetrics().widthPixels;
+        }
+        // 十列排下来每个键大约这么宽，行高取它的 1.4 倍，手指点得中
+        rowHeight = width / 10f * 1.4f * heightScale;
+        keyGap = rowHeight * 0.09f;
+        swipeThreshold = rowHeight * 0.35f;
+        // 网格页和别的页一样四行
+        int rows = page == PAGE_GRID ? GRID_CONTENT_ROWS : activeLayout.length;
+        int height = Math.round(rowHeight * rows);
+        setMeasuredDimension(width, height);
+        layoutKeys(width, height);
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (rowHeight <= 0) {
+            int rows = page == PAGE_GRID ? GRID_CONTENT_ROWS : activeLayout.length;
+            rowHeight = h / (float) rows;
+            keyGap = rowHeight * 0.09f;
+            swipeThreshold = rowHeight * 0.35f;
+        }
+        layoutKeys(w, h);
+        textPaint.setTextSize(rowHeight * 0.42f);
+    }
+
+    private void layoutKeys(int width, int height) {
+        keys.clear();
+        tabKeys.clear();
+        gridKeys.clear();
+        functionKeys.clear();
+        sideKeys.clear();
+        if (page == PAGE_GRID) {
+            layoutGrid(width, height);
+            return;
+        }
+        for (int r = 0; r < activeLayout.length; r++) {
+            KeySpec[] row = activeLayout[r];
+            // 底排的宽度是照着它上面那一排反推的，不能直接用表里的权重
+            if (r > 0 && r == activeLayout.length - 1) {
+                row = bottomRowSpecs(row, activeLayout[r - 1], width);
+            }
+            float totalWeight = 0f;
+            for (KeySpec spec : row) {
+                totalWeight += spec.weight;
+            }
+            // 行宽留出左右边距，行内按键按权重分
+            float usable = width - keyGap * (row.length + 1);
+            float x = keyGap;
+            float top = r * rowHeight + keyGap;
+            float bottom = (r + 1) * rowHeight - keyGap;
+            for (KeySpec spec : row) {
+                float w = usable * (spec.weight / totalWeight);
+                Key key = new Key(spec, AREA_MAIN);
+                key.bounds.set(x, top, x + w, bottom);
+                keys.add(key);
+                x += w + keyGap;
+            }
+        }
+    }
+
+    /**
+     * 空格比一个普通字母键宽多少。
+     *
+     * 1.5625 = 1.25 × 1.25：先在"比字母键宽四分之一"上定下来，后来整体又加宽了
+     * 四分之一 —— 早先那个宽度看着不像个空格键。加宽的宽度只能从回车身上出，
+     * 因为这一排除了空格就只有回车拿的是"剩下的全部"。
+     */
+    private static final float SPACE_WIDTH_FACTOR = 1.5625f;
+    /** 回车至少留这么宽，免得极窄的宽度下被挤没。 */
+    private static final float ENTER_MIN_FACTOR = 1.2f;
+
+    /**
+     * 底排的宽度。
+     *
+     * 规则：五个符号键和中/英都跟**上一排的字母键**一样宽；空格宽
+     * {@link #SPACE_WIDTH_FACTOR} 倍；剩下的全给回车。
+     *
+     * 实现上把"想要多少像素"直接当成权重用：行内分配是
+     * {@code w = usable * (weight / totalWeight)}，只要这一排的权重之和等于
+     * usable，分配出来的宽度就正好等于权重本身。于是这里不必去解比例方程，
+     * 算出来的宽度是精确值而不是近似值 —— 键盘高度系数一改，比例会动，
+     * 写死的权重表就对不上了。
+     */
+    private KeySpec[] bottomRowSpecs(KeySpec[] row, KeySpec[] above, int width) {
+        float unit = unitWidth(above, width);
+        float usable = width - keyGap * (row.length + 1);
+        KeySpec[] out = new KeySpec[row.length];
+        float used = 0f;
+        for (int i = 0; i < row.length; i++) {
+            KeySpec spec = row[i];
+            float want;
+            if (spec.code == CODE_ENTER) {
+                // 回车占位，等别的都定下来之后再吃剩下的
+                want = 0f;
+            } else if (spec.code == CODE_SPACE) {
+                want = unit * SPACE_WIDTH_FACTOR;
+            } else {
+                want = unit;
+            }
+            out[i] = spec.withWeight(want);
+            used += want;
+        }
+        float enter = Math.max(usable - used, unit * ENTER_MIN_FACTOR);
+        for (int i = 0; i < row.length; i++) {
+            if (row[i].code == CODE_ENTER) {
+                out[i] = row[i].withWeight(enter);
+            }
+        }
+        return out;
+    }
+
+    /** 一行里"一个普通宽度的键"实际有多宽（权重 1.0 对应的像素宽）。 */
+    private float unitWidth(KeySpec[] row, int width) {
+        float total = 0f;
+        for (KeySpec spec : row) {
+            total += spec.weight;
+        }
+        return (width - keyGap * (row.length + 1)) / total;
+    }
+
+    // ----------------------------------------------------- 网格页的布局 ----
+
+    /**
+     * 网格页左侧 tab 那一列的宽度（数字屏右边那一列用的是同一个宽度）。
+     *
+     * 原来占屏宽的 20%，砍到它的 2/3：tab 上最多两个字，那点宽度有大半是空着的。
+     * 省下来的宽度还给中间的内容区。
+     */
+    private float tabColumnWidth(int width) {
+        return Math.min(width * 0.20f, rowHeight * 1.8f) * 2f / 3f;
+    }
+
+    /**
+     * 有没有右边那一列。只有数字屏有（见 {@link #GRID_SIDE_LABELS}）。
+     */
+    private boolean hasSideColumn() {
+        return gridTab == 0;
+    }
+
+    /**
+     * 网格页的布局，两屏的骨架并不一样：
+     *
+     * <pre>
+     * 数字屏   tab 列 | 三列九宫格 | 加减等号那一列
+     * 符号屏   tab 列 | 三行符号（一格五个） | 底下还有一排空格/删除/回键盘
+     * </pre>
+     *
+     * 这是两套结构，不是"同一套东西换个内容"：九宫格底下不挂功能排，得靠右边
+     * 那一列回字母页；符号屏底下自带一排出口，就不需要右边那一列了。
+     *
+     * tab 列和中间那片都能纵向滚 —— tab 有十一个、四行装不下；"最近"用久了也会
+     * 攒出几十个符号。滚动量直接加到 y 上，绘制的时候用 clipRect 裁掉露到框外的
+     * 部分。右边那一列和最下面那一排都不滚。
+     *
+     * 数字屏的内容区是**以屏幕中线对称**的：左右两列一样宽、两侧留的 keyGap 也一样，
+     * 所以九宫格铺满内容区就等于居中，不用再单独算偏移。
+     */
+    private void layoutGrid(int width, int height) {
+        float tabWidth = tabColumnWidth(width);
+        gridLeft = keyGap + tabWidth + keyGap;
+        float sideWidth = hasSideColumn() ? tabWidth : 0f;
+        gridRight = width - keyGap - (sideWidth > 0f ? sideWidth + keyGap : 0f);
+        int columns = gridColumns();
+        float cellWidth = (gridRight - gridLeft - keyGap * (columns - 1)) / columns;
+
+        for (int i = 0; i < GRID_TABS.length; i++) {
+            float top = i * rowHeight + keyGap - tabScroll;
+            Key key = new Key(GRID_TABS[i], CODE_GRID_TAB - i, AREA_TAB);
+            key.bounds.set(keyGap, top, keyGap + tabWidth, top + rowHeight - keyGap);
+            tabKeys.add(key);
+        }
+
+        if (hasSideColumn()) {
+            for (int i = 0; i < GRID_SIDE_LABELS.length; i++) {
+                float top = i * rowHeight + keyGap;
+                Key key = new Key(GRID_SIDE_LABELS[i], GRID_SIDE_CODES[i], AREA_SIDE);
+                key.bounds.set(width - keyGap - sideWidth, top, width - keyGap,
+                        top + rowHeight - keyGap);
+                sideKeys.add(key);
+            }
+        }
+
+        KeySpec[] items = gridItems();
+        for (int i = 0; i < items.length; i++) {
+            int column = i % columns;
+            int row = i / columns;
+            float left = gridLeft + column * (cellWidth + keyGap);
+            float top = row * rowHeight + keyGap - gridScroll;
+            Key key = new Key(items[i], AREA_GRID);
+            key.bounds.set(left, top, left + cellWidth, top + rowHeight - keyGap);
+            gridKeys.add(key);
+        }
+
+        if (!hasFunctionRow()) {
+            return;
+        }
+        // 符号屏的最后一排：空格、删除、回键盘。它横跨整条内容区 ——
+        // 符号屏没有右边那一列，回字母页就靠这一个出口
+        float top = (GRID_CONTENT_ROWS - 1) * rowHeight + keyGap;
+        float bottom = GRID_CONTENT_ROWS * rowHeight - keyGap;
+        float totalWeight = 0f;
+        for (float weight : GRID_FUNCTION_WEIGHTS) {
+            totalWeight += weight;
+        }
+        float usable = gridRight - gridLeft
+                - keyGap * (GRID_FUNCTION_LABELS.length - 1);
+        float x = gridLeft;
+        for (int i = 0; i < GRID_FUNCTION_LABELS.length; i++) {
+            float w = usable * (GRID_FUNCTION_WEIGHTS[i] / totalWeight);
+            Key key = new Key(GRID_FUNCTION_LABELS[i], GRID_FUNCTION_CODES[i], AREA_GRID);
+            key.bounds.set(x, top, x + w, bottom);
+            functionKeys.add(key);
+            x += w + keyGap;
+        }
+    }
+
+    /**
+     * 有没有最下面那排功能键。
+     *
+     * 只有符号那几屏才有 —— 数字屏不需要：九宫格自己就带着退格，"回键盘"在
+     * 数字屏上也没什么意义（用户多半是来输数字的）。这样数字和符号两件事就
+     * 分得清清楚楚，而不是在整页底下挂一排两边共用的按钮。
+     */
+    private boolean hasFunctionRow() {
+        return gridTab != 0;
+    }
+
+    /** 右侧内容区能露几行。符号屏要匀一行给功能键，所以只有三行。 */
+    private int gridVisibleRows() {
+        return hasFunctionRow() ? GRID_CONTENT_ROWS - 1 : GRID_CONTENT_ROWS;
+    }
+
+    /** 当前 tab 该摆什么。 */
+    private KeySpec[] gridItems() {
+        if (gridTab == 0) {
+            return NUMBER_GRID;
+        }
+        if (gridTab == 1) {
+            KeySpec[] items = new KeySpec[recentSymbols.size()];
+            int i = 0;
+            for (String symbol : recentSymbols) {
+                items[i++] = new KeySpec(symbol, 0);
+            }
+            return items;
+        }
+        String[] symbols = SYMBOL_CATEGORIES[gridTab - 2];
+        KeySpec[] items = new KeySpec[symbols.length];
+        for (int i = 0; i < symbols.length; i++) {
+            items[i] = new KeySpec(symbols[i], 0);
+        }
+        return items;
+    }
+
+    private int gridColumns() {
+        return gridTab == 0 ? NUMBER_COLUMNS : SYMBOL_COLUMNS;
+    }
+
+    /** 内容总高超过可视高度多少；两侧各自算。 */
+    private float tabScrollRange() {
+        return Math.max(0f, GRID_TABS.length * rowHeight - GRID_CONTENT_ROWS * rowHeight);
+    }
+
+    private float gridScrollRange() {
+        int rows = (gridItems().length + gridColumns() - 1) / gridColumns();
+        return Math.max(0f, rows * rowHeight - gridVisibleRows() * rowHeight);
+    }
+
+    /** 记一个刚输入的符号，供「最近」那个 tab 用。 */
+    private void rememberSymbol(String symbol) {
+        if (symbol == null || symbol.isEmpty()) {
+            return;
+        }
+        recentSymbols.remove(symbol);
+        recentSymbols.addFirst(symbol);
+        while (recentSymbols.size() > MAX_RECENT_SYMBOLS) {
+            recentSymbols.removeLast();
+        }
+    }
+
+    /**
+     * 全角标点，和下面那行一一对应。英文模式下键面和输出都换成半角。
+     *
+     * 只收有明确半角对应的。顿号、省略号、破折号没进来 —— 它们是中文特有的，
+     * 硬凑一个近似字符（「、」变「\」之类）比不改还怪。
+     */
+    private static final String FULL_PUNCT = "，。？！：；（）【】《》“”‘’～";
+    private static final String HALF_PUNCT = ",.?!:;()[]<>\"\"''~";
+
+    /** 把全角标点换成半角；表里没有的字符原样保留。 */
+    private static String toHalfWidth(String text) {
+        if (text == null || text.isEmpty()) {
+            return text;
+        }
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            int index = FULL_PUNCT.indexOf(text.charAt(i));
+            sb.append(index >= 0 ? HALF_PUNCT.charAt(index) : text.charAt(i));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 这个字符在当前模式下实际该显示/打出什么。
+     *
+     * 英文模式把全角标点转成半角：英文里打「，」和「。」是说不通的，用户看到的
+     * 键面也得和实际打出来的东西一致 —— 否则按下「，」打出「,」会很意外。
+     */
+    private String displayText(String text) {
+        return english ? toHalfWidth(text) : text;
+    }
+
+    private String labelOf(KeySpec spec) {
+        // 只有字母才跟着大小写变；数字和符号调 toUpperCase 没有意义
+        if (spec.code >= 'a' && spec.code <= 'z' && shifted) {
+            return spec.label.toUpperCase();
+        }
+        if (spec.code == CODE_SHIFT && shifted) {
+            return "⇪";
+        }
+        if (spec.code == CODE_LANGUAGE) {
+            // 显示的是"现在是什么"，不是"点了会变成什么" —— 后者每看一眼都得在
+            // 脑子里绕一道弯，而且"中/英"三个字本身就两种都可能，等于没说
+            return english ? "英" : "中";
+        }
+        if (english && spec.englishLabel != null) {
+            return spec.englishLabel;
+        }
+        return displayText(spec.label);
+    }
+
+    /** 这个键此刻实际会打出的字符（含英文模式的替换和全角转半角）。 */
+    private String outputOf(Key key) {
+        return key.spec != null ? labelOf(key.spec) : displayText(key.label);
+    }
+
+    /** 上滑实际会打出的字符。 */
+    private String swipeOutputOf(Key key) {
+        return displayText(key.swipeLabel);
+    }
+
+    // --------------------------------------------------------- 绘制 ----
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        canvas.drawColor(theme.keyboardBackground);
+        textPaint.setColor(theme.keyText);
+        float radius = keyGap * 1.6f;
+        float baseTextSize = rowHeight * 0.42f;
+
+        if (page == PAGE_GRID) {
+            drawGridPage(canvas, radius, baseTextSize);
+            return;
+        }
+        for (Key key : keys) {
+            drawKey(canvas, key, radius, baseTextSize, false);
+        }
+    }
+
+    /**
+     * 画一个键。
+     *
+     * @param highlighted 当前选中的（网格页左侧那个 tab）
+     * @param textScale   字号缩放，网格页的 tab 比主键盘的键小一圈
+     */
+    private void drawKey(Canvas canvas, Key key, float radius, float textScale,
+                         boolean highlighted) {
+        // 功能键（负数和零码）用另一套底色，一眼能认出来
+        boolean special = key.code < 0 || key.code == 0;
+        boolean swiping = key == pressedKey && swipeArmed && key.swipeLabel != null;
+        // 英文模式下中英键整键高亮：光靠一个字变化太容易看漏
+        boolean englishMode = key.code == CODE_LANGUAGE && english;
+        keyPaint.setColor(swiping || highlighted || englishMode ? theme.keySwipe
+                : (key == pressedKey ? theme.keyPressed
+                : (special ? theme.specialKey : theme.key)));
+        canvas.drawRoundRect(key.bounds, radius, radius, keyPaint);
+        textPaint.setColor(highlighted || englishMode ? theme.accent : theme.keyText);
+
+        if (key.code == CODE_SPACE) {
+            // 空格键不写字，画一条居中的横线 —— 整排键里就它一个字最宽，
+            // 换成图形之后这一排看着整齐多了
+            float unit = Math.min(key.bounds.width() * 0.5f, rowHeight * 0.7f);
+            ImeIcons.draw(canvas, ImeIcons.SPACE, key.bounds.centerX(), key.bounds.centerY(),
+                    unit, textPaint.getColor());
+            textPaint.setColor(theme.keyText);
+            return;
+        }
+        if (key.code == CODE_PAGE_LETTERS) {
+            // 符号屏最后一排的"回键盘"。和候选栏上那个用同一个图标 —— 同一个动作
+            // 两处长得不一样，是最容易让人犹豫一下的那种不一致
+            float unit = Math.min(key.bounds.width() * 0.30f, rowHeight * 0.5f);
+            ImeIcons.draw(canvas, ImeIcons.KEYBOARD, key.bounds.centerX(),
+                    key.bounds.centerY(), unit, textPaint.getColor());
+            textPaint.setColor(theme.keyText);
+            return;
+        }
+
+        // 中英、大小写这些键面上的字是要跟着状态变的，所以每次都现算；
+        // 正在上滑时把上滑字符顶到正面来，让用户看清这一下会打出什么
+        String main = swiping ? swipeOutputOf(key) : outputOf(key);
+        float size = textScale;
+        if (main.length() > 2) {
+            size = textScale * 0.75f;
+        }
+        // 网格里的格子窄，两三个字符就得再收一收，不然会溢出到隔壁
+        if (key.area != AREA_MAIN && main.length() > 1) {
+            size = Math.min(size, key.bounds.width() / main.length() * 0.85f);
+        }
+
+        // 字号必须先定下来，再取度量算基线。
+        //
+        // 反过来的话（先算 baseline 再设字号），拿到的其实是**上一个键**留下的
+        // 度量 —— 上滑提示的字号小一号，于是谁的前面跟着一个带提示的键，谁的
+        // 垂直位置就偏一点，一整排主字符看过去参差不齐。主字符的居中不该受
+        // 上滑提示的影响。
+        textPaint.setTextSize(size);
+        Paint.FontMetrics metrics = textPaint.getFontMetrics();
+        float baseline = key.bounds.centerY() - (metrics.ascent + metrics.descent) / 2f;
+        canvas.drawText(main, key.bounds.centerX(), baseline, textPaint);
+
+        drawSwipeHint(canvas, key, textScale, swiping);
+        textPaint.setColor(theme.keyText);
+    }
+
+    /**
+     * 右上角那个上滑提示。
+     *
+     * 位置按**它自己的字号**算，不用写死的经验值 —— 否则字号一改，一整排提示的
+     * 上下位置就跟着飘。
+     */
+    private void drawSwipeHint(Canvas canvas, Key key, float textScale, boolean swiping) {
+        if (key.swipeLabel == null || swiping) {
+            return;
+        }
+        // 三个字符的提示（逗号上的 "123"）得再小一号，才不至于压到主标签
+        String hint = swipeOutputOf(key);
+        float small = textScale * (hint.length() > 2 ? 0.36f : 0.55f);
+        textPaint.setTextSize(small);
+        textPaint.setColor(theme.keySubText);
+        textPaint.setTextAlign(Paint.Align.RIGHT);
+        Paint.FontMetrics metrics = textPaint.getFontMetrics();
+        canvas.drawText(hint,
+                key.bounds.right - keyGap * 0.8f,
+                key.bounds.top + keyGap * 0.6f - metrics.ascent,
+                textPaint);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+    }
+
+    /** 网格页：左边 tab 列、中间格子、右边一列功能键，各自裁剪、各自滚动。 */
+    private void drawGridPage(Canvas canvas, float radius, float baseTextSize) {
+        // tab 列占满四行；中间的内容在符号屏只占三行，最后一行留给功能键 ——
+        // 滚出去的内容不能画到那一排上去
+        float contentBottom = gridVisibleRows() * rowHeight;
+
+        canvas.save();
+        canvas.clipRect(0, 0, gridLeft, GRID_CONTENT_ROWS * rowHeight);
+        for (Key key : tabKeys) {
+            drawKey(canvas, key, radius, baseTextSize * 0.72f,
+                    key.code == CODE_GRID_TAB - gridTab);
+        }
+        canvas.restore();
+
+        canvas.save();
+        canvas.clipRect(gridLeft, 0, gridRight, contentBottom);
+        if (gridKeys.isEmpty()) {
+            textPaint.setTextSize(rowHeight * 0.26f);
+            textPaint.setColor(theme.keySubText);
+            canvas.drawText("还没有输入过符号",
+                    (gridLeft + gridRight) / 2f, rowHeight * 1.7f, textPaint);
+            textPaint.setColor(theme.keyText);
+        }
+        for (Key key : gridKeys) {
+            drawKey(canvas, key, radius, baseTextSize, false);
+        }
+        canvas.restore();
+
+        // 右边那一列和最下面那一排都不参与滚动，也不跟着中间裁
+        for (Key key : sideKeys) {
+            drawKey(canvas, key, radius, baseTextSize, false);
+        }
+        for (Key key : functionKeys) {
+            drawKey(canvas, key, radius, baseTextSize, false);
+        }
+    }
+
+    // --------------------------------------------------------- 触摸 ----
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (page == PAGE_GRID) {
+            return onGridTouch(event);
+        }
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downKey = keyAt(event.getX(), event.getY());
+                pressedKey = downKey;
+                downY = event.getY();
+                swipeArmed = false;
+                repeated = false;
+                if (repeats(downKey)) {
+                    startRepeat(downKey);
+                }
+                invalidate();
+                // 一律消费掉这次按下。返回 false 的话后面的 MOVE/UP 就不会再送到
+                // 这个 View 上，这一次点击就彻底丢了 —— 宁可接住什么都不做，
+                // 也不能让它掉在地上
+                return true;
+
+            case MotionEvent.ACTION_MOVE:
+                // 先判上滑，再更新高亮。
+                //
+                // 顺序不能反，而且要用 downKey（按下时那个键）而不是 pressedKey：
+                // 手指往上一推就会跑出按键的上下范围，如果拿"当前位置的键"去判，
+                // 那多半已经是别的行甚至 null 了，上滑永远判不出来。
+                // 横向也得还在这个键的范围内 —— 往旁边拖是"改主意"，不是上滑。
+                if (!swipeArmed && downKey != null
+                        && (downKey.swipeLabel != null || downKey.swipeCode != 0)
+                        && downY - event.getY() > swipeThreshold
+                        && event.getX() >= downKey.bounds.left - keyGap
+                        && event.getX() <= downKey.bounds.right + keyGap) {
+                    swipeArmed = true;
+                    invalidate();
+                    return true;
+                }
+                if (!swipeArmed) {
+                    Key current = keyAt(event.getX(), event.getY());
+                    if (current != pressedKey) {
+                        pressedKey = current;
+                        invalidate();
+                    }
+                    // 手指挪到别的键上了，就别再接着连删了
+                    if (current != downKey) {
+                        stopRepeat();
+                    }
+                }
+                return true;
+
+            case MotionEvent.ACTION_UP:
+                Key down = downKey;
+                boolean armed = swipeArmed;
+                boolean alreadyRepeated = repeated;
+                downKey = null;
+                pressedKey = null;
+                swipeArmed = false;
+                repeated = false;
+                stopRepeat();
+                invalidate();
+                if (down == null) {
+                    return true;
+                }
+                if (armed && down.swipeCode != 0) {
+                    // 上滑绑的是动作（比如逗号上滑开数字键盘），不是字符
+                    handleSwipeAction(down.swipeCode);
+                } else if (armed && down.swipeLabel != null) {
+                    // 上滑用"按下时那个键"，手指现在跑到哪了不重要
+                    if (listener != null) {
+                        listener.onSwipe(swipeOutputOf(down));
+                    }
+                } else if (!alreadyRepeated) {
+                    // 普通按下：用手指松开时所在的那个键。
+                    // 横向或纵向挪到别的键都是"改主意了"，滑到哪个键就出哪个 ——
+                    // 上滑在上面已经拦掉了，走不到这里。
+                    //
+                    // 长按连发过的就不再补这一下，否则每次松手都会多删一个。
+                    Key released = keyAt(event.getX(), event.getY());
+                    if (released != null) {
+                        fire(released);
+                    }
+                }
+                return true;
+
+            case MotionEvent.ACTION_CANCEL:
+                downKey = null;
+                pressedKey = null;
+                swipeArmed = false;
+                repeated = false;
+                stopRepeat();
+                invalidate();
+                return true;
+            default:
+                return super.onTouchEvent(event);
+        }
+    }
+
+    private Key keyAt(float x, float y) {
+        return keyIn(keys, x, y);
+    }
+
+    // ----------------------------------------------------- 网格页的触摸 ----
+
+    /**
+     * 网格页的触摸：点选，外加两侧各自的纵向滚动。
+     *
+     * 这里没有上滑 —— 格子只是把符号摆出来，没有第二层含义。反过来，纵向拖动
+     * 要用来滚动，所以判定阈值比主键盘的上滑宽一点：手指抖一下不该把滚动当成点选。
+     */
+    private boolean onGridTouch(MotionEvent event) {
+        float x = event.getX();
+        float y = event.getY();
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downY = y;
+                gridScrolling = false;
+                downKey = keyAtInGrid(x, y);
+                pressedKey = downKey;
+                invalidate();
+                return true;
+
+            case MotionEvent.ACTION_MOVE:
+                if (!gridScrolling && Math.abs(y - downY) > rowHeight * 0.25f) {
+                    // 拖动开始了，这一下就不再是"点某个键"
+                    gridScrolling = true;
+                    downKey = null;
+                    pressedKey = null;
+                }
+                if (gridScrolling) {
+                    float delta = downY - y;
+                    if (x < gridLeft) {
+                        tabScroll = clamp(tabScroll + delta, tabScrollRange());
+                    } else {
+                        gridScroll = clamp(gridScroll + delta, gridScrollRange());
+                    }
+                    downY = y;
+                    layoutKeys(getWidth(), getHeight());
+                    invalidate();
+                }
+                return true;
+
+            case MotionEvent.ACTION_UP:
+                Key key = downKey;
+                boolean scrolled = gridScrolling;
+                downKey = null;
+                pressedKey = null;
+                gridScrolling = false;
+                invalidate();
+                if (!scrolled && key != null) {
+                    fire(key);
+                }
+                return true;
+
+            case MotionEvent.ACTION_CANCEL:
+                downKey = null;
+                pressedKey = null;
+                gridScrolling = false;
+                invalidate();
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    /** 按下的位置落在哪一块，就在哪一块里找键。 */
+    private Key keyAtInGrid(float x, float y) {
+        if (x < gridLeft) {
+            return keyIn(tabKeys, x, y);
+        }
+        // 右边那一列只有数字屏才有；符号屏这一片要落到中间那格子的判定区里，
+        // 否则键盘最右边一条就点不出东西了
+        if (hasSideColumn() && x > gridRight) {
+            return keyIn(sideKeys, x, y);
+        }
+        // 中间先看功能排（只有符号屏才有它），再找格子
+        Key hit = keyIn(functionKeys, x, y);
+        return hit != null ? hit : keyIn(gridKeys, x, y);
+    }
+
+    /**
+     * 落点算哪个键。
+     *
+     * 两段判定，顺序很重要：
+     *
+     * 1. 先按**画出来的形状**判。落在某个键的矩形里就一定是它，别人抢不走 ——
+     *    如果一上来就按"离谁近"算，宽度不一样的键会互相咬掉一块：a 比 s 宽，
+     *    两个键心连线的中点会落到 a 的矩形内部，紧贴 a 右边缘的地方就会被判成 s。
+     * 2. 没落在任何键里，才在**外扩过的判定区**里找键心最近的那个。
+     *
+     * 外扩量横竖都是一个 keyGap：按键之间横着留 keyGap、竖着留 2*keyGap，外扩
+     * 之后相邻的判定区正好**边界相接**，链式地一直连到键盘最外圈。于是整块键盘
+     * 再没有点不出东西的地方 —— 以前落在缝里 {@code keyAt} 返回 null，这一下就
+     * 白点了；快速连点时手指落点本来就散，漏的往往就是这一下。
+     */
+    private Key keyIn(List<Key> pool, float x, float y) {
+        for (Key key : pool) {
+            if (key.bounds.contains(x, y)) {
+                return key;
+            }
+        }
+        Key best = null;
+        float bestDistance = Float.MAX_VALUE;
+        for (Key key : pool) {
+            RectF b = key.bounds;
+            if (x < b.left - keyGap || x > b.right + keyGap
+                    || y < b.top - keyGap || y > b.bottom + keyGap) {
+                continue;
+            }
+            // 用"到键心的距离除以键自身尺寸"来比较，宽键矮键一视同仁
+            float dx = Math.abs(x - b.centerX()) / Math.max(1f, b.width());
+            float dy = Math.abs(y - b.centerY()) / Math.max(1f, b.height());
+            if (dx + dy < bestDistance) {
+                bestDistance = dx + dy;
+                best = key;
+            }
+        }
+        return best;
+    }
+
+    private static float clamp(float value, float max) {
+        return Math.max(0f, Math.min(max, value));
+    }
+
+    // ------------------------------------------------------- 长按连发 ----
+
+    /**
+     * 这个键按住不放该不该连续触发。
+     *
+     * 目前只有退格。往后想加也不难 —— 方向键、空格这类按住连发都很自然，
+     * 判断条件写在这里就行。
+     */
+    private static boolean repeats(Key key) {
+        return key != null && key.code == CODE_BACKSPACE;
+    }
+
+    /**
+     * 开始计时。先等 {@link #REPEAT_START_DELAY_MS} 毫秒 —— 这个延迟不能省：
+     * 一按下去就狂奔的话，用户想删一个字结果删了一串。
+     */
+    private void startRepeat(final Key key) {
+        stopRepeat();
+        repeatTask = new Runnable() {
+            @Override
+            public void run() {
+                // 手指可能已经挪走、或者这次触摸已经结束了
+                if (downKey != key || listener == null) {
+                    return;
+                }
+                repeated = true;
+                listener.onBackspace();
+                repeatHandler.postDelayed(this, REPEAT_INTERVAL_MS);
+            }
+        };
+        repeatHandler.postDelayed(repeatTask, REPEAT_START_DELAY_MS);
+    }
+
+    private void stopRepeat() {
+        if (repeatTask != null) {
+            repeatHandler.removeCallbacks(repeatTask);
+            repeatTask = null;
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        // 键盘收起来了，别让定时器还攥着这个 View 不放
+        stopRepeat();
+        downKey = null;
+        pressedKey = null;
+        super.onDetachedFromWindow();
+    }
+
+    private void fire(Key key) {
+        // 左侧 tab 不是"动作"，是"换右边那一屏"
+        if (key.area == AREA_TAB) {
+            if (key.code == CODE_PAGE_LETTERS) {
+                setPage(PAGE_LETTERS);
+            } else {
+                setGridTab(CODE_GRID_TAB - key.code);
+            }
+            return;
+        }
+        switch (key.code) {
+            case CODE_SHIFT:
+                shifted = !shifted;
+                invalidate();
+                if (listener != null) {
+                    listener.onShiftChanged(shifted);
+                }
+                break;
+            case CODE_BACKSPACE:
+                if (listener != null) {
+                    listener.onBackspace();
+                }
+                break;
+            case CODE_ENTER:
+                if (listener != null) {
+                    listener.onEnter();
+                }
+                break;
+            case CODE_SPACE:
+                if (listener != null) {
+                    listener.onSpace();
+                }
+                break;
+            case CODE_LANGUAGE:
+                if (listener != null) {
+                    listener.onToggleLanguage();
+                }
+                break;
+            case CODE_PAGE_NUMBERS:
+            case CODE_PAGE_SYMBOLS:
+            case CODE_PAGE_LETTERS:
+                handleSwipeAction(key.code);
+                break;
+            default:
+                if (listener == null) {
+                    break;
+                }
+                if (key.code >= 'a' && key.code <= 'z') {
+                    char c = (char) key.code;
+                    if (shifted) {
+                        c = Character.toUpperCase(c);
+                    }
+                    listener.onLetter(c);
+                } else {
+                    // 数字和符号不走拼音，直接上屏；顺便记一笔给"最近"那个 tab。
+                    // 英文模式下这里出来的是半角，账本记的也该是实际打出去的那个。
+                    String symbol = outputOf(key);
+                    rememberSymbol(symbol);
+                    listener.onPunctuation(symbol);
+                }
+                break;
+        }
+    }
+
+    // --------------------------------------------------------- 换页 ----
+
+    /** 上滑绑定的动作，和键位点击共用一套。 */
+    private void handleSwipeAction(int code) {
+        switch (code) {
+            case CODE_PAGE_NUMBERS:
+            case CODE_PAGE_SYMBOLS:
+                setPage(PAGE_GRID);
+                break;
+            case CODE_PAGE_LETTERS:
+                setPage(PAGE_LETTERS);
+                break;
+            default:
+                break;
+        }
+    }
+
+    public void setPage(int newPage) {
+        if (page == newPage) {
+            return;
+        }
+        page = newPage;
+        if (page == PAGE_GRID) {
+            // 从字母页进来一律停在「数字」—— 这一页的入口本来就是"开数字键盘"
+            gridTab = 0;
+            tabScroll = 0f;
+            gridScroll = 0f;
+        }
+        rebuildLayout();
+    }
+
+    public int page() {
+        return page;
+    }
+
+    /** 回到字母页。换输入框的时候调用，免得下次弹出还停在数字符号页。 */
+    public void resetPage() {
+        page = PAGE_LETTERS;
+        gridTab = 0;
+        tabScroll = 0f;
+        gridScroll = 0f;
+        rebuildLayout();
+    }
+
+    /** 换右边那一屏。 */
+    private void setGridTab(int tab) {
+        int bounded = Math.max(0, Math.min(GRID_TABS.length - 1, tab));
+        if (gridTab == bounded) {
+            return;
+        }
+        gridTab = bounded;
+        // 换了内容就从头看，别停在上一屏的滚动位置上
+        gridScroll = 0f;
+        stopRepeat();
+        downKey = null;
+        pressedKey = null;
+        if (getWidth() > 0) {
+            layoutKeys(getWidth(), getHeight());
+        }
+        invalidate();
+    }
+
+    /** 当前选中的 tab：0 是数字，1 是最近，2 往后是符号分类。 */
+    public int gridTab() {
+        return gridTab;
+    }
+
+    private void rebuildLayout() {
+        activeLayout = LETTERS_LAYOUT;
+        // 换页会把按键对象整个换掉，之前按下和高亮的那些引用就悬空了，
+        // 长按连发的定时器也可能正指着退格 —— 一并清掉
+        stopRepeat();
+        downKey = null;
+        pressedKey = null;
+        swipeArmed = false;
+        repeated = false;
+        gridScrolling = false;
+        requestLayout();
+        invalidate();
+    }
+
+    // ------------------------------------------------- 给测试用的视图 ----
+
+    /** 当前这一页上所有能点的键。网格页的键分在三处，得合起来看。 */
+    private java.util.List<Key> allKeysForTest() {
+        if (page != PAGE_GRID) {
+            return keys;
+        }
+        java.util.List<Key> all = new java.util.ArrayList<>(tabKeys);
+        all.addAll(gridKeys);
+        all.addAll(functionKeys);
+        // sideKeys 放最后：它那个"回键盘"和功能排里的同名，测试按文字找键时
+        // 应该先找到功能排那个
+        all.addAll(sideKeys);
+        return all;
+    }
+
+    /** 最下面那排功能键的文字，从左到右。 */
+    java.util.List<String> functionLabelsForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (Key key : functionKeys) {
+            out.add(key.label);
+        }
+        return out;
+    }
+
+    /** 左边 tab 列的文字，从上到下。 */
+    java.util.List<String> tabLabelsForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (Key key : tabKeys) {
+            out.add(key.label);
+        }
+        return out;
+    }
+
+    /** 右边那一列的文字，从上到下。 */
+    java.util.List<String> sideLabelsForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (Key key : sideKeys) {
+            out.add(key.label);
+        }
+        return out;
+    }
+
+    /** 某个键的宽度。同名的取第一个。 */
+    float keyWidthForTest(String label) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(label)) {
+                return key.bounds.width();
+            }
+        }
+        return 0f;
+    }
+
+    /** 当前这一页所有键的文字，按行从左到右。 */
+    java.util.List<String> labelsForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (Key key : allKeysForTest()) {
+            out.add(key.label);
+        }
+        return out;
+    }
+
+    /** 某个键上滑会出什么字符；上滑绑的是动作、或者没有上滑，都返回 null。 */
+    String swipeLabelForTest(String label) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(label)) {
+                return key.swipeLabel;
+            }
+        }
+        return null;
+    }
+
+    /** 某个键的上滑是不是绑了动作。 */
+    boolean hasSwipeActionForTest(String label) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(label)) {
+                return key.swipeCode != 0;
+            }
+        }
+        return false;
+    }
+
+    /** 某个键此刻**实际显示**的字。中英、大小写这些会跟着状态变，得现算。 */
+    String shownLabelForTest(String baseLabel) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(baseLabel)) {
+                return key.spec != null ? labelOf(key.spec) : key.label;
+            }
+        }
+        return null;
+    }
+
+    /** 某个键此刻上滑**实际会打出**的字符（含英文模式的全角转半角）。 */
+    String shownSwipeForTest(String baseLabel) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(baseLabel)) {
+                return swipeOutputOf(key);
+            }
+        }
+        return null;
+    }
+
+    /** 某个键的中心点，测试里拿来模拟点击。 */
+    float centerXForTest(String label) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(label)) {
+                return key.bounds.centerX();
+            }
+        }
+        return 0f;
+    }
+
+    float centerYForTest(String label) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(label)) {
+                return key.bounds.centerY();
+            }
+        }
+        return 0f;
+    }
+
+    /** 右侧格子的列数，测试要确认"一排五个"。 */
+    int gridColumnsForTest() {
+        return gridColumns();
+    }
+
+    /** 一行按键的高（含上下留的缝更宽），测试拿来反推行高。 */
+    float rowHeightForTest() {
+        return rowHeight;
+    }
+
+    /** 某个键**画出来的**矩形。测试拿它算"缝在哪" —— 判定区比它大一圈。 */
+    RectF boundsForTest(String label) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(label)) {
+                return new RectF(key.bounds);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 落点算哪个键，返回它的文字；一个键都没算上则返回 null。
+     *
+     * 给"键盘上有没有点不出东西的死区"那条测试用：直接问几何，不用模拟手势，
+     * 于是可以把整个键盘逐像素扫一遍。
+     */
+    String hitLabelForTest(float x, float y) {
+        Key key = page == PAGE_GRID ? keyAtInGrid(x, y) : keyAt(x, y);
+        return key == null ? null : key.label;
+    }
+
+    /** 「最近」里记了哪些符号。 */
+    java.util.List<String> recentSymbolsForTest() {
+        return new java.util.ArrayList<>(recentSymbols);
+    }
+}

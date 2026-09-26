@@ -1,0 +1,29 @@
+// 输入法核心引擎：纯 Java，不依赖 Android。
+// 这样拼音切分、候选排序、模型前向与在线学习都能在普通 JVM 上跑单元测试，
+// 不用真机也不用 Robolectric。
+plugins {
+    id 'java-library'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+// 源码里有大量中文注释与字符串，Windows 默认编码会把它们编坏
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}
+
+test {
+    testLogging {
+        events 'passed', 'failed', 'skipped'
+        exceptionFormat 'full'
+        // 诊断类测试会往 stdout 打覆盖情况，别把它吞掉
+        showStandardStreams = true
+    }
+}

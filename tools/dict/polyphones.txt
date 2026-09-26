@@ -1,0 +1,86 @@
+# 常见多音字里"主音之外"的读音。
+#
+# 主音由 Unihan 的 kMandarin 提供，这里只补它在**日常用词里确实常见**的其他读音。
+# 格式：字 附加音 [附加音...]
+#
+# 两条自我约束：
+#   1. 本词典是无声调的，zhǎng 和 zhàng 都写作 zhang，属于同一个读音，不必重复。
+#   2. 只在个别生僻词里出现的读音一律不收（比如「会」的 kuài、「大」的 dài）。
+#      因为建库时是逐字做笛卡尔积展开的，多收一个读音就会让所有含这个字的词
+#      都多出一份读音，既撑大词库又可能给出错误候选。
+
+行 hang
+长 zhang
+重 chong
+了 liao
+着 zhuo zhao
+的 di
+地 de
+得 dei
+和 huo
+还 huan
+都 du
+便 pian
+觉 jiao
+乐 yue
+落 la
+差 chai
+血 xie
+薄 bo
+剥 bo
+削 xiao
+宿 xiu
+朝 zhao
+藏 zang
+参 shen
+曾 zeng
+盛 cheng
+称 chen
+畜 xu
+提 di
+调 tiao
+恶 wu
+系 ji
+降 xiang
+角 jue
+解 xie
+壳 qiao
+露 lou
+率 shuai
+模 mu
+弄 long
+亲 qing
+圈 juan
+塞 se
+色 shai
+折 she
+省 xing
+似 shi
+校 jiao
+给 ji
+强 jiang
+秘 bi
+辟 bi
+屏 bing
+埋 man
+脉 mo
+卡 qia
+择 zhai
+扎 za
+仔 zai
+龟 jun
+扒 pa
+柏 bo
+泊 po
+扁 pian
+臭 xiu
+匙 shi
+绰 chao
+咖 ga
+谁 shei
+
+# Unihan 没给合法注音、但不补上就打不出来的口语字
+嗯 en
+呣 mu
+唔 wu
+呃 e

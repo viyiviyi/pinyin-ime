@@ -1,0 +1,84 @@
+// 安卓输入法外壳：InputMethodService + 键盘界面 + 模型资产的加载与落盘。
+// 算法部分全部在 :engine 里，这里只做 Android 侧的胶水。
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.dsh.pinyinime'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.dsh.pinyinime'
+        // 输入法本身 minSdk 21 就够；低版本设备上的输入法设置入口也一致
+        minSdk 21
+        targetSdk 34
+        // 版本号规则：前两位（主版本、次版本）不动，每打一次包最后那位小版本 +1。
+        // 这样每个 APK 都能对上一个确切的版本，出问题时能问清"你装的是 1.0.几"，
+        // 而不是所有人都在跑一个同名却各不相同的东西。
+        versionCode 31
+        versionName '1.0.30'
+    }
+
+    signingConfigs {
+        // 自签名：第一次构建时由 tools/build.ps1 用 keytool 生成，
+        // 这样 release 包也能直接 sideload 到手机上。
+        local {
+            def ks = rootProject.file('tools-cache/pinyinime.keystore')
+            if (ks.exists()) {
+                storeFile ks
+                storePassword 'pinyinime2024'
+                keyAlias 'pinyinime'
+                keyPassword 'pinyinime2024'
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix '.debug'
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.local
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        encoding 'UTF-8'
+    }
+
+    // 单元测试里也有中文断言
+    tasks.withType(JavaCompile).configureEach {
+        options.encoding = 'UTF-8'
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+
+    packaging {
+        resources.excludes += ['META-INF/*', 'DebugProbesKt.bin']
+    }
+
+    testOptions {
+        unitTests {
+            // Robolectric 要能读到 assets（内置词库和模型就放在那里）
+            includeAndroidResources = true
+            returnDefaultValues = true
+            all {
+                systemProperty 'robolectric.dependency.repo.url', 'https://maven.aliyun.com/repository/public'
+                systemProperty 'robolectric.dependency.repo.id', 'aliyun'
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation project(':engine')
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.12.2'
+}

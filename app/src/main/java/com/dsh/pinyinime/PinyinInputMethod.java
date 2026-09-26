@@ -1,0 +1,2089 @@
+package com.dsh.pinyinime;
+
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.inputmethodservice.InputMethodService;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.text.TextUtils;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.Switch;
+import android.widget.TextView;
+
+import com.dsh.pinyin.engine.AppSlots;
+import com.dsh.pinyin.engine.ImeEngine;
+import com.dsh.pinyin.engine.ModelSerializer;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
+import java.io.Reader;
+import java.io.Writer;
+import java.lang.ref.WeakReference;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * 拼音输入法服务。
+ *
+ * 这里是 Android 与引擎之间的那层胶水，负责三件事：
+ *   1. 把敲进来的按键翻译成"拼音串 → 候选"，再把选中的词交给输入框；
+ *   2. 告诉引擎「现在在哪个应用」（应用内词频就靠它区分）；
+ *   3. 在合适的时候把学到的权重和学习账本写回磁盘。
+ *
+ * 界面分三块，从上到下：
+ *   候选栏   —— 有候选时摆候选词，没候选时摆一排工具按钮（设置、光标、Tab……）；
+ *   键盘区   —— 默认是 QWERTY 键盘，点工具按钮会换成设置/光标/剪贴板面板；
+ *   修饰键条 —— Ctrl、Alt、Shift 三个粘滞修饰键加一个剪贴板键，三种状态下都在。
+ *
+ * 引擎的加载与保存都在后台线程，键盘弹出不等人。
+ */
+public class PinyinInputMethod extends InputMethodService implements KeyboardView.Listener {
+
+    private static final String TAG = "PinyinIME";
+
+    /** 停止输入多久之后把学习成果写盘。 */
+    private static final long SAVE_DELAY_MS = 3000L;
+
+    /**
+     * 候选栏里最多摆多少个，再多可以横向滑。
+     *
+     * 摆得多是有原因的：候选分两拨 —— 把拼音打完的（打 nihao 时的「你好」）
+     * 和只吃了一截的（同一次输入里的「你」）。后者排在后面，但必须能在列表里
+     * 找得到，否则想逐字打的人会发现"候选里压根没单字"。
+     */
+    private static final int CANDIDATES_SHOWN = 50;
+
+    /**
+     * 联想一次摆几个。
+     *
+     * 摆太多没意义：联想准确率本来就随名次掉得很快，而且候选栏还要给工具
+     * 按钮留位置。八个大概是一行滑一下能看完的量。
+     */
+    private static final int SUGGESTIONS_SHOWN = 8;
+
+    private static final String FILE_MODEL = "model.bin";
+    private static final String FILE_LEARNING = "learning.txt";
+    private static final String FILE_APPS = "apps.txt";
+    private static final String FILE_USER_DICT = "userdict.txt";
+    private static final String FILE_CLIPBOARD = "clipboard.txt";
+
+    private static final String PREFS = "settings";
+    private static final String KEY_FUZZY = "fuzzy";
+    private static final String KEY_DARK = "dark";
+    private static final String KEY_KEYBOARD_HEIGHT = "keyboardHeight";
+    private static final String KEY_SUGGEST = "suggest";
+
+    /** 键盘区当前摆的是哪一块。 */
+    private static final int PANEL_KEYBOARD = 0;
+    private static final int PANEL_SETTINGS = 1;
+    private static final int PANEL_CURSOR = 2;
+    private static final int PANEL_CLIPBOARD = 3;
+
+    /** 候选栏上给实际候选词打的标记，用来和工具按钮区分开。 */
+    private static final String TAG_CANDIDATE = "candidate";
+    /** 候选栏上给联想词打的标记。 */
+    private static final String TAG_SUGGESTION = "suggestion";
+
+    private static final int MOD_CTRL = 0;
+    private static final int MOD_ALT = 1;
+    private static final int MOD_SHIFT = 2;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable saveTask = this::saveNow;
+
+    /** 自己留一份剪贴板历史 —— 系统的只记最近一次。 */
+    private final ClipboardHistory clipboardHistory = new ClipboardHistory();
+
+    /**
+     * 当前活着的引擎。设置页要清空学习数据时得直接够到它，
+     * 否则内存里那份旧数据会在下一次落盘时把删掉的文件又写回来。
+     */
+    private static WeakReference<ImeEngine> activeEngine = new WeakReference<>(null);
+
+    public static ImeEngine activeEngine() {
+        return activeEngine.get();
+    }
+
+    private ImeEngine engine;
+    private boolean engineReady;
+    private String loadError;
+
+    private ImeTheme theme = ImeTheme.of(ImeTheme.LIGHT);
+    private float keyboardHeight = KeyboardMetrics.scaleForStep(KeyboardMetrics.DEFAULT_STEP);
+
+    private LinearLayout rootView;
+    private LinearLayout topBar;
+    private LinearLayout keyboardArea;
+    private KeyboardView keyboard;
+    private TextView composingView;
+    private LinearLayout candidateBar;
+    private HorizontalScrollView candidateScroll;
+    /** 候选栏右边那一排工具按钮。它不跟着候选一起滚动，位置是固定的。 */
+    private LinearLayout toolBar;
+    private TextView statusView;
+    private LinearLayout modifierBar;
+    private TextView ctrlKeyView;
+    private TextView altKeyView;
+    private TextView shiftKeyView;
+    private TextView clipboardKeyView;
+
+    private int activePanel = PANEL_KEYBOARD;
+
+    /** 三个粘滞修饰键。点亮之后按下一个字母，发出去的是组合键。 */
+    private boolean ctrlSticky;
+    private boolean altSticky;
+    private boolean shiftSticky;
+    /** 光标面板里的"选择"：打开后方向键会按住 shift，用来划选文字。 */
+    private boolean selectMode;
+
+    private String composing = "";
+    private boolean english;
+    private List<ImeEngine.Candidate> currentCandidates = Collections.emptyList();
+    /** 联想开关。默认开着 —— 一个中文输入法上屏之后不接着猜下一个词是说不过去的。 */
+    private boolean suggestEnabled = true;
+    /** 此刻摆在候选栏上的联想词。 */
+    private List<ImeEngine.Suggestion> currentSuggestions = Collections.emptyList();
+
+    // ------------------------------------------------------------ 生命周期 ----
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        SharedPreferences prefs = prefs();
+        theme = ImeTheme.of(prefs.getBoolean(KEY_DARK, false));
+        keyboardHeight = KeyboardMetrics.sanitize(
+                prefs.getFloat(KEY_KEYBOARD_HEIGHT,
+                        KeyboardMetrics.scaleForStep(KeyboardMetrics.DEFAULT_STEP)));
+        suggestEnabled = prefs.getBoolean(KEY_SUGGEST, true);
+        loadEngineAsync();
+    }
+
+    @Override
+    public void onDestroy() {
+        handler.removeCallbacks(saveTask);
+        saveNow();
+        super.onDestroy();
+    }
+
+    @Override
+    public View onCreateInputView() {
+        rootView = new LinearLayout(this);
+        rootView.setOrientation(LinearLayout.VERTICAL);
+        rootView.setBackgroundColor(theme.barBackground);
+
+        topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackgroundColor(theme.barBackground);
+
+        composingView = new TextView(this);
+        composingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        composingView.setTextColor(theme.barSubText);
+        composingView.setPadding(dp(12), dp(6), dp(6), dp(6));
+        composingView.setSingleLine(true);
+        composingView.setVisibility(View.GONE);
+
+        statusView = new TextView(this);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        statusView.setTextColor(theme.barSubText);
+        statusView.setPadding(dp(12), dp(6), dp(12), dp(6));
+        statusView.setSingleLine(true);
+
+        candidateBar = new LinearLayout(this);
+        candidateBar.setOrientation(LinearLayout.HORIZONTAL);
+        candidateBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setBackgroundColor(theme.barBackground);
+        scroll.addView(candidateBar, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        candidateScroll = scroll;
+
+        // 工具按钮单独一排，不放进上面那个滚动区里。
+        // 放一起的话，联想词一多就把它们顶到屏幕外，用户想找设置得先滑一段。
+        toolBar = new LinearLayout(this);
+        toolBar.setOrientation(LinearLayout.HORIZONTAL);
+        toolBar.setGravity(Gravity.CENTER_VERTICAL);
+        toolBar.setBackgroundColor(theme.barBackground);
+        buildToolButtons();
+
+        topBar.addView(composingView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        topBar.addView(scroll, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        topBar.addView(toolBar, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        topBar.addView(statusView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        rootView.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
+
+        keyboardArea = new LinearLayout(this);
+        keyboardArea.setOrientation(LinearLayout.VERTICAL);
+        keyboard = new KeyboardView(this);
+        keyboard.setListener(this);
+        keyboard.setTheme(theme);
+        keyboard.setHeightScale(keyboardHeight);
+        keyboardArea.addView(keyboard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        rootView.addView(keyboardArea, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        modifierBar = new LinearLayout(this);
+        modifierBar.setOrientation(LinearLayout.HORIZONTAL);
+        modifierBar.setGravity(Gravity.CENTER_VERTICAL);
+        ctrlKeyView = modifierKey("Ctrl", MOD_CTRL);
+        altKeyView = modifierKey("Alt", MOD_ALT);
+        shiftKeyView = modifierKey("Shift", MOD_SHIFT);
+        clipboardKeyView = modifierKey("剪贴板", -1);
+        clipboardKeyView.setOnClickListener(v -> {
+            // 点开之前先收一次，用户刚复制的东西不会漏掉
+            captureClipboard();
+            showPanel(PANEL_CLIPBOARD);
+        });
+        addWithWeight(modifierBar, ctrlKeyView, 1f);
+        addWithWeight(modifierBar, altKeyView, 1f);
+        addWithWeight(modifierBar, shiftKeyView, 1f);
+        addWithWeight(modifierBar, clipboardKeyView, 1.3f);
+        // 每个键左右留条缝，不然圆角背景会连成一条
+        for (int i = 0; i < modifierBar.getChildCount(); i++) {
+            View child = modifierBar.getChildAt(i);
+            LinearLayout.LayoutParams params =
+                    (LinearLayout.LayoutParams) child.getLayoutParams();
+            params.setMargins(dp(3), dp(5), dp(3), dp(5));
+            child.setLayoutParams(params);
+        }
+        rootView.addView(modifierBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+
+        applyTheme();
+        refreshStatus();
+        refreshCandidates();
+        return rootView;
+    }
+
+    @Override
+    public void onStartInput(EditorInfo attribute, boolean restarting) {
+        super.onStartInput(attribute, restarting);
+        composing = "";
+        currentCandidates = Collections.emptyList();
+        currentSuggestions = Collections.emptyList();
+        // 换了输入框就从面板退回键盘，不然用户会对着设置页发呆
+        showPanel(PANEL_KEYBOARD);
+        clearModifiers();
+        if (keyboard != null) {
+            // 上次可能停在数字页或符号页，换个输入框该从字母页重新开始
+            keyboard.resetPage();
+        }
+        if (engine != null) {
+            engine.setPackage(attribute == null ? "" : attribute.packageName);
+            syncPrecedingText();
+        }
+        captureClipboard();
+        refreshComposing();
+        refreshCandidates();
+    }
+
+    @Override
+    public void onFinishInput() {
+        handler.removeCallbacks(saveTask);
+        saveNow();
+        super.onFinishInput();
+    }
+
+    @Override
+    public boolean onEvaluateFullscreenMode() {
+        // 全屏模式会把候选栏顶掉，这里不需要
+        return false;
+    }
+
+    /**
+     * 外接实体键盘（平板、蓝牙键盘）走这条路。
+     * 处理不了的交回给系统，免得把音量键、返回键这类也吞掉。
+     */
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) {
+            onLetter((char) ('a' + keyCode - KeyEvent.KEYCODE_A));
+            return true;
+        }
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DEL:
+                onBackspace();
+                return true;
+            case KeyEvent.KEYCODE_SPACE:
+                onSpace();
+                return true;
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                onEnter();
+                return true;
+            case KeyEvent.KEYCODE_ESCAPE:
+                // 按 ESC 放弃当前这次拼音；没在拼就把面板收回键盘
+                if (!composing.isEmpty()) {
+                    composing = "";
+                    refreshComposing();
+                    refreshCandidates();
+                    return true;
+                }
+                if (activePanel != PANEL_KEYBOARD) {
+                    showPanel(PANEL_KEYBOARD);
+                    return true;
+                }
+                return super.onKeyDown(keyCode, event);
+            default:
+                return super.onKeyDown(keyCode, event);
+        }
+    }
+
+    // ------------------------------------------------------------ 引擎 ----
+
+    private void loadEngineAsync() {
+        new Thread(() -> {
+            ImeEngine created = null;
+            String failure = null;
+            try {
+                try (InputStream dictIn = getAssets().open("pinyin.dict")) {
+                    created = ImeEngine.create(dictIn, openModelInput(), readFuzzySetting());
+                }
+            } catch (Exception modelProblem) {
+                // 模型文件坏了、或者和词库对不上（改过词库没重训），绝不能因此
+                // 让整个输入法不可用 —— 候选本来就是词库给的，模型只负责排序，
+                // 没有模型照样能打字，只是顺序差一点。
+                Log.w(TAG, "模型加载失败，退回随机初始化的模型继续跑", modelProblem);
+                File trained = new File(getFilesDir(), FILE_MODEL);
+                if (trained.exists() && !trained.delete()) {
+                    Log.w(TAG, "旧的模型文件删不掉，下次启动可能还会失败一次");
+                }
+                try {
+                    try (InputStream dictIn = getAssets().open("pinyin.dict")) {
+                        created = ImeEngine.create(dictIn, null, readFuzzySetting());
+                    }
+                } catch (Exception fatal) {
+                    failure = fatal.getMessage() == null
+                            ? fatal.getClass().getSimpleName() : fatal.getMessage();
+                    Log.e(TAG, "连词库都加载不了", fatal);
+                }
+            }
+
+            if (created != null) {
+                try {
+                    restoreLearning(created);
+                } catch (Exception e) {
+                    // 学习数据读不回来不该拖累打字，干净从头开始就是了
+                    Log.w(TAG, "恢复学习数据失败，忽略", e);
+                }
+            }
+
+            final ImeEngine ready = created;
+            final String error = failure;
+            handler.post(() -> {
+                if (ready != null) {
+                    engine = ready;
+                    activeEngine = new WeakReference<>(ready);
+                    engineReady = true;
+                } else {
+                    loadError = error == null ? "未知错误" : error;
+                }
+                refreshStatus();
+                refreshCandidates();
+            });
+        }, "ime-engine-load").start();
+    }
+
+    /**
+     * 模型优先用用户自己练出来的那份，没有就用内置的预训练模型。
+     * 两边都没有也照样能跑，引擎会用随机初始化的权重，边用边学。
+     */
+    private InputStream openModelInput() {
+        try {
+            File trained = new File(getFilesDir(), FILE_MODEL);
+            if (trained.exists() && trained.length() > 0) {
+                return new FileInputStream(trained);
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "读取自训练模型失败，改用内置模型", e);
+        }
+        try {
+            return getAssets().open("pinyin.model");
+        } catch (IOException e) {
+            Log.w(TAG, "没有内置模型，从零开始学", e);
+            return null;
+        }
+    }
+
+    private boolean readFuzzySetting() {
+        return prefs().getBoolean(KEY_FUZZY, true);
+    }
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE);
+    }
+
+    private void restoreLearning(ImeEngine target) {
+        File learning = new File(getFilesDir(), FILE_LEARNING);
+        if (learning.exists()) {
+            try (Reader in = new InputStreamReader(new FileInputStream(learning), "UTF-8")) {
+                target.learning().load(in);
+            } catch (IOException e) {
+                Log.w(TAG, "学习数据读取失败，忽略", e);
+            }
+        }
+        File apps = new File(getFilesDir(), FILE_APPS);
+        if (apps.exists()) {
+            Map<String, Integer> slots = new HashMap<>();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(apps), "UTF-8"))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    int tab = line.indexOf('\t');
+                    if (tab <= 0) {
+                        continue;
+                    }
+                    try {
+                        slots.put(line.substring(tab + 1), Integer.parseInt(line.substring(0, tab)));
+                    } catch (NumberFormatException ignore) {
+                        // 单行脏数据不该拖垮整个恢复过程
+                    }
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "应用槽位读取失败，忽略", e);
+            }
+            target.appSlots().restore(slots);
+        }
+        File userWords = new File(getFilesDir(), FILE_USER_DICT);
+        if (userWords.exists()) {
+            try (Reader in = new InputStreamReader(new FileInputStream(userWords), "UTF-8")) {
+                target.importUserDictionary(in);
+            } catch (IOException e) {
+                Log.w(TAG, "用户词库读取失败，忽略", e);
+            }
+        }
+        File clipboard = new File(getFilesDir(), FILE_CLIPBOARD);
+        if (clipboard.exists()) {
+            try (Reader in = new InputStreamReader(new FileInputStream(clipboard), "UTF-8")) {
+                clipboardHistory.load(in);
+            } catch (IOException e) {
+                Log.w(TAG, "剪贴板历史读取失败，忽略", e);
+            }
+        }
+        target.markClean();
+    }
+
+    /** 把模型与学习数据写盘。已经在后台线程里，不会卡住键盘。 */
+    private void saveNow() {
+        final ImeEngine target = engine;
+        if (target == null) {
+            return;
+        }
+        final File modelFile = new File(getFilesDir(), FILE_MODEL);
+        final File learningFile = new File(getFilesDir(), FILE_LEARNING);
+        final File appsFile = new File(getFilesDir(), FILE_APPS);
+        final File userDictFile = new File(getFilesDir(), FILE_USER_DICT);
+        final File clipboardFile = new File(getFilesDir(), FILE_CLIPBOARD);
+        final AppSlots slots = target.appSlots();
+        new Thread(() -> {
+            // 在线训练发生在主线程，落盘时和它互斥一下，避免读到改了一半的权重
+            synchronized (target) {
+                if (!target.isDirty()) {
+                    return;
+                }
+                try {
+                    try (FileOutputStream out = new FileOutputStream(modelFile)) {
+                        ModelSerializer.save(target.ranker(), target.vocabulary(), out);
+                    }
+                    try (Writer writer = new OutputStreamWriter(
+                            new FileOutputStream(learningFile), "UTF-8")) {
+                        target.learning().save(writer);
+                    }
+                    try (PrintWriter writer = new PrintWriter(new OutputStreamWriter(
+                            new FileOutputStream(appsFile), "UTF-8"))) {
+                        for (Map.Entry<String, Integer> entry : slots.snapshot().entrySet()) {
+                            writer.println(entry.getValue() + "\t" + entry.getKey());
+                        }
+                    }
+                    try (Writer writer = new OutputStreamWriter(
+                            new FileOutputStream(userDictFile), "UTF-8")) {
+                        target.userDictionary().save(writer);
+                    }
+                    try (Writer writer = new OutputStreamWriter(
+                            new FileOutputStream(clipboardFile), "UTF-8")) {
+                        clipboardHistory.save(writer);
+                    }
+                    target.markClean();
+                } catch (IOException e) {
+                    Log.w(TAG, "学习数据保存失败", e);
+                }
+            }
+        }, "ime-engine-save").start();
+    }
+
+    private void scheduleSave() {
+        handler.removeCallbacks(saveTask);
+        handler.postDelayed(saveTask, SAVE_DELAY_MS);
+    }
+
+    // ------------------------------------------------------------ 界面 ----
+
+    private void refreshStatus() {
+        if (statusView == null) {
+            return;
+        }
+        if (loadError != null) {
+            statusView.setText("引擎加载失败：" + loadError);
+            statusView.setVisibility(View.VISIBLE);
+        } else if (!engineReady) {
+            statusView.setText("词库加载中…");
+            statusView.setVisibility(View.VISIBLE);
+        } else {
+            statusView.setText("");
+            // 一定要 GONE，不能只是把文字清空：空着的 TextView 照样占宽度，
+            // 会把旁边那一排工具按钮挤窄，六个图标就散不开了
+            statusView.setVisibility(View.GONE);
+        }
+    }
+
+    private void refreshComposing() {
+        if (composingView == null) {
+            return;
+        }
+        if (composing.isEmpty()) {
+            composingView.setVisibility(View.GONE);
+        } else {
+            composingView.setVisibility(View.VISIBLE);
+            composingView.setText(composing);
+        }
+    }
+
+    private void refreshCandidates() {
+        if (candidateBar == null) {
+            return;
+        }
+        candidateBar.removeAllViews();
+        // 候选重算之后要把横向滚动退回开头。用户刚选掉一个词，接下来这一屏是
+        // 全新的候选，停在上一轮的滚动位置上没有意义，还会让人以为前面没词了。
+        if (candidateScroll != null) {
+            candidateScroll.scrollTo(0, 0);
+        }
+        // 面板打开的时候，候选栏让给"回键盘"那个图标
+        if (activePanel != PANEL_KEYBOARD) {
+            showBackToKeyboard();
+            return;
+        }
+        if (engine == null || composing.isEmpty()) {
+            currentCandidates = Collections.emptyList();
+            // 从面板回到键盘时，这一排得从"只有回键盘"换回六个工具按钮
+            buildToolButtons();
+            showSuggestions();
+            layoutIdleBar(!currentSuggestions.isEmpty());
+            return;
+        }
+        buildToolButtons();
+        layoutCandidateBar();
+        // 单音节输入（打 shi 找「是」这种）同音字很多，多给一些，界面横向滚动
+        List<ImeEngine.Candidate> list = engine.candidates(composing, 80);
+        currentCandidates = list;
+        int shown = Math.min(list.size(), CANDIDATES_SHOWN);
+        for (int i = 0; i < shown; i++) {
+            candidateBar.addView(makeCandidateView(list.get(i)));
+        }
+    }
+
+    /**
+     * 面板打开时，候选栏那一排换成"回键盘"一个图标，摆在右边。
+     *
+     * 它取代了原来面板标题右边那个"返回键盘"文字按钮 —— 那儿每个面板都要重复
+     * 摆一次，还白占一行。
+     */
+    private void showBackToKeyboard() {
+        if (candidateScroll != null) {
+            candidateScroll.setVisibility(View.GONE);
+        }
+        if (toolBar != null) {
+            toolBar.setVisibility(View.VISIBLE);
+            buildToolButtons();
+        }
+    }
+
+    /**
+     * 上屏之后接着猜下一个词。
+     *
+     * 这就是"连续联想"：选了联想词之后 composing 仍然是空的，会重新走一遍
+     * 这里，于是又能顺着新词往下猜。一路点下去能打完一整句话，中间不用敲键盘。
+     */
+    private void showSuggestions() {
+        currentSuggestions = Collections.emptyList();
+        if (!suggestEnabled || engine == null) {
+            return;
+        }
+        List<ImeEngine.Suggestion> list = engine.suggestions(SUGGESTIONS_SHOWN);
+        currentSuggestions = list;
+        for (ImeEngine.Suggestion suggestion : list) {
+            candidateBar.addView(makeSuggestionView(suggestion));
+        }
+    }
+
+    /**
+     * 联想词的显示方式和候选词**完全一致**。
+     *
+     * 一开始给它单独做了一套"小一号、灰一点、带浅色圆角底"的样式，想表达
+     * "这是猜的、不是打出来的"。结果适得其反：同一个位置两套字号看着很乱，
+     * 圆角底又让它像个不能点的标签。它本来就是候选 —— 只不过来路是猜的。
+     */
+    private View makeSuggestionView(ImeEngine.Suggestion suggestion) {
+        TextView view = new TextView(this);
+        view.setText(suggestion.word);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        view.setTextColor(theme.barText);
+        view.setPadding(dp(14), dp(9), dp(14), dp(9));
+        view.setTag(TAG_SUGGESTION);
+        view.setOnClickListener(v -> commitSuggestion(suggestion.word));
+        return view;
+    }
+
+    /** 用户点了联想出来的词。 */
+    private void commitSuggestion(String word) {
+        if (word == null || word.isEmpty() || engine == null) {
+            return;
+        }
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        // 顺序和选拼音候选保持一致：先落到输入框，再告诉引擎，最后用输入框里的
+        // 真实文本校正一遍上文。反过来的话，上文的这个词会被记两次。
+        ic.commitText(word, 1);
+        engine.commitSuggestion(word);
+        refreshCandidates();
+        syncPrecedingText();
+        scheduleSave();
+    }
+
+    /** 工具排现在摆的是不是"只有回键盘"那一种。换状态时才需要重建。 */
+    private boolean toolBarBackOnly;
+
+    private void buildToolButtons() {
+        buildToolButtons(false);
+    }
+
+    /**
+     * 造工具按钮那一排。内容跟着当前状态走：面板打开时它只剩一个"回键盘"。
+     *
+     * @param force 换主题之类的时候得强制重建 —— 图标的颜色是画上去的，不会自己变
+     */
+    private void buildToolButtons(boolean force) {
+        if (toolBar == null) {
+            return;
+        }
+        boolean backOnly = activePanel != PANEL_KEYBOARD;
+        if (!force && backOnly == toolBarBackOnly && toolBar.getChildCount() > 0) {
+            return;
+        }
+        toolBarBackOnly = backOnly;
+        toolBar.removeAllViews();
+        if (backOnly) {
+            // 面板打开时这一排只剩"回键盘"一个，靠右摆 —— 手指从右边划过来顺手，
+            // 也不占候选栏的位置
+            toolBar.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    dp(58), ViewGroup.LayoutParams.MATCH_PARENT);
+            params.setMargins(dp(3), dp(5), dp(3), dp(5));
+            toolBar.addView(iconToolButton(ImeIcons.KEYBOARD, "返回键盘",
+                    v -> showPanel(PANEL_KEYBOARD)), params);
+            return;
+        }
+        toolBar.setGravity(Gravity.CENTER_VERTICAL);
+        addToolButton(iconToolButton(ImeIcons.GEAR, "设置",
+                v -> showPanel(PANEL_SETTINGS)));
+        addToolButton(iconToolButton(ImeIcons.CURSOR, "光标",
+                v -> showPanel(PANEL_CURSOR)));
+        addToolButton(toolButton("←", v -> moveCursor(-1)));
+        addToolButton(toolButton("→", v -> moveCursor(1)));
+        addToolButton(toolButton("Tab", v -> sendKey(KeyEvent.KEYCODE_TAB)));
+        addToolButton(iconToolButton(ImeIcons.HIDE_KEYBOARD, "收起键盘",
+                v -> requestHideSelf(0)));
+    }
+
+    /**
+     * 排一下候选栏这一行。三种状态，每一行只干一件事：
+     *
+     *   正在拼拼音 → 摆拼音候选
+     *   有联想词   → 摆联想词
+     *   什么都没有 → 摆工具按钮
+     *
+     * 联想词和工具按钮**不同时出现**：用户正在一个词一个词往下点的时候，旁边插一排
+     * 操作图标只会碍事，还把联想词挤掉一半宽度。想看工具按钮，按一下退格就回来了
+     * （见 {@code onBackspace}）。
+     */
+    private void layoutIdleBar(boolean hasSuggestions) {
+        if (candidateScroll == null || toolBar == null) {
+            return;
+        }
+        candidateScroll.setVisibility(hasSuggestions ? View.VISIBLE : View.GONE);
+        toolBar.setVisibility(hasSuggestions ? View.GONE : View.VISIBLE);
+    }
+
+    /** 有拼音候选的时候：候选区铺开，工具按钮让位。 */
+    private void layoutCandidateBar() {
+        if (candidateScroll == null || toolBar == null) {
+            return;
+        }
+        candidateScroll.setVisibility(View.VISIBLE);
+        LinearLayout.LayoutParams scrollParams =
+                (LinearLayout.LayoutParams) candidateScroll.getLayoutParams();
+        scrollParams.weight = 1f;
+        candidateScroll.setLayoutParams(scrollParams);
+        toolBar.setVisibility(View.GONE);
+    }
+
+    /** 每个按钮等宽、垂直居中 —— 这一排要平铺整齐。 */
+    private void addToolButton(View button) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        params.setMargins(dp(3), dp(5), dp(3), dp(5));
+        toolBar.addView(button, params);
+    }
+
+    private View iconToolButton(int icon, String name, View.OnClickListener onClick) {
+        ImageView view = new ImageView(this);
+        // 描边画法本身就比实心轻，尺寸再收一点，和旁边那些细笔画才配得上
+        view.setImageDrawable(ImeIcons.of(icon, theme.barSubText, dp(21)));
+        view.setContentDescription(name);
+        view.setScaleType(ImageView.ScaleType.CENTER);
+        view.setOnClickListener(onClick);
+        return view;
+    }
+
+    private View toolButton(String label, View.OnClickListener onClick) {
+        TextView view = new TextView(this);
+        view.setText(label);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        view.setTextColor(theme.barSubText);
+        view.setGravity(Gravity.CENTER);
+        view.setContentDescription(label);
+        view.setOnClickListener(onClick);
+        return view;
+    }
+
+    private View makeCandidateView(ImeEngine.Candidate candidate) {
+        TextView view = new TextView(this);
+        // 纠错学来的词前面加个记号，用户能看出"这是我教它的"
+        view.setText(candidate.fromCorrection ? "★" + candidate.word : candidate.word);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        view.setTextColor(candidate.fromCorrection ? theme.accent : theme.barText);
+        view.setPadding(dp(14), dp(9), dp(14), dp(9));
+        if (candidate.appPreferred) {
+            // 在当前应用里特别常用的词，底色浅一点
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(theme.candidateHighlight);
+            bg.setCornerRadius(dp(6));
+            view.setBackground(bg);
+        }
+        view.setTag(TAG_CANDIDATE);
+        view.setOnClickListener(v -> commitCandidate(candidate));
+        return view;
+    }
+
+    // -------------------------------------------------------- 键盘区的面板 ----
+
+    /**
+     * 把键盘区换成某一块。
+     *
+     * 用增删子 View 而不是几个 View 切 visibility：设置面板里有滑块和一堆按钮，
+     * 高度和键盘差得多，摆着不显示也会被算进测量，白占地方。
+     */
+    private void showPanel(int panel) {
+        if (keyboardArea == null || keyboard == null) {
+            activePanel = panel;
+            return;
+        }
+        activePanel = panel;
+        keyboardArea.removeAllViews();
+        View content;
+        switch (panel) {
+            case PANEL_SETTINGS:
+                content = buildSettingsPanel();
+                break;
+            case PANEL_CURSOR:
+                content = buildCursorPanel();
+                break;
+            case PANEL_CLIPBOARD:
+                content = buildClipboardPanel();
+                break;
+            default:
+                content = keyboard;
+                break;
+        }
+        keyboardArea.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 面板换了，候选栏那一排也跟着换（面板打开时它让给"回键盘"）
+        refreshCandidates();
+    }
+
+    /** 把整套配色重新铺一遍。切主题、改高度之后都走这里。 */
+    private void applyTheme() {
+        if (rootView != null) {
+            rootView.setBackgroundColor(theme.barBackground);
+        }
+        if (topBar != null) {
+            topBar.setBackgroundColor(theme.barBackground);
+        }
+        if (candidateScroll != null) {
+            candidateScroll.setBackgroundColor(theme.barBackground);
+        }
+        if (composingView != null) {
+            composingView.setTextColor(theme.barSubText);
+        }
+        if (statusView != null) {
+            statusView.setTextColor(theme.barSubText);
+        }
+        if (keyboard != null) {
+            keyboard.setTheme(theme);
+            keyboard.setHeightScale(keyboardHeight);
+        }
+        if (toolBar != null) {
+            toolBar.setBackgroundColor(theme.barBackground);
+            // 图标的颜色是画上去的，换主题得强制重画一套
+            buildToolButtons(true);
+        }
+        refreshModifiers();
+        // 面板里的按钮颜色是在构建时定死的，换主题得整块重建
+        if (activePanel != PANEL_KEYBOARD) {
+            showPanel(activePanel);
+        }
+        refreshCandidates();
+    }
+
+    private void applyKeyboardHeight() {
+        if (keyboard != null) {
+            keyboard.setHeightScale(keyboardHeight);
+        }
+    }
+
+    // ---------------------------------------------------------- 设置面板 ----
+
+    private View buildSettingsPanel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(theme.panelBackground);
+        panel.setPadding(dp(14), dp(8), dp(14), dp(10));
+
+        panel.addView(panelHeader("设置"));
+
+        panel.addView(panelLabel("键盘高度"));
+        final TextView heightValue = new TextView(this);
+        heightValue.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        heightValue.setTextColor(theme.barSubText);
+        heightValue.setText(KeyboardMetrics.describe(keyboardHeight));
+
+        SeekBar bar = new SeekBar(this);
+        bar.setTag("keyboardHeight");
+        bar.setMax(KeyboardMetrics.PROGRESS_MAX);
+        bar.setProgress(KeyboardMetrics.progressFromScale(keyboardHeight));
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser) {
+                    return;
+                }
+                // 拖动过程中是连续的，手感跟手
+                keyboardHeight = KeyboardMetrics.scaleFromProgress(progress);
+                heightValue.setText(KeyboardMetrics.describe(keyboardHeight));
+                applyKeyboardHeight();
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                // 松手吸附到最近的档，这样"五档"是能被重复选中的
+                keyboardHeight = KeyboardMetrics.snap(keyboardHeight);
+                persistHeight();
+                seekBar.setProgress(KeyboardMetrics.progressFromScale(keyboardHeight));
+                heightValue.setText(KeyboardMetrics.describe(keyboardHeight));
+                applyKeyboardHeight();
+            }
+        });
+
+        LinearLayout heightRow = new LinearLayout(this);
+        heightRow.setOrientation(LinearLayout.HORIZONTAL);
+        heightRow.setGravity(Gravity.CENTER_VERTICAL);
+        addWithWeight(heightRow, bar, 1f);
+        heightRow.addView(heightValue, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        heightRow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        panel.addView(heightRow);
+
+        // 五档刻度，让人看得出现在落在哪一档
+        LinearLayout ticks = new LinearLayout(this);
+        ticks.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < KeyboardMetrics.stepCount(); i++) {
+            TextView tick = new TextView(this);
+            tick.setText(KeyboardMetrics.labelForStep(i));
+            tick.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            tick.setTextColor(i == KeyboardMetrics.nearestStep(keyboardHeight)
+                    ? theme.accent : theme.barSubText);
+            tick.setGravity(Gravity.CENTER);
+            addWithWeight(ticks, tick, 1f);
+        }
+        ticks.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(16)));
+        panel.addView(ticks);
+
+        panel.addView(panelLabel("主题颜色"));
+        LinearLayout themeRow = new LinearLayout(this);
+        themeRow.setOrientation(LinearLayout.HORIZONTAL);
+        TextView light = panelChoice("亮色", !theme.dark, v -> setDark(false));
+        TextView dark = panelChoice("暗色", theme.dark, v -> setDark(true));
+        addWithWeight(themeRow, light, 1f);
+        addWithWeight(themeRow, dark, 1f);
+        themeRow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+        panel.addView(themeRow);
+
+        panel.addView(panelLabel("输入习惯"));
+        Switch suggestSwitch = new Switch(this);
+        suggestSwitch.setText("词语联想（上屏之后接着猜下一个词）");
+        suggestSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        suggestSwitch.setTextColor(theme.panelText);
+        suggestSwitch.setChecked(suggestEnabled);
+        suggestSwitch.setTag("suggest");
+        suggestSwitch.setOnCheckedChangeListener((buttonView, checked) -> {
+            suggestEnabled = checked;
+            prefs().edit().putBoolean(KEY_SUGGEST, checked).apply();
+            // 立刻按新设置重排候选栏，不用等下一次上屏
+            refreshCandidates();
+        });
+        panel.addView(suggestSwitch);
+
+        panel.addView(panelLabel("功能设置"));
+        panel.addView(panelAction("打开输入法设置（模糊音、学习数据）", v -> openAppSettings()));
+
+        return panel;
+    }
+
+    private void setDark(boolean dark) {
+        if (theme.dark == dark) {
+            return;
+        }
+        prefs().edit().putBoolean(KEY_DARK, dark).apply();
+        theme = ImeTheme.of(dark);
+        applyTheme();
+    }
+
+    /** 从输入法里跳去程序自己的设置页（模糊音、学了什么、一键清空）。 */
+    private void openAppSettings() {
+        Intent intent = new Intent(this, SettingsActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+        } catch (Exception e) {
+            // 少数系统会拦后台启动 Activity，至少别把输入法搞崩
+            Log.w(TAG, "打不开设置页", e);
+        }
+    }
+
+    // -------------------------------------------------------- 光标面板 ----
+
+    private View buildCursorPanel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(theme.panelBackground);
+        // 顶上多留一点：这一页没有标题，全是一眼认得出来的方向键和编辑键
+        panel.setPadding(dp(10), dp(12), dp(10), dp(10));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+
+        // 左：编辑键，四个一列
+        LinearLayout left = panelColumn();
+        addWithWeight(left, panelKey("Home", v -> sendKey(KeyEvent.KEYCODE_MOVE_HOME)), 1f);
+        addWithWeight(left, panelKey("End", v -> sendKey(KeyEvent.KEYCODE_MOVE_END)), 1f);
+        addWithWeight(left, panelKey("Del", v -> sendKey(KeyEvent.KEYCODE_FORWARD_DEL)), 1f);
+        TextView selectKey = panelKey("选择", v -> toggleSelectMode());
+        selectKey.setTag("selectMode");
+        styleSelectKey(selectKey);
+        addWithWeight(left, selectKey, 1f);
+
+        // 中：方向键摆成熟悉的十字 —— ↑ 一行，← ↓ → 一行。
+        //
+        // 这两行各占**两格**高，正好填满四行。之前这里上下各垫了一个空白格，
+        // 方向键被挤在中间两格里：一是白扔了两行高度，二是方向键只有一格宽，
+        // 站在左右两列又宽又扁的文字键中间，显得又小又空。
+        // 现在方向键占两格高，中列也加宽，键本身接近 54dp × 80dp，
+        // 比周围的文字键明显大一圈，主次关系才对得上。
+        LinearLayout center = panelColumn();
+        LinearLayout upRow = new LinearLayout(this);
+        upRow.setOrientation(LinearLayout.HORIZONTAL);
+        addWithWeight(upRow, spacerWithKeyMargin(), 1f);
+        addWithWeight(upRow, arrowKey("↑", KeyEvent.KEYCODE_DPAD_UP), 1f);
+        addWithWeight(upRow, spacerWithKeyMargin(), 1f);
+        LinearLayout downRow = new LinearLayout(this);
+        downRow.setOrientation(LinearLayout.HORIZONTAL);
+        addWithWeight(downRow, arrowKey("←", KeyEvent.KEYCODE_DPAD_LEFT), 1f);
+        addWithWeight(downRow, arrowKey("↓", KeyEvent.KEYCODE_DPAD_DOWN), 1f);
+        addWithWeight(downRow, arrowKey("→", KeyEvent.KEYCODE_DPAD_RIGHT), 1f);
+        addWithWeight(center, upRow, 2f);
+        addWithWeight(center, downRow, 2f);
+
+        // 右：剪贴操作，也是四个一列，和左边对称
+        LinearLayout right = panelColumn();
+        addWithWeight(right, panelKey("全选", v -> contextMenu(android.R.id.selectAll)), 1f);
+        addWithWeight(right, panelKey("剪切", v -> contextMenu(android.R.id.cut)), 1f);
+        addWithWeight(right, panelKey("复制", v -> contextMenu(android.R.id.copy)), 1f);
+        addWithWeight(right, panelKey("粘贴", v -> contextMenu(android.R.id.paste)), 1f);
+
+        // 中列宽得多：方向键那两行要撑得住 22sp 的箭头，也得比旁边的文字键显眼
+        addWithWeight(row, left, 1f);
+        addWithWeight(row, center, 2.4f);
+        addWithWeight(row, right, 1f);
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(176)));
+        panel.addView(row);
+
+        return panel;
+    }
+
+    /** 方向键：键本身比文字键高得多，箭头字号也得跟上，不然键里全是大片空白。 */
+    private TextView arrowKey(String label, int keyCode) {
+        TextView view = panelKey(label, v -> sendArrow(keyCode));
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        return view;
+    }
+
+    private void toggleSelectMode() {
+        selectMode = !selectMode;
+        if (activePanel == PANEL_CURSOR) {
+            showPanel(PANEL_CURSOR);
+        }
+    }
+
+    private void styleSelectKey(TextView view) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(selectMode ? theme.accent : theme.panelKey);
+        bg.setCornerRadius(dp(8));
+        view.setBackground(bg);
+        view.setTextColor(selectMode ? activeTextColor() : theme.panelText);
+    }
+
+    // ------------------------------------------------------ 剪贴板面板 ----
+
+    private View buildClipboardPanel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(theme.panelBackground);
+        panel.setPadding(dp(14), dp(8), dp(14), dp(10));
+
+        panel.addView(panelHeader("剪贴板"));
+
+        if (clipboardHistory.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("还没有复制过东西。复制之后回到这里，能翻出前几条。");
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            empty.setTextColor(theme.barSubText);
+            empty.setTag("clipboardEmpty");
+            empty.setPadding(0, dp(16), 0, dp(16));
+            panel.addView(empty);
+            return panel;
+        }
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < clipboardHistory.size(); i++) {
+            final String entry = clipboardHistory.get(i);
+            TextView item = panelKey(oneLine(entry), v -> {
+                commitText(entry);
+                showPanel(PANEL_KEYBOARD);
+            });
+            // 面板里一行放不下就省略，粘出去的还是完整内容
+            item.setSingleLine(true);
+            item.setEllipsize(TextUtils.TruncateAt.END);
+            item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            item.setTag("clipboardItem");
+            LinearLayout.LayoutParams itemParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+            itemParams.setMargins(dp(2), dp(2), dp(2), dp(2));
+            list.addView(item, itemParams);
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        panel.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(150)));
+
+        return panel;
+    }
+
+    private static String oneLine(String text) {
+        return text.replace('\n', ' ');
+    }
+
+    // ------------------------------------------------------ 面板小零件 ----
+
+    /**
+     * 面板标题。
+     *
+     * 这里没有"返回键盘"按钮 —— 它换成图标挪到候选栏那一排去了。放在面板标题
+     * 右边的话，每个面板都得重复摆一次，还占着一整行的高度。
+     */
+    private View panelHeader(String text) {
+        TextView title = new TextView(this);
+        title.setText(text);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        title.setTextColor(theme.panelText);
+        title.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(34)));
+        return title;
+    }
+
+    private TextView panelLabel(String text) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        view.setTextColor(theme.barSubText);
+        view.setPadding(0, dp(10), 0, dp(2));
+        return view;
+    }
+
+    private LinearLayout panelColumn() {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        return column;
+    }
+
+    /**
+     * 方向键那行两边的占位格，带着和方向键一样的外边距。
+     *
+     * 权重分配是在扣掉子 View 外边距之后做的：upRow 里只有 ↑ 自己带 8dp 外边距，
+     * 它分到的宽度就比 downRow 里三个各带 8dp 的箭头宽一截（量出来 59dp 对 54dp），
+     * ↑ 和 ↓ 的边缘对不齐。给占位格补上同样的外边距，两边扣掉的一样多，宽度才一致。
+     */
+    private View spacerWithKeyMargin() {
+        View view = new View(this);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        params.setMargins(dp(4), dp(4), dp(4), dp(4));
+        view.setLayoutParams(params);
+        return view;
+    }
+
+    private TextView panelKey(String label, View.OnClickListener onClick) {
+        TextView view = new TextView(this);
+        view.setText(label);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        view.setTextColor(theme.panelText);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(dp(8), dp(8), dp(8), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelKey);
+        bg.setCornerRadius(dp(8));
+        view.setBackground(bg);
+        view.setOnClickListener(onClick);
+        // 带一圈外边距。挤在一起的话，一整列按钮会贴成一根被切了几刀的长条，
+        // 看不出是几个独立的键
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMargins(dp(4), dp(4), dp(4), dp(4));
+        view.setLayoutParams(params);
+        return view;
+    }
+
+    /** 设置面板里那种"宽扁的整行"。 */
+    private View panelAction(String label, View.OnClickListener onClick) {
+        TextView view = panelKey(label, onClick);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        params.setMargins(0, dp(4), 0, 0);
+        view.setLayoutParams(params);
+        return view;
+    }
+
+    /** 主题选择那种左右并排的按钮，选中的那个高亮。 */
+    private TextView panelChoice(String label, boolean selected, View.OnClickListener onClick) {
+        TextView view = panelKey(label, onClick);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(selected ? theme.accent : theme.panelKey);
+        bg.setCornerRadius(dp(8));
+        view.setBackground(bg);
+        view.setTextColor(selected ? activeTextColor() : theme.panelText);
+        view.setTag(selected ? "selected" : "unselected");
+        return view;
+    }
+
+    private int activeTextColor() {
+        // 亮色的强调色是深蓝，配白字；暗色的是浅蓝，得配深字
+        return theme.dark ? 0xFF202124 : 0xFFFFFFFF;
+    }
+
+    /**
+     * 按父容器的方向，把这个子 View 摆成"占满、按权重分"。
+     *
+     * 横排里用 0 宽 + 权重、竖排里用 0 高 + 权重。注意横排那条用的是
+     * MATCH_PARENT 高度，所以横排容器的**高度必须是自己定死的**，
+     * 不能挂 WRAP_CONTENT —— 那样子 View 的高度会先按 0 算，整行压扁。
+     *
+     * 子 View 自己带 LayoutParams 的话（面板键都带了一圈外边距），改它的尺寸和
+     * 权重、把外边距**留着** —— 不留的话一整列按钮会贴成一根长条。
+     */
+    private void addWithWeight(LinearLayout parent, View child, float weight) {
+        boolean horizontal = parent.getOrientation() == LinearLayout.HORIZONTAL;
+        LinearLayout.LayoutParams params =
+                (LinearLayout.LayoutParams) child.getLayoutParams();
+        if (params == null) {
+            params = horizontal
+                    ? new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT,
+                            weight)
+                    : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0,
+                            weight);
+        } else {
+            if (horizontal) {
+                params.width = 0;
+                params.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            } else {
+                params.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                params.height = 0;
+            }
+            params.weight = weight;
+        }
+        parent.addView(child, params);
+    }
+
+    // ------------------------------------------------------ 修饰键条 ----
+
+    private TextView modifierKey(String label, int which) {
+        TextView view = new TextView(this);
+        view.setText(label);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        view.setGravity(Gravity.CENTER);
+        view.setTag(which < 0 ? "clipboard" : modifierTag(which));
+        if (which >= 0) {
+            view.setOnClickListener(v -> toggleModifier(which));
+        }
+        return view;
+    }
+
+    private static String modifierTag(int which) {
+        switch (which) {
+            case MOD_CTRL:
+                return "modifierCtrl";
+            case MOD_ALT:
+                return "modifierAlt";
+            default:
+                return "modifierShift";
+        }
+    }
+
+    private void toggleModifier(int which) {
+        switch (which) {
+            case MOD_CTRL:
+                ctrlSticky = !ctrlSticky;
+                break;
+            case MOD_ALT:
+                altSticky = !altSticky;
+                break;
+            default:
+                shiftSticky = !shiftSticky;
+                break;
+        }
+        refreshModifiers();
+    }
+
+    private void clearModifiers() {
+        ctrlSticky = false;
+        altSticky = false;
+        shiftSticky = false;
+        refreshModifiers();
+    }
+
+    private boolean hasStickyModifier() {
+        return ctrlSticky || altSticky || shiftSticky;
+    }
+
+    private void refreshModifiers() {
+        if (modifierBar != null) {
+            modifierBar.setBackgroundColor(theme.barBackground);
+        }
+        styleModifierKey(ctrlKeyView, ctrlSticky);
+        styleModifierKey(altKeyView, altSticky);
+        styleModifierKey(shiftKeyView, shiftSticky);
+        // 剪贴板键不参与粘滞，但底色跟着主题走
+        styleModifierKey(clipboardKeyView, false);
+    }
+
+    private void styleModifierKey(TextView view, boolean active) {
+        if (view == null) {
+            return;
+        }
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(active ? theme.accent : theme.panelKey);
+        bg.setCornerRadius(dp(6));
+        view.setBackground(bg);
+        view.setTextColor(active ? activeTextColor() : theme.barSubText);
+    }
+
+    // ------------------------------------------------------------ 按键 ----
+
+    @Override
+    public void onLetter(char c) {
+        // 有粘滞修饰键压着，这个字母是组合键的一部分，不能拿去做拼音
+        if (hasStickyModifier()) {
+            sendModifiedKey(c);
+            clearModifiers();
+            return;
+        }
+        if (!ensureEngine()) {
+            return;
+        }
+        if (activePanel != PANEL_KEYBOARD) {
+            showPanel(PANEL_KEYBOARD);
+        }
+        if (english) {
+            commitText(String.valueOf(c));
+            return;
+        }
+        // 拼音不分大小写，按下 shift 打完一个字母就复位
+        if (keyboard != null && keyboard.isShifted()) {
+            keyboard.setShifted(false);
+        }
+        if (composing.isEmpty()) {
+            syncPackage();
+        }
+        composing = composing + Character.toLowerCase(c);
+        refreshComposing();
+        refreshCandidates();
+    }
+
+    @Override
+    public void onShiftChanged(boolean shifted) {
+        if (english && keyboard != null) {
+            keyboard.setEnglish(true);
+        }
+    }
+
+    @Override
+    public void onBackspace() {
+        // 删拼音串里的字母根本不碰输入框，所以不能因为拿不到 InputConnection
+        // 就把这一步也挡掉 —— 那样用户会发现自己退格退不动拼音
+        if (!composing.isEmpty()) {
+            composing = composing.substring(0, composing.length() - 1);
+            refreshComposing();
+            refreshCandidates();
+            return;
+        }
+        // 候选栏里正摆着联想词：这一下先把联想收起来，**不动已经上屏的内容**。
+        //
+        // 联想词是猜的，用户看到不想要，最顺手的动作就是按一下退格把它赶走。
+        // 如果那一按顺手删掉了刚打出来的字，是很气人的 —— 想赶走一个猜测，
+        // 代价却是丢一个字。
+        if (engine != null && !currentSuggestions.isEmpty()) {
+            engine.forgetPreviousWord();
+            refreshCandidates();
+            return;
+        }
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        // 没有正在拼的内容，说明删的是已经上屏的字 —— 这可能是一次"选错了"
+        if (engine != null) {
+            engine.backspaceOnCommitted();
+        }
+        deleteSelectionOrChar(ic);
+        // 删掉的那个词不再是上文了，联想跟着收起来，位置让回给工具按钮
+        if (engine != null) {
+            engine.forgetPreviousWord();
+        }
+        refreshCandidates();
+        syncPrecedingText();
+    }
+
+    /**
+     * 删一次：有选区就删选区，没有才删光标前面那一个字符。
+     *
+     * {@code deleteSurroundingText(1, 0)} 的字面意思是"删掉光标前面 1 个字符"，
+     * 它只认光标位置，**看不见选区**。用户先选中一段文字再按退格，期望的是把选中的
+     * 那段删掉；而它会把光标前面那个字悄悄删掉 —— 选中的内容一字未动，选区外面的
+     * 字却没了。这是最让人措手不及的一类错：改的不是你以为要改的地方。
+     *
+     * 常见做法是退格时一律发 KEYCODE_DEL 交给编辑器处理（它自己知道有没有选区）。
+     * 但 sendKeyEvent 不是所有输入框都认，有些会把它吞掉，那 "删不掉" 比 "删错" 还难受。
+     * 所以这里只在**确实存在选区**时才换条路：用空文本提交一次，就是把选中的内容
+     * 替换成空 —— 这也正是删选区的标准写法。没有选区时，行为和以前一模一样。
+     */
+    private void deleteSelectionOrChar(InputConnection ic) {
+        CharSequence selected = ic.getSelectedText(0);
+        if (selected != null && selected.length() > 0) {
+            ic.commitText("", 1);
+            return;
+        }
+        ic.deleteSurroundingText(1, 0);
+    }
+
+    @Override
+    public void onSpace() {
+        if (hasStickyModifier()) {
+            sendModifiedKey(' ');
+            clearModifiers();
+            return;
+        }
+        if (!composing.isEmpty() && !currentCandidates.isEmpty()) {
+            commitCandidate(currentCandidates.get(0));
+            return;
+        }
+        commitText(" ");
+    }
+
+    @Override
+    public void onEnter() {
+        if (!composing.isEmpty()) {
+            // 还有拼音没上屏，直接按原样送出去，别把用户的输入吞掉
+            commitText(composing);
+            composing = "";
+            refreshComposing();
+            refreshCandidates();
+            return;
+        }
+        sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+    }
+
+    @Override
+    public void onToggleLanguage() {
+        english = !english;
+        if (keyboard != null) {
+            keyboard.setEnglish(english);
+            keyboard.setShifted(false);
+        }
+        if (english && !composing.isEmpty()) {
+            commitText(composing);
+            composing = "";
+            refreshComposing();
+            refreshCandidates();
+        }
+    }
+
+    @Override
+    public void onPunctuation(String text) {
+        if (TextUtils.isEmpty(text)) {
+            return;
+        }
+        if (!composing.isEmpty()) {
+            // 标点先落下去，把当前拼音一起上屏，避免丢字
+            commitCandidate(currentCandidates.isEmpty() ? null : currentCandidates.get(0));
+        }
+        commitText(text);
+        // 符号落下之后就别接着联想了 —— 和按退格一个道理：句子到这儿断开了，
+        // 再照着一个已经结束的上文往下猜没有意义。顺带把候选栏从那排联想词
+        // 切回工具按钮。
+        if (engine != null) {
+            engine.forgetPreviousWord();
+        }
+        refreshCandidates();
+    }
+
+    /**
+     * 键位往上滑出来的字符（第一排是数字，后两排是符号）。
+     * 处理方式和标点一样：先把正在拼的拼音落下去，别把它吞掉。
+     */
+    @Override
+    public void onSwipe(String text) {
+        if (TextUtils.isEmpty(text) || engine == null) {
+            return;
+        }
+        if (!composing.isEmpty()) {
+            commitCandidate(currentCandidates.isEmpty() ? null : currentCandidates.get(0));
+        }
+        commitText(text);
+        // 和 onPunctuation 一模一样：符号落下之后句子就断开了，候选栏得**清空**。
+        //
+        // 这里原来漏了这两步，于是上滑出一个符号之后，候选栏还挂着上一个词的
+        // 联想词 —— 屏幕上摆着一排和当前输入毫无关系的候选，点下去就是错词。
+        engine.forgetPreviousWord();
+        refreshCandidates();
+    }
+
+    // -------------------------------------------------- 光标与组合键 ----
+
+    /** 候选栏上的左右箭头：把光标挪一格。 */
+    private void moveCursor(int direction) {
+        sendKey(direction < 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT);
+    }
+
+    private void sendKey(int keyCode) {
+        sendDownUpKeyEvents(keyCode);
+    }
+
+    /** 方向键单独处理：光标面板的"选择"模式要给它们带上 shift。 */
+    private void sendArrow(int keyCode) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        int meta = selectMode
+                ? (KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON) : 0;
+        long now = SystemClock.uptimeMillis();
+        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
+        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta));
+        syncPrecedingText();
+    }
+
+    private void contextMenu(int action) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null) {
+            ic.performContextMenuAction(action);
+        }
+    }
+
+    /**
+     * 把粘滞修饰键和这个字母拼成一个组合键发出去。
+     *
+     * 不能用 commitText —— 那只会把字符写进输入框，收不到 Ctrl+C 这种快捷键。
+     * 得真的发 KeyEvent，并且把 metaState 带上。
+     */
+    private void sendModifiedKey(char c) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        int keyCode = keyCodeFor(c);
+        if (keyCode == 0) {
+            // 认不出的字符就退化成直接上屏，至少不吞键
+            commitText(String.valueOf(c));
+            return;
+        }
+        int meta = 0;
+        if (ctrlSticky) {
+            meta |= KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
+        }
+        if (altSticky) {
+            meta |= KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON;
+        }
+        if (shiftSticky) {
+            meta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
+        }
+        long now = SystemClock.uptimeMillis();
+        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
+        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta));
+    }
+
+    private static int keyCodeFor(char c) {
+        if (c >= 'a' && c <= 'z') {
+            return KeyEvent.KEYCODE_A + (c - 'a');
+        }
+        if (c >= 'A' && c <= 'Z') {
+            return KeyEvent.KEYCODE_A + (c - 'A');
+        }
+        if (c >= '0' && c <= '9') {
+            return KeyEvent.KEYCODE_0 + (c - '0');
+        }
+        if (c == ' ') {
+            return KeyEvent.KEYCODE_SPACE;
+        }
+        return 0;
+    }
+
+    // ---------------------------------------------------------- 剪贴板 ----
+
+    /** 读一眼系统剪贴板，有新东西就记进历史。 */
+    private void captureClipboard() {
+        try {
+            ClipboardManager manager =
+                    (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (manager == null || !manager.hasPrimaryClip()) {
+                return;
+            }
+            ClipData clip = manager.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return;
+            }
+            CharSequence text = clip.getItemAt(0).coerceToText(this);
+            if (text == null) {
+                return;
+            }
+            clipboardHistory.add(text.toString());
+        } catch (Exception e) {
+            // 有些系统在后台读剪贴板会抛异常，静默跳过就好
+            Log.w(TAG, "读剪贴板失败", e);
+        }
+    }
+
+    // ------------------------------------------------------------ 工具 ----
+
+    private boolean ensureEngine() {
+        if (engine != null) {
+            return true;
+        }
+        if (engineReady || loadError != null) {
+            return false;
+        }
+        refreshStatus();
+        return false;
+    }
+
+    private void commitCandidate(ImeEngine.Candidate candidate) {
+        if (candidate == null) {
+            return;
+        }
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || engine == null) {
+            return;
+        }
+        ic.commitText(candidate.word, 1);
+
+        // 这个词吃掉的只是输入的一部分（打 nihao 时选「你」，只吃掉 ni），
+        // 那就用真正触发这次选择的那个拼音去记学习数据
+        String normalized = normalizeInput(composing);
+        int consumed = Math.min(Math.max(candidate.consumed, 0), normalized.length());
+        engine.commit(normalized.substring(0, consumed), candidate.word);
+
+        // 剩下没被吃掉的字母要留在输入框里接着拼，而不是跟着一起清空
+        composing = normalized.substring(consumed);
+        refreshComposing();
+        refreshCandidates();
+        syncPrecedingText();
+        scheduleSave();
+    }
+
+    /** 输入串在内部统一小写、去掉撇号来用（和引擎、音节树保持一致）。 */
+    private static String normalizeInput(String input) {
+        return input == null ? "" : input.toLowerCase(Locale.ROOT).replace("'", "");
+    }
+
+    private void commitText(String text) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null) {
+            ic.commitText(text, 1);
+        }
+        if (!text.trim().isEmpty()) {
+            syncPrecedingText();
+        }
+    }
+
+    private void syncPackage() {
+        if (engine == null) {
+            return;
+        }
+        EditorInfo info = getCurrentInputEditorInfo();
+        engine.setPackage(info == null ? "" : info.packageName);
+    }
+
+    /** 把光标之前的文本告诉引擎，纠错学习要用它当上下文。 */
+    private void syncPrecedingText() {
+        if (engine == null) {
+            return;
+        }
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        CharSequence before = ic.getTextBeforeCursor(24, 0);
+        engine.setPrecedingText(before == null ? "" : before.toString());
+    }
+
+    private void persistHeight() {
+        prefs().edit().putFloat(KEY_KEYBOARD_HEIGHT, keyboardHeight).apply();
+    }
+
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    // ------------------------------------------------- 给测试用的视图 ----
+
+    /** 引擎是否已经加载完成。 */
+    boolean isEngineReadyForTest() {
+        return engineReady;
+    }
+
+    /** 当前正在拼的拼音串。 */
+    String composingForTest() {
+        return composing;
+    }
+
+    /** 候选栏里此刻显示的词（不含没候选时那排工具按钮）。 */
+    List<String> visibleCandidatesForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (candidateBar == null) {
+            return out;
+        }
+        for (int i = 0; i < candidateBar.getChildCount(); i++) {
+            View child = candidateBar.getChildAt(i);
+            if (child instanceof TextView && TAG_CANDIDATE.equals(child.getTag())) {
+                out.add(((TextView) child).getText().toString());
+            }
+        }
+        return out;
+    }
+
+    /** 候选栏上没候选时那排工具按钮的名字。图标按钮取它的无障碍描述。 */
+    List<String> visibleToolsForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (toolBar == null || toolBar.getVisibility() != View.VISIBLE) {
+            return out;
+        }
+        for (int i = 0; i < toolBar.getChildCount(); i++) {
+            CharSequence name = toolBar.getChildAt(i).getContentDescription();
+            if (name != null) {
+                out.add(name.toString());
+            }
+        }
+        return out;
+    }
+
+    /** 工具按钮那一排。测试要检查它的布局。 */
+    View toolBarForTest() {
+        return toolBar;
+    }
+
+    /** 自绘的键盘本体。 */
+    KeyboardView keyboardForTest() {
+        return keyboard;
+    }
+
+    /** 联想词区（可以横向滑的那块）。 */
+    View candidateScrollForTest() {
+        return candidateScroll;
+    }
+
+    /** 候选栏里此刻显示的联想词。 */
+    List<String> visibleSuggestionsForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (candidateBar == null) {
+            return out;
+        }
+        for (int i = 0; i < candidateBar.getChildCount(); i++) {
+            View child = candidateBar.getChildAt(i);
+            if (child instanceof TextView && TAG_SUGGESTION.equals(child.getTag())) {
+                out.add(((TextView) child).getText().toString());
+            }
+        }
+        return out;
+    }
+
+    /** 相当于用户点了某个联想词。 */
+    void clickSuggestionForTest(String word) {
+        if (candidateBar == null) {
+            return;
+        }
+        for (int i = 0; i < candidateBar.getChildCount(); i++) {
+            View child = candidateBar.getChildAt(i);
+            if (child instanceof TextView && TAG_SUGGESTION.equals(child.getTag())
+                    && word.contentEquals(((TextView) child).getText())) {
+                child.performClick();
+                return;
+            }
+        }
+    }
+
+    /** 引擎给出的联想候选，按顺序。 */
+    List<String> currentSuggestionsForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (ImeEngine.Suggestion suggestion : currentSuggestions) {
+            out.add(suggestion.word);
+        }
+        return out;
+    }
+
+    boolean suggestEnabledForTest() {
+        return suggestEnabled;
+    }
+
+    /** 相当于先上屏了某个词，看看候选栏接着联想什么。 */
+    void setPreviousWordForTest(String word) {
+        if (engine != null) {
+            engine.setPreviousWord(word);
+        }
+        refreshCandidates();
+    }
+
+    /** 相当于用户拨了设置面板里的联想开关。 */
+    void setSuggestEnabledForTest(boolean enabled) {
+        suggestEnabled = enabled;
+        prefs().edit().putBoolean(KEY_SUGGEST, enabled).apply();
+        refreshCandidates();
+    }
+
+    /** 相当于用户点了候选栏里的第几个词。 */
+    void selectCandidateForTest(int index) {
+        if (index >= 0 && index < currentCandidates.size()) {
+            commitCandidate(currentCandidates.get(index));
+        }
+    }
+
+    /** 相当于用户点了工具按钮里的某一个。面板打开时"返回键盘"在候选栏上，一起找。 */
+    void clickToolForTest(String label) {
+        if (clickByDescription(toolBar, label)) {
+            return;
+        }
+        clickByDescription(candidateBar, label);
+    }
+
+    private static boolean clickByDescription(ViewGroup group, String label) {
+        if (group == null) {
+            return false;
+        }
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            CharSequence name = child.getContentDescription();
+            if (name != null && label.contentEquals(name)) {
+                child.performClick();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 键盘区。面板就摆在这儿，测试要把它渲染出来看。 */
+    View keyboardAreaForTest() {
+        return keyboardArea;
+    }
+
+    /** 面板打开时，那一排上那个"返回键盘"的图标在不在。 */
+    boolean backToKeyboardShownForTest() {
+        if (toolBar == null || toolBar.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        for (int i = 0; i < toolBar.getChildCount(); i++) {
+            CharSequence name = toolBar.getChildAt(i).getContentDescription();
+            if (name != null && "返回键盘".contentEquals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 当前键盘区摆的是键盘还是某块面板。 */
+    String activePanelForTest() {
+        switch (activePanel) {
+            case PANEL_SETTINGS:
+                return "settings";
+            case PANEL_CURSOR:
+                return "cursor";
+            case PANEL_CLIPBOARD:
+                return "clipboard";
+            default:
+                return "keyboard";
+        }
+    }
+
+    /** 在键盘区里按 tag 找一个控件（设置面板的滑块之类）。 */
+    View findInKeyboardAreaForTest(Object tag) {
+        return keyboardArea == null ? null : keyboardArea.findViewWithTag(tag);
+    }
+
+    /** 在底部那条里按 tag 找控件（剪贴板键）。 */
+    View findInModifierBarForTest(Object tag) {
+        return modifierBar == null ? null : modifierBar.findViewWithTag(tag);
+    }
+
+    /** 相当于点了键盘区面板上的某个键（按文字找）。 */
+    void clickInKeyboardAreaForTest(String label) {
+        if (keyboardArea == null) {
+            return;
+        }
+        View found = findTextIn(keyboardArea, label);
+        if (found != null) {
+            found.performClick();
+        }
+    }
+
+    /** 键盘区里所有按键的文字，测试用来确认面板内容。 */
+    List<String> keyboardAreaLabelsForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (keyboardArea != null) {
+            collectLabels(keyboardArea, out);
+        }
+        return out;
+    }
+
+    /**
+     * 键盘区里每个键摆好之后的实际宽高（单位 dp），测试用来卡尺寸。
+     *
+     * 布局量出来之前是 0，所以测试得先 measure / layout 再调这个方法。
+     */
+    java.util.Map<String, int[]> keyboardAreaSizesForTest() {
+        java.util.Map<String, int[]> out = new java.util.LinkedHashMap<>();
+        if (keyboardArea != null) {
+            collectSizes(keyboardArea, out);
+        }
+        return out;
+    }
+
+    private void collectSizes(ViewGroup group, java.util.Map<String, int[]> out) {
+        float density = getResources().getDisplayMetrics().density;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof TextView) {
+                CharSequence text = ((TextView) child).getText();
+                if (text != null && text.length() > 0) {
+                    out.put(text.toString(), new int[]{
+                            Math.round(child.getWidth() / density),
+                            Math.round(child.getHeight() / density)});
+                }
+                continue;
+            }
+            if (child instanceof ViewGroup) {
+                collectSizes((ViewGroup) child, out);
+            }
+        }
+    }
+
+    private static View findTextIn(ViewGroup group, String label) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof TextView && label.contentEquals(((TextView) child).getText())) {
+                return child;
+            }
+            if (child instanceof ViewGroup) {
+                View found = findTextIn((ViewGroup) child, label);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void collectLabels(ViewGroup group, List<String> out) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof TextView) {
+                CharSequence text = ((TextView) child).getText();
+                if (text != null && text.length() > 0) {
+                    out.add(text.toString());
+                }
+                continue;
+            }
+            if (child instanceof ViewGroup) {
+                collectLabels((ViewGroup) child, out);
+            }
+        }
+    }
+
+    /** 点一下底部条上的 Ctrl / Alt / Shift。 */
+    void toggleModifierForTest(int which) {
+        toggleModifier(which);
+    }
+
+    boolean modifierActiveForTest(int which) {
+        switch (which) {
+            case MOD_CTRL:
+                return ctrlSticky;
+            case MOD_ALT:
+                return altSticky;
+            default:
+                return shiftSticky;
+        }
+    }
+
+    static int ctrlForTest() {
+        return MOD_CTRL;
+    }
+
+    static int altForTest() {
+        return MOD_ALT;
+    }
+
+    static int shiftForTest() {
+        return MOD_SHIFT;
+    }
+
+    /** 底部条上那四个键的文字。 */
+    List<String> visibleModifiersForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (modifierBar == null) {
+            return out;
+        }
+        for (int i = 0; i < modifierBar.getChildCount(); i++) {
+            View child = modifierBar.getChildAt(i);
+            if (child instanceof TextView) {
+                out.add(((TextView) child).getText().toString());
+            }
+        }
+        return out;
+    }
+
+    void captureClipboardForTest() {
+        captureClipboard();
+    }
+
+    ClipboardHistory clipboardForTest() {
+        return clipboardHistory;
+    }
+
+    /**
+     * 测试用：把候选栏滚到某个位置，看看下次刷新会不会归零。
+     * 直接改 mScrollX —— scrollTo 会按内容宽度钳制，而测试里的候选栏
+     * 没经过真实测量布局，钳一下永远是 0，测不出东西。
+     */
+    void scrollCandidatesForTest(int x) {
+        if (candidateScroll == null) {
+            return;
+        }
+        try {
+            java.lang.reflect.Field field = View.class.getDeclaredField("mScrollX");
+            field.setAccessible(true);
+            field.setInt(candidateScroll, x);
+        } catch (Exception e) {
+            candidateScroll.scrollTo(x, 0);
+        }
+    }
+
+    int candidateScrollXForTest() {
+        return candidateScroll == null ? 0 : candidateScroll.getScrollX();
+    }
+
+    /** 当前候选词的原始文本（不带界面上的修饰符号）。 */
+    List<String> currentCandidatesForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (ImeEngine.Candidate candidate : currentCandidates) {
+            out.add(candidate.word);
+        }
+        return out;
+    }
+
+    String loadErrorForTest() {
+        return loadError;
+    }
+
+    ImeTheme themeForTest() {
+        return theme;
+    }
+
+    float keyboardHeightForTest() {
+        return keyboardHeight;
+    }
+}

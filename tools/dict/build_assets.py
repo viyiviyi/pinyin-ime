@@ -1,0 +1,567 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+生成输入法内置词库（全部离线，不联网）。
+
+数据来源：
+  1. Unihan_Readings.txt  —— 汉字注音（kMandarin 主音）
+  2. polyphones.txt       —— 人工整理的常见多音字附加读音
+  3. core_words.txt       —— 人工整理的核心常用词（口语场景，词典里也偏少）
+  4. data/cedict.txt.gz   —— CC-CEDICT，12.5 万条规范词条，自带拼音
+  5. data/rime-essay.txt  —— rime 词频表，用来给词条排序
+
+流程：
+  注音表 → 解析词典词条与拼音 → 合并词频 → 并上核心词表 → 按档定单字分 → 写出
+
+为什么不再用语料统计：
+  早先的词库是从一份法律语料里用凝固度 + 邻接熵"筛"出来的。那套办法能发现
+  语料里的新词，但词表结构完全跟着语料走 —— 法律文书里「十」出现三万八千次、
+  「天气」一次都没有。词库是要给日常输入用的，词表得来自词典而不是某一份
+  领域语料，所以现在直接拿 CC-CEDICT 的词条，词频用 rime 的通用词频表。
+"""
+
+import gzip
+import io
+import os
+import re
+import struct
+import sys
+import time
+import unicodedata
+from collections import defaultdict
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))          # pinyin-ime
+WORKSPACE = os.path.dirname(ROOT)                      # dsh_workspace
+
+UNIHAN = os.path.join(WORKSPACE, 'bounded-memory-lm', 'data', 'Unihan_Readings.txt')
+CEDICT = os.path.join(HERE, 'data', 'cedict.txt.gz')
+ESSAY = os.path.join(HERE, 'data', 'rime-essay.txt')
+SYLLABLE_JAVA = os.path.join(ROOT, 'engine', 'src', 'main', 'java', 'com', 'dsh',
+                             'pinyin', 'engine', 'PinyinSyllables.java')
+OUT_DIR = os.path.join(ROOT, 'app', 'src', 'main', 'assets')
+OUT_DICT = os.path.join(OUT_DIR, 'pinyin.dict')
+
+HAN = re.compile(r'[\u4e00-\u9fff]')
+
+# 词条最长几个字。CC-CEDICT 里有长到十九个字的条目，那种当词组看没有意义；
+# 保留到 6 是为了收下成语和「中华人民共和国」这类固定说法，再长的一次打不完。
+MAX_WORD_LEN = 6
+# 词库保留的词数上限
+MAX_WORDS = 60000
+# 核心词表的保底词频
+CORE_FLOOR = 350
+# 词典里有、rime 词频表里没有的词给这个分：能查得到，但排在常用词后面
+UNSEEN_FREQ = 5
+# rime 词频表里有、CC-CEDICT 没收的词，词频到这个数才补进词库。
+# 词典没收录的多半是口语词或新词，值得收；但门槛低了会把拼错的、专名的也拖进来，
+# 而且这些词的拼音是从单字推的，收太多会放大推错的代价。
+RIME_ONLY_MIN = 800
+# 高频字表里第一名的基础分，往后每个字递减 HOT_STEP，最低不低于 HOT_FLOOR。
+HOT_TOP = 3000
+HOT_STEP = 3
+HOT_FLOOR = 1500
+# 口语高频字的档位（啊、哦、嗯…）：要压过普通一级字，但低于高频表靠前的那些。
+SPOKEN_WEIGHT = 2200
+# 词频表只用来微调同档内的顺序，所以封顶，不然「的」的百万次会压过一切
+HOT_BONUS_CAP = 200
+# GB2312 一级常用字的档位。整个区间要和二级字拉开，不能重叠。
+PRIMARY_FLOOR = 400
+PRIMARY_BONUS_CAP = 900
+# GB2312 二级字（次常用）的档位，排在一级字后面。
+SECONDARY_FLOOR = 10
+SECONDARY_BONUS_CAP = 300
+# 一个词最多允许几种拼音（多音字组合）
+MAX_READINGS_PER_WORD = 4
+# 每个字最多保留几个读音（主音 + 附加音）
+MAX_READINGS_PER_CHAR = 3
+
+
+# --------------------------------------------------------------- 音节表 ----
+def load_syllables():
+    """从 Java 源里读音节表，保证 Python 与 Java 用的是同一份数据。"""
+    with io.open(SYLLABLE_JAVA, encoding='utf-8') as f:
+        src = f.read()
+    m = re.search(r'private static final String RAW\s*=\s*(.*?);', src, re.S)
+    if not m:
+        raise SystemExit('没能从 PinyinSyllables.java 里解析出音节表')
+    text = ' '.join(re.findall(r'"([^"]*)"', m.group(1)))
+    syllables = set(text.split())
+    syllables |= {'lv', 'nv', 'lve', 'nve'}
+    syllables.discard('')
+    return syllables
+
+
+SYLLABLES = load_syllables()
+
+
+# --------------------------------------------------------------- 注音 ----
+TONE_MARKS = {'\u0304', '\u0301', '\u030c', '\u0300'}  # 一声二声三声四声
+
+
+def strip_tone(raw):
+    """把带声调的拼音转成无声调写法；ü 统一写成 v。"""
+    s = raw.strip().lower().replace('u:', 'v').replace('ü', 'v')
+    decomposed = unicodedata.normalize('NFD', s)
+    out = []
+    for ch in decomposed:
+        if ch == '\u0308':            # ü 的两点
+            if out and out[-1] == 'u':
+                out[-1] = 'v'
+            else:
+                out.append('v')
+        elif ch in TONE_MARKS:
+            continue
+        else:
+            out.append(ch)
+    return unicodedata.normalize('NFC', ''.join(out))
+
+
+def load_readings():
+    """
+    返回 {汉字: [读音, ...]}，主音来自 Unihan kMandarin，附加音来自手工多音字表。
+    只有落在音节表里的读音才会被采纳。
+    """
+    primary = {}
+    with io.open(UNIHAN, encoding='utf-8') as f:
+        for line in f:
+            if not line.startswith('U+'):
+                continue
+            parts = line.rstrip('\n').split('\t')
+            if len(parts) < 3 or parts[1] != 'kMandarin':
+                continue
+            try:
+                ch = chr(int(parts[0][2:], 16))
+            except ValueError:
+                continue
+            pinyin = strip_tone(parts[2].split(' ')[0])
+            if pinyin in SYLLABLES:
+                primary[ch] = pinyin
+
+    extra = defaultdict(list)
+    poly_path = os.path.join(HERE, 'polyphones.txt')
+    if os.path.exists(poly_path):
+        with io.open(poly_path, encoding='utf-8') as f:
+            for line in f:
+                line = line.split('#')[0].strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) < 2 or len(parts[0]) != 1:
+                    continue
+                ch = parts[0]
+                for pinyin in parts[1:]:
+                    pinyin = pinyin.strip().lower()
+                    if pinyin in SYLLABLES and pinyin not in extra[ch]:
+                        extra[ch].append(pinyin)
+
+    readings = {}
+    for ch, main in primary.items():
+        seq = [main]
+        for pinyin in extra.get(ch, []):
+            if pinyin != main and len(seq) < MAX_READINGS_PER_CHAR:
+                seq.append(pinyin)
+        readings[ch] = seq
+    # 主干表里没有、但手工表里提到的字，也收进来
+    for ch, extra_list in extra.items():
+        if ch not in readings and extra_list:
+            readings[ch] = extra_list[:MAX_READINGS_PER_CHAR]
+    return readings
+
+
+# --------------------------------------------------------------- 词典 ----
+# 繁體 简体 [pin1 yin1] /英文释义/
+CEDICT_LINE = re.compile(r'^(\S+)\s+(\S+)\s+\[([^\]]*)\]\s+/.*/$')
+
+
+def cedict_pinyin(raw):
+    """
+    把 CC-CEDICT 的 `tian1 qi4` 转成词库用的 `tian'qi`。
+
+    要注意三种写法：数字声调、`u:` 形式的 ü、以及专有名词的大写首字母。
+    儿化音在词典里写作独立的 `r5` 音节，这里并回 `er` —— 用户打 huaer 能出
+    「花儿」，打成 huar 是另一回事，词库这一层不支持。
+    解析不出来的音节直接放弃整个词条：拼音错一个音，输入的整串就对不上了。
+    """
+    out = []
+    for syl in raw.split():
+        s = syl.strip().lower().replace('u:', 'v').replace('ü', 'v')
+        s = re.sub(r'[0-9]', '', s)
+        s = re.sub(r'[^a-z]', '', s)
+        if s == 'r':                  # 儿化音
+            s = 'er'
+        if s not in SYLLABLES:
+            return None
+        out.append(s)
+    return "'".join(out) if out else None
+
+
+def load_cedict():
+    """
+    返回 ({简体词: [拼音], ...}, {繁体字: 简体字})。
+
+    拼音无声调、音节用撇号分隔。繁简映射由"繁体词条和简体词条都是单个字"的那些
+    行得到 —— rime 词频表里写的是繁体（「一上臺」「一並」），要靠它转成简体才
+    对得上。
+    """
+    if not os.path.exists(CEDICT):
+        raise SystemExit('缺少 CC-CEDICT：%s\n见 tools/dict/data/README.txt' % CEDICT)
+
+    words = {}
+    trad2simp = {}
+    lines = bad = short = 0
+    with gzip.open(CEDICT, 'rt', encoding='utf-8', errors='replace') as f:
+        for line in f:
+            if not line or line.startswith('#'):
+                continue
+            line = line.rstrip('\n')
+            if not line:
+                continue
+            lines += 1
+            m = CEDICT_LINE.match(line)
+            if not m:
+                bad += 1
+                continue
+            trad, simp, raw = m.groups()
+            # 逐字对齐地抽繁简映射：`什麼 什么` 这种多字词条照样能给出「麼→么」。
+            # 只认"两个字条都是单个字"的那些行会漏掉一大批 —— rime 词频表里的
+            # 「什麽」「那麽」就转不过来，会以繁体形式混进候选。
+            if trad != simp and len(trad) == len(simp):
+                for a, b in zip(trad, simp):
+                    if a != b:
+                        trad2simp.setdefault(a, b)
+            if not (1 <= len(simp) <= MAX_WORD_LEN):
+                short += 1
+                continue
+            if not all(HAN.match(c) for c in simp):
+                continue
+            pinyin = cedict_pinyin(raw)
+            if pinyin is None:
+                bad += 1
+                continue
+            found = words.setdefault(simp, [])
+            if pinyin not in found:
+                found.append(pinyin)
+    return words, trad2simp, lines, bad, short
+
+
+def to_simplified(word, trad2simp):
+    """按字把繁体词转成简体；没有对应关系的字原样保留。"""
+    return ''.join(trad2simp.get(ch, ch) for ch in word)
+
+
+def load_essay_freq():
+    """rime-essay：每行 `词<TAB>频次`，返回 {词: 频次}。"""
+    freq = {}
+    if not os.path.exists(ESSAY):
+        raise SystemExit('缺少 rime 词频表：%s\n见 tools/dict/data/README.txt' % ESSAY)
+    with io.open(ESSAY, encoding='utf-8', errors='replace') as f:
+        for line in f:
+            parts = line.rstrip('\n').split('\t')
+            if len(parts) < 2:
+                continue
+            word = parts[0].strip()
+            if not word:
+                continue
+            try:
+                value = int(parts[1])
+            except ValueError:
+                continue
+            if value > freq.get(word, -1):
+                freq[word] = value
+    return freq
+
+
+# --------------------------------------------------------------- 单字表 ----
+def gb2312_levels():
+    """
+    GB2312 里的全部汉字，分成常用（一级）和次常用（二级）两组。
+
+    一级 3755 个在 0xB0A1–0xD7F9，二级 3008 个在 0xD8A1–0xF7FE。
+    直接按编码区间穷举就能拿到，不需要额外的字表文件，也不依赖网络。
+
+    为什么需要它：输入法必须能打出常用字，而"常用"这件事不能交给一份
+    领域语料去决定 —— 法律文书里没有"啊"和"哦"，但它们显然得能打出来。
+    """
+    primary = []
+    secondary = []
+    for high in range(0xB0, 0xF8):
+        for low in range(0xA1, 0xFF):
+            try:
+                ch = bytes([high, low]).decode('gb2312')
+            except UnicodeDecodeError:
+                continue
+            if not ('\u4e00' <= ch <= '\u9fff'):
+                continue
+            if high <= 0xD7:
+                primary.append(ch)
+            else:
+                secondary.append(ch)
+    return primary, secondary
+
+
+def load_hot_chars():
+    """
+    读高频字表，返回 ({字: 权重}, {口语字: 权重})。
+
+    表内按书写顺序给递减权重 —— 越靠前越常用。口语字单独一个档位，
+    因为它们在高频表里排不上（书面语统计看不到），但日常输入里天天要用。
+    """
+    hot = {}
+    spoken = {}
+    path = os.path.join(HERE, 'hot_chars.txt')
+    if not os.path.exists(path):
+        return hot, spoken
+
+    section = 'hot'
+    order = 0
+    with io.open(path, encoding='utf-8') as f:
+        for raw in f:
+            if '口语高频' in raw:
+                section = 'spoken'
+            line = raw.split('#')[0].strip()
+            if not line:
+                continue
+            for ch in line:
+                if not HAN.match(ch):
+                    continue
+                if section == 'hot':
+                    if ch not in hot:
+                        hot[ch] = max(HOT_TOP - HOT_STEP * order, HOT_FLOOR)
+                        order += 1
+                else:
+                    spoken.setdefault(ch, SPOKEN_WEIGHT)
+    return hot, spoken
+
+
+def load_core_words():
+    core = []
+    path = os.path.join(HERE, 'core_words.txt')
+    if not os.path.exists(path):
+        return core
+    with io.open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.split('#')[0].strip()
+            if line and not line.startswith('#'):
+                for word in line.split():
+                    if 1 <= len(word) <= 8 and all(HAN.match(c) for c in word):
+                        core.append(word)
+    return core
+
+
+# --------------------------------------------------------- 拼音生成 ----
+def readings_of(word, char_readings):
+    """给出一个词的所有可能拼音组合（多音字笛卡尔积，做了数量上限）。"""
+    options = []
+    for ch in word:
+        rs = char_readings.get(ch)
+        if not rs:
+            return []
+        options.append(rs)
+    combos = [[]]
+    for rs in options:
+        nxt = []
+        for prefix in combos:
+            for r in rs:
+                nxt.append(prefix + [r])
+                if len(nxt) > MAX_READINGS_PER_WORD * 4:
+                    break
+            if len(nxt) > MAX_READINGS_PER_WORD * 4:
+                break
+        combos = nxt
+        if not combos:
+            return []
+    combos.sort(key=lambda c: sum(1 for i, r in enumerate(c)
+                                  if char_readings[word[i]][0] != r))
+    # 音节之间必须用撇号分隔：查询键、简拼提取都依赖这个分隔符
+    return ["'".join(c) for c in combos[:MAX_READINGS_PER_WORD]]
+
+
+# --------------------------------------------------------------- 输出 ----
+def write_dict(words, path):
+    """
+    二进制格式（小端）：
+      magic  "PYD1"
+      u16    version
+      u32    wordCount
+      wordCount 条： u16 pinyinLen + ASCII 拼音（音节用 ' 连接）
+                    u8  hanziLen + UTF-8
+                    u32 freq
+
+    单字（长度 1 的词）和词共用这张表 —— 它们本来就是同一种东西，
+    这样查词路径只有一条，不用为单字单独开一套索引。
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    buf = io.BytesIO()
+    buf.write(b'PYD1')
+    buf.write(struct.pack('<H', 1))
+
+    buf.write(struct.pack('<I', len(words)))
+    for pinyin, hanzi, freq in words:
+        py = pinyin.encode('ascii')
+        hz = hanzi.encode('utf-8')
+        buf.write(struct.pack('<H', len(py)))
+        buf.write(py)
+        buf.write(struct.pack('<B', len(hz)))
+        buf.write(hz)
+        buf.write(struct.pack('<I', min(freq, 0xFFFFFFFF)))
+
+    data = buf.getvalue()
+    with open(path, 'wb') as f:
+        f.write(data)
+    return len(data)
+
+
+def main():
+    started = time.time()
+    print('== 1/5 载入注音表 ==')
+    readings = load_readings()
+    print('  有注音的汉字：%d' % len(readings))
+
+    print('== 2/5 解析 CC-CEDICT ==')
+    cedict, trad2simp, lines, bad, short = load_cedict()
+    print('  词条行：%d，解析失败：%d，超长跳过：%d' % (lines, bad, short))
+    print('  不同简体词：%d，繁简字对：%d' % (len(cedict), len(trad2simp)))
+
+    print('== 3/5 载入 rime 词频 ==')
+    essay_raw = load_essay_freq()
+    # rime 词频表写的是繁体，先按字转成简体，同一个简体词取最大的那个频次
+    essay = {}
+    for word, value in essay_raw.items():
+        simp = to_simplified(word, trad2simp)
+        if value > essay.get(simp, -1):
+            essay[simp] = value
+    print('  词频表条目：%d，转简体去重后：%d' % (len(essay_raw), len(essay)))
+
+    print('== 4/5 合并词表 ==')
+    # 词频：优先用 rime 的通用词频；词典里有、词频表里没有的给一个低保底
+    word_freq = {}
+    word_pinyin = {}
+    for word, pinyins in cedict.items():
+        word_freq[word] = essay.get(word, UNSEEN_FREQ)
+        word_pinyin[word] = list(pinyins)
+    matched = sum(1 for w in cedict if w in essay)
+    print('  词典词条命中词频表：%d / %d' % (matched, len(cedict)))
+
+    # 词频表里有、词典没收的高频词也补进来。它们多半是口语词或新词，词典偏书面，
+    # 恰恰容易漏掉这一批；拼音只能从单字推，所以门槛卡得比词典词高。
+    rime_only = 0
+    rime_only_words = []
+    for word, value in essay.items():
+        if word in word_freq or value < RIME_ONLY_MIN:
+            continue
+        if not (2 <= len(word) <= MAX_WORD_LEN):
+            continue
+        if not all(HAN.match(c) for c in word):
+            continue
+        pinyins = readings_of(word, readings)
+        if not pinyins:
+            continue
+        word_freq[word] = value
+        word_pinyin[word] = pinyins
+        rime_only_words.append((value, word))
+        rime_only += 1
+    print('  补进词典之外的常用词：%d 个' % rime_only)
+    rime_only_words.sort(reverse=True)
+    print('    词频最高的几个：%s' % ' '.join(w for _, w in rime_only_words[:40]))
+
+    # 核心词直接保留，频次取词频表里的实际值；表里没有的给保底值，
+    # 保证它不会因为"没在通用词频表里出现过"而被压到候选末尾。
+    core_words = load_core_words()
+    added = 0
+    for word in core_words:
+        if word in word_freq:
+            word_freq[word] = max(word_freq[word], CORE_FLOOR)
+            continue
+        pinyins = readings_of(word, readings)
+        if not pinyins:
+            continue
+        word_freq[word] = CORE_FLOOR
+        word_pinyin[word] = pinyins
+        added += 1
+    print('  核心词表：%d 个（补进词典里没有的 %d 个）' % (len(core_words), added))
+
+    # 按词频排序后截断。词频相同按词条本身排，保证每次构建结果一致。
+    ranked = sorted(word_freq.items(), key=lambda kv: (-kv[1], kv[0]))
+    if len(ranked) > MAX_WORDS:
+        print('  超过上限，按词频截断：%d → %d' % (len(ranked), MAX_WORDS))
+        ranked = ranked[:MAX_WORDS]
+
+    entries = []
+    seen = set()
+    for word, freq in ranked:
+        for pinyin in word_pinyin.get(word, []):
+            key = (pinyin, word)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append((pinyin, word, freq))
+    print('  词条：%d（含多音组合）' % len(entries))
+
+    # 单字表，按"这个字有多常用"分档定分。
+    #
+    # 分数不能直接用语料/词频表的统计值：那里「的」出现上百万次、「啊」排得很后，
+    # 照搬的话打 de 会先出一堆同音字，打 a 根本见不到「啊」。所以定档靠人工的
+    # 高频字表和 GB2312 的两级常用字，词频只用来微调同一档内的先后。
+    #
+    #   高频字表       1500 ~ 3000+      （按表内顺序递减）
+    #   口语高频字     2200+             （啊、哦、嗯…）
+    #   GB2312 一级字   400 ~ 1300
+    #   GB2312 二级字    10 ~ 310
+    char_freq = {}
+
+    def bump(ch, floor):
+        if ch not in readings:
+            return
+        char_freq[ch] = max(char_freq.get(ch, 0), floor)
+
+    def essay_bonus(ch, cap):
+        return min(essay.get(ch, 0), cap)
+
+    hot, spoken = load_hot_chars()
+    for ch, weight in hot.items():
+        bump(ch, weight + essay_bonus(ch, HOT_BONUS_CAP))
+    for ch, weight in spoken.items():
+        bump(ch, weight + essay_bonus(ch, HOT_BONUS_CAP))
+
+    primary, secondary = gb2312_levels()
+    for ch in primary:
+        bump(ch, PRIMARY_FLOOR + essay_bonus(ch, PRIMARY_BONUS_CAP))
+    for ch in secondary:
+        bump(ch, SECONDARY_FLOOR + essay_bonus(ch, SECONDARY_BONUS_CAP))
+    # 词里的字也要能单打，但只从核心词表扩 —— 从整个词表扩的话，八万词条里
+    # 地名、人名用的生僻字会一股脑挤进单字表（试过，单字表涨到一万多个），
+    # 打拼音时会冒出一堆谁也不认识的字。
+    for word in core_words:
+        for ch in word:
+            bump(ch, CORE_FLOOR)
+
+    char_count = 0
+    for ch, freq in sorted(char_freq.items(), key=lambda item: -item[1]):
+        for pinyin in readings[ch]:
+            key = (pinyin, ch)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append((pinyin, ch, freq))
+            char_count += 1
+    print('  单字：%d 个（高频表 %d + 口语 %d + 一级 %d + 二级 %d），%d 条读音'
+          % (len(char_freq), len(hot), len(spoken), len(primary), len(secondary), char_count))
+
+    size = write_dict(entries, OUT_DICT)
+    print('== 5/5 写出 ==')
+    print('  %s  (%.1f KB)' % (OUT_DICT, size / 1024.0))
+    print('  用时 %.1f 秒' % (time.time() - started))
+
+    if '--stats' in sys.argv:
+        print('\n高频词抽样（按词频）：')
+        print('  ' + ' '.join(w for w, _ in ranked[:80]))
+        print('\n低频词抽样（截断线附近）：')
+        print('  ' + ' '.join(w for w, _ in ranked[-80:]))
+        print('\n核心词里没进榜的：')
+        missing = [w for w in core_words if w not in word_freq]
+        print('  ' + ('（无）' if not missing else ' '.join(missing[:80])))
+
+
+if __name__ == '__main__':
+    main()

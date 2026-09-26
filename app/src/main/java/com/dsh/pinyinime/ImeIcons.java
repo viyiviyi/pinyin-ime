@@ -1,0 +1,254 @@
+package com.dsh.pinyinime;
+
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
+
+/**
+ * 界面上那些图标，自己画。
+ *
+ * 为什么不用现成的 Unicode 符号（⚙ 之类）：这些符号在不同厂商的字体里有的有、
+ * 有的没有，缺一个就是个方框 —— 而且各家画出来的粗细、大小都不一样，一排摆开
+ * 参差不齐。自己画反而省事，还能跟着主题换颜色。
+ *
+ * 两个入口：
+ *   {@link #of}   做成 Drawable，给 ImageView 用（候选栏那一排工具按钮）；
+ *   {@link #draw} 直接画到画布上，给自绘的键盘按键用。
+ *
+ * 画法一律**描边**，不用实心。这一排旁边挨着的是 "Tab"、← → 这种细笔画的文字，
+ * 一两个实心黑块夹在中间会显得特别沉，整排看起来就不匀了。
+ */
+public final class ImeIcons {
+
+    /** 设置。 */
+    public static final int GEAR = 0;
+    /** 光标控制。 */
+    public static final int CURSOR = 1;
+    /** 收起键盘。 */
+    public static final int HIDE_KEYBOARD = 2;
+    /** 空格：一条居中的横线。 */
+    public static final int SPACE = 3;
+    /** 回到键盘：画的就是个键盘。和"收起键盘"的区别是它没有那个收起的箭头。 */
+    public static final int KEYBOARD = 4;
+
+    private ImeIcons() {
+    }
+
+    public static Drawable of(int kind, int color, int size) {
+        return new IconDrawable(kind, color, size);
+    }
+
+    /**
+     * 直接把图标画到画布上。
+     *
+     * 键盘是自绘的，按键上没有 ImageView 可用，所以除了做成 Drawable 之外
+     * 还得留这么一个入口。
+     *
+     * @param unit 图标的边长。空格那条横线的长度就是它。
+     */
+    public static void draw(Canvas canvas, int kind, float cx, float cy, float unit, int color) {
+        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        fill.setColor(color);
+        fill.setStyle(Paint.Style.FILL);
+
+        Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        stroke.setColor(color);
+        stroke.setStyle(Paint.Style.STROKE);
+        // 描边细一点。粗了就不是"图标"，是一块墨
+        stroke.setStrokeWidth(Math.max(1f, unit * 0.075f));
+        stroke.setStrokeCap(Paint.Cap.ROUND);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
+
+        switch (kind) {
+            case GEAR:
+                drawGear(canvas, cx, cy, unit, stroke);
+                break;
+            case CURSOR:
+                drawCursor(canvas, cx, cy, unit, stroke);
+                break;
+            case SPACE:
+                drawSpace(canvas, cx, cy, unit, fill);
+                break;
+            case KEYBOARD:
+                drawKeyboard(canvas, cx, cy, unit, fill, stroke);
+                break;
+            default:
+                drawHideKeyboard(canvas, cx, cy, unit, fill, stroke);
+                break;
+        }
+    }
+
+    /** 八齿的齿轮轮廓，中间再套一个小圆当轴孔。 */
+    private static void drawGear(Canvas canvas, float cx, float cy, float unit, Paint stroke) {
+        float outer = unit * 0.47f;
+        float inner = unit * 0.32f;
+        int teeth = 8;
+        Path path = new Path();
+        for (int i = 0; i < teeth * 2; i++) {
+            double angle = Math.PI * 2 * i / (teeth * 2) - Math.PI / 2;
+            float radius = (i % 2 == 0) ? outer : inner;
+            float x = cx + (float) (radius * Math.cos(angle));
+            float y = cy + (float) (radius * Math.sin(angle));
+            if (i == 0) {
+                path.moveTo(x, y);
+            } else {
+                path.lineTo(x, y);
+            }
+        }
+        path.close();
+        canvas.drawPath(path, stroke);
+        canvas.drawCircle(cx, cy, inner * 0.40f, stroke);
+    }
+
+    /** 四向箭头：十字加四个箭头尖，都是描边。 */
+    private static void drawCursor(Canvas canvas, float cx, float cy, float unit, Paint stroke) {
+        // 十字要够长。短了的话四个箭尖的脚会连成一圈，整个图标看着像个菱形，
+        // 认不出是"四向移动"
+        float arm = unit * 0.36f;
+        float head = unit * 0.11f;
+        canvas.drawLine(cx - arm, cy, cx + arm, cy, stroke);
+        canvas.drawLine(cx, cy - arm, cx, cy + arm, stroke);
+
+        for (int i = 0; i < 4; i++) {
+            canvas.save();
+            canvas.rotate(i * 90f, cx, cy);
+            Path arrow = new Path();
+            arrow.moveTo(cx - head, cy - arm + head);
+            arrow.lineTo(cx, cy - arm);
+            arrow.lineTo(cx + head, cy - arm + head);
+            canvas.drawPath(arrow, stroke);
+            canvas.restore();
+        }
+    }
+
+    /**
+     * 空格：一条横线加上两端向上翘的短边，像个托槽。
+     *
+     * 早先只画一条横线，可它和减号、下划线长得没区别 —— 单看那个图形认不出是
+     * 空格，得靠它在底排的位置去猜。加了这两条翘边之后，"装东西的槽"这个形状
+     * 一眼就对得上键盘上那个长条。
+     */
+    private static void drawSpace(Canvas canvas, float cx, float cy, float unit, Paint fill) {
+        float thickness = Math.max(2f, unit * 0.12f);
+        float halfW = unit / 2f;
+        float top = cy - unit * 0.13f;
+        float bottom = cy + unit * 0.17f;
+
+        canvas.drawRoundRect(new RectF(cx - halfW, bottom - thickness, cx + halfW, bottom),
+                thickness / 2f, thickness / 2f, fill);
+        canvas.drawRoundRect(new RectF(cx - halfW, top, cx - halfW + thickness, bottom),
+                thickness / 2f, thickness / 2f, fill);
+        canvas.drawRoundRect(new RectF(cx + halfW - thickness, top, cx + halfW, bottom),
+                thickness / 2f, thickness / 2f, fill);
+    }
+
+    /** 回到键盘：一个键盘轮廓，上面一排键点，下面一条空格键。 */
+    private static void drawKeyboard(Canvas canvas, float cx, float cy, float unit,
+                                     Paint fill, Paint stroke) {
+        float left = cx - unit * 0.46f;
+        float right = cx + unit * 0.46f;
+        float top = cy - unit * 0.36f;
+        float bottom = cy + unit * 0.36f;
+        canvas.drawRoundRect(new RectF(left, top, right, bottom),
+                unit * 0.10f, unit * 0.10f, stroke);
+
+        float dot = unit * 0.055f;
+        float keyRow = top + unit * 0.22f;
+        canvas.drawCircle(cx - unit * 0.22f, keyRow, dot, stroke);
+        canvas.drawCircle(cx, keyRow, dot, stroke);
+        canvas.drawCircle(cx + unit * 0.22f, keyRow, dot, stroke);
+
+        // 下面那条长键，一眼就认出是空格
+        RectF space = new RectF(cx - unit * 0.17f, top + unit * 0.46f,
+                cx + unit * 0.17f, top + unit * 0.58f);
+        canvas.drawRoundRect(space, unit * 0.03f, unit * 0.03f, stroke);
+    }
+
+    /** 一个键盘轮廓加一个向下收起的 V 形箭头：收起键盘。 */
+    private static void drawHideKeyboard(Canvas canvas, float cx, float cy, float unit,
+                                         Paint fill, Paint stroke) {
+        float left = cx - unit * 0.46f;
+        float right = cx + unit * 0.46f;
+        float top = cy - unit * 0.46f;
+        RectF keyboard = new RectF(left, top, right, top + unit * 0.34f);
+        canvas.drawRoundRect(keyboard, unit * 0.08f, unit * 0.08f, stroke);
+
+        // 三个小点，让人一眼认出这是个键盘而不是个盒子
+        float dot = unit * 0.045f;
+        float dotY = keyboard.centerY();
+        canvas.drawCircle(cx - unit * 0.20f, dotY, dot, fill);
+        canvas.drawCircle(cx, dotY, dot, fill);
+        canvas.drawCircle(cx + unit * 0.20f, dotY, dot, fill);
+
+        // 下面的 V 形。用描边不用实心三角 —— 实心的太重，一排图标里会显得
+        // 只有它在使劲，而且看着像"播放"而不是"收起来"。
+        float headY = cy + unit * 0.10f;
+        Path chevron = new Path();
+        chevron.moveTo(cx - unit * 0.24f, headY);
+        chevron.lineTo(cx, headY + unit * 0.28f);
+        chevron.lineTo(cx + unit * 0.24f, headY);
+        canvas.drawPath(chevron, stroke);
+    }
+
+    private static final class IconDrawable extends Drawable {
+        private final int kind;
+        private final int size;
+        private final int color;
+        private int alpha = 255;
+
+        IconDrawable(int kind, int color, int size) {
+            this.kind = kind;
+            this.color = color;
+            this.size = size;
+            setBounds(0, 0, size, size);
+        }
+
+        /**
+         * 固有尺寸必须报出来。
+         *
+         * 不写这两个方法的话，{@code getIntrinsicWidth()} 返回 -1，而 ImageView
+         * 一旦发现 drawable 没有固有尺寸，就会在 configureBounds 里把它的 bounds
+         * 直接撑成**整个 View** —— 传进来的 size 等于白传，图标永远是"占满按钮"
+         * 的样子，怎么调都没反应。
+         */
+        @Override
+        public int getIntrinsicWidth() {
+            return size;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return size;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect bounds = getBounds();
+            float unit = Math.min(bounds.width(), bounds.height());
+            int tinted = (color & 0x00FFFFFF) | (alpha << 24);
+            ImeIcons.draw(canvas, kind, bounds.exactCenterX(), bounds.exactCenterY(),
+                    unit, tinted);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            this.alpha = alpha;
+            invalidateSelf();
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            // 图标只有一个颜色，滤镜没什么可做的
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+}

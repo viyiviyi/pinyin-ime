@@ -1,0 +1,487 @@
+package com.dsh.pinyin.engine;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+/**
+ * 拼音音节树：把用户敲的字母串匹配到词上。
+ *
+ * 匹配的粒度是**音节**，树上每一条边是一个音节，而一个音节可以用好几种方式
+ * 把输入吃下去：
+ *
+ *   1. 整音节  —— 输入从当前位置起正好是它，消费 len(音节) 个字符
+ *   2. 首字母  —— 输入当前位置就是它的首字母，消费 1 个字符
+ *   3. 替换一个字母  —— 打成了别的字母（konge 里的 kon → kong 之外的那类错）
+ *   4. 少打一个字母  —— 音节里有字母没敲出来（konge → kong'e 时 e 其实是 ge）
+ *   5. 多打一个字母  —— 多敲了一个字母
+ *
+ * 前两种合起来解决了"半全拼半简拼"（zgs / zhegs / zges / zgshi 都指向
+ * 「这个是」）。后三种是**容错**：用户把拼音打错了，仍然应该能打出想要的词 ——
+ * 打 konge 的时候，除了 kong'e 这种合法切法，也应该给出 kon'ge、kong'ge
+ * 这类把字母打错或漏打的解释。
+ *
+ * 容错会显著放大搜索空间，所以有三道闸门：容错次数有预算（默认 1 次）、
+ * 用 (节点, 位置, 已用容错) 去重、以及一个总的访问次数上限。容错命中的词
+ * 还会按次数打折，保证它们排在精确命中的后面。
+ */
+public final class PinyinTrie {
+
+    /** 一条命中记录。 */
+    public static final class Match {
+        public final String word;
+        /** 规范拼音，音节用撇号分隔。 */
+        public final String pinyin;
+        public final int freq;
+        /** 匹配质量：全拼且没错是 1.0，缩写得越多、容错越多就越低。 */
+        public final float quality;
+        /** 用了几次容错（少打/多打/打错字母）。0 表示精确匹配。 */
+        public final int errors;
+        /** 这个词吃掉了输入串的前多少个字符（撇号已去掉）。 */
+        public final int consumed;
+        /**
+         * 输入是不是刚好被吃完 —— 也就是这个词已经打完整了。
+         * 打 nihao 时，「你好」是完整的（consumed=5），「你」只吃了前两个字母
+         * （consumed=2），属于"还没打完"。
+         */
+        public final boolean complete;
+
+        Match(String word, String pinyin, int freq, float quality, int errors,
+              int consumed, boolean complete) {
+            this.word = word;
+            this.pinyin = pinyin;
+            this.freq = freq;
+            this.quality = quality;
+            this.errors = errors;
+            this.consumed = consumed;
+            this.complete = complete;
+        }
+
+        /** 是不是靠容错才匹配上的。 */
+        public boolean fuzzy() {
+            return errors > 0;
+        }
+
+        @Override
+        public String toString() {
+            return word + "(" + pinyin + "," + quality + (errors > 0 ? ",错" + errors : "")
+                    + (complete ? "" : ",半") + ")";
+        }
+    }
+
+    private static final String[] EMPTY_SYLLABLES = new String[0];
+    private static final Node[] EMPTY_NODES = new Node[0];
+
+    /** 全简拼时匹配质量的下限。 */
+    private static final float MIN_QUALITY = 0.5f;
+    /** 每用掉一次容错预算，质量乘这个系数。 */
+    private static final float ERROR_PENALTY = 0.45f;
+    /** 再怎么打折也不低于这个值，否则容错候选择序时会被当成噪声丢掉。 */
+    private static final float MIN_FUZZY_QUALITY = 0.12f;
+    /** 一次匹配最多访问多少个树节点，防止长输入把搜索撑爆。 */
+    private static final int VISIT_BUDGET = 40_000;
+    /**
+     * 半截候选最多收多少个（收集阶段的闸门）。
+     *
+     * 这个值必须给得很宽松，因为树是深度优先走的：先撞上的几个分支就能把名额
+     * 占满。实测过两次 —— 打 ww 时先走到 wa、wai，「我」（在 wo 底下）轮不到；
+     * 打 zhongguo 时先走到 zha、zhe、zhi，「中」（在 zhong 底下）也轮不到。
+     * 所以收集阶段基本不拦，靠后面的排序把真正该露头的挑出来。
+     * 遍历总量另有 VISIT_BUDGET 兜底，不会失控。
+     */
+    private static final int PARTIAL_COLLECT_LIMIT = 5000;
+    /** 半截候选最终返回多少个。收得多，给出去的少，免得把列表全占了。 */
+    /**
+     * 半截候选最多留这么多个。
+     *
+     * 这个数直接决定"打得长的时候单字还在不在候选里"。原来只有 40，输入 nihao 时
+     * 名额会被 consumed=4 的「你喝」「你还」这类词占满，超高频的「你」反而挤不进去
+     * —— 词库越大越明显（换 CC-CEDICT 之后就撞上了）。可用户逐字输入时选的就是
+     * 这些单字，不能丢。
+     */
+    private static final int PARTIAL_MATCH_LIMIT = 200;
+    /**
+     * 允许"打错一个字母"的最短音节长度。
+     *
+     * 两个字母的音节不能参与替换容错：它一半的字符都不一样了，等于瞎猜。
+     * 不设这条，打 "zhe" 会被解释成 "z"（zhe 的首字母）+ "he"（冒充 ge），
+     * 于是「这个」莫名其妙地冒出来。
+     */
+    private static final int MIN_SUBSTITUTION_LEN = 3;
+
+    /** 词尾挂的词。 */
+    private static final class Payload {
+        final String word;
+        final String pinyin;
+        final int freq;
+
+        Payload(String word, String pinyin, int freq) {
+            this.word = word;
+            this.pinyin = pinyin;
+            this.freq = freq;
+        }
+    }
+
+    /**
+     * 一个音节节点。子节点用数组而不是 HashMap：绝大多数节点的子节点只有
+     * 一两个，线性扫比哈希快，内存也省得多 —— 这棵树是常驻内存的。
+     */
+    private static final class Node {
+        /** 给去重用的稳定编号。 */
+        final int id;
+        String[] syllables = EMPTY_SYLLABLES;
+        Node[] children = EMPTY_NODES;
+        int count;
+        List<Payload> words;
+
+        Node(int id) {
+            this.id = id;
+        }
+
+        Node child(String syllable) {
+            for (int i = 0; i < count; i++) {
+                if (syllables[i].equals(syllable)) {
+                    return children[i];
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final Comparator<Match> BY_QUALITY_THEN_FREQ = (a, b) -> {
+        int byQuality = Float.compare(b.quality, a.quality);
+        return byQuality != 0 ? byQuality : Integer.compare(b.freq, a.freq);
+    };
+
+    /** 半截候选先按"吃掉了多少输入"从多到少排，再比质量和词频。 */
+    private static final Comparator<Match> BY_CONSUMED_THEN_QUALITY = (a, b) -> {
+        int byConsumed = Integer.compare(b.consumed, a.consumed);
+        return byConsumed != 0 ? byConsumed : BY_QUALITY_THEN_FREQ.compare(a, b);
+    };
+
+    private final Node root = new Node(0);
+    private int wordCount;
+    private int nodeCount = 1;
+    private int nextNodeId = 1;
+
+    /** 插入一个词。同一个词重复插入会覆盖掉旧的词频。 */
+    public void insert(String pinyin, String word, int freq) {
+        if (pinyin == null || pinyin.isEmpty() || word == null || word.isEmpty()) {
+            return;
+        }
+        String[] parts = pinyin.split("'");
+        Node node = root;
+        for (String part : parts) {
+            if (part.isEmpty() || !PinyinSyllables.isValid(part)) {
+                // 拼音串不合法就整条丢掉，免得在树上留下走不到头的枝
+                return;
+            }
+            node = childOrCreate(node, part);
+        }
+        if (node.words == null) {
+            node.words = new ArrayList<>(1);
+        } else {
+            for (int i = 0; i < node.words.size(); i++) {
+                if (node.words.get(i).word.equals(word)) {
+                    node.words.set(i, new Payload(word, pinyin, freq));
+                    return;
+                }
+            }
+        }
+        node.words.add(new Payload(word, pinyin, freq));
+        wordCount++;
+    }
+
+    private Node childOrCreate(Node node, String syllable) {
+        Node found = node.child(syllable);
+        if (found != null) {
+            return found;
+        }
+        if (node.count == node.syllables.length) {
+            int capacity = node.count == 0 ? 2 : node.count * 2;
+            node.syllables = Arrays.copyOf(node.syllables, capacity);
+            node.children = Arrays.copyOf(node.children, capacity);
+        }
+        Node created = new Node(nextNodeId++);
+        node.syllables[node.count] = syllable;
+        node.children[node.count] = created;
+        node.count++;
+        nodeCount++;
+        return created;
+    }
+
+    /** 只做精确匹配（不启用容错）。 */
+    public List<Match> match(String input, int limit) {
+        return match(input, limit, 0);
+    }
+
+    /**
+     * 匹配一个输入串。
+     *
+     * @param input     用户敲进来的字母，撇号会被忽略（它只是给用户自己看的分隔）
+     * @param maxErrors 允许容错几次（少打/多打/打错一个字母）。0 表示只做精确匹配。
+     * @return 命中的词。**已经把输入吃完的排在前面**，只吃了一截的跟在后面
+     */
+    public List<Match> match(String input, int limit, int maxErrors) {
+        List<Match> out = new ArrayList<>();
+        if (input == null || limit <= 0) {
+            return out;
+        }
+        String cleaned = input.replace("'", "").toLowerCase(Locale.ROOT);
+        if (cleaned.isEmpty()) {
+            return out;
+        }
+        // 容错出来的结果只是候选的一部分，可信度比精确匹配低 —— 这个判断交给
+        // 上层去做（ImeEngine 会把它们排在精确候选后面），这里照样收。
+        int budget = maxErrors > 0 ? maxErrors : 0;
+        Set<Long> visited = budget > 0 ? new HashSet<>() : null;
+        int[] visitBudget = {VISIT_BUDGET};
+
+        // 两类候选分开收。
+        //
+        // 合在一起收会出事：深度浅的节点先被 DFS 走到，「zhongg」这种输入会先
+        // 攒下一大堆只吃了一截的单字（中、种、重…），把上限占满，等真正走到底的
+        // 「中国」出现时已经没位置了。用户要的是"都能出现在候选里"，
+        // 那就得让完整的和半截的各自有额度。
+        List<Match> complete = new ArrayList<>();
+        List<Match> partial = new ArrayList<>();
+        int partialCollect = Math.min(Math.max(1, limit), PARTIAL_COLLECT_LIMIT);
+        walk(root, cleaned, 0, 0, 0, 0, budget, visited, visitBudget,
+                complete, partial, limit, partialCollect);
+
+        complete.sort(BY_QUALITY_THEN_FREQ);
+        partial.sort(BY_CONSUMED_THEN_QUALITY);
+        out.addAll(complete);
+        out.addAll(partial.size() > PARTIAL_MATCH_LIMIT
+                ? partial.subList(0, PARTIAL_MATCH_LIMIT) : partial);
+        return out;
+    }
+
+    /**
+     * @param syllables 已经吃掉的音节个数
+     * @param abbrev    其中有多少个是只打了首字母的
+     * @param errors    已经用掉的容错次数
+     */
+    private void walk(Node node, String input, int pos, int syllables, int abbrev, int errors,
+                      int maxErrors, Set<Long> visited, int[] visitBudget,
+                      List<Match> complete, List<Match> partial,
+                      int completeLimit, int partialLimit) {
+        if (--visitBudget[0] <= 0) {
+            return;
+        }
+        // 容错会从好几条路径走到同一个状态，不去重的话搜索量会指数膨胀。
+        // 精确匹配时路径是唯一的，不需要这层开销。
+        if (visited != null) {
+            long key = ((long) node.id << 24) | ((long) pos << 4) | errors;
+            if (!visited.add(key)) {
+                return;
+            }
+        }
+
+        if (pos == input.length()) {
+            if (node.words != null) {
+                for (Payload payload : node.words) {
+                    if (complete.size() >= completeLimit) {
+                        return;
+                    }
+                    complete.add(new Match(payload.word, payload.pinyin, payload.freq,
+                            qualityOf(syllables, abbrev, errors), errors, pos, true));
+                }
+            }
+            return;
+        }
+
+        // 走到一个音节边界，这里挂着的词也收下 —— 哪怕输入还没用完。
+        //
+        // 用户打 ww 的时候，第一个 w 本身就是一个完整的输入单位（它对应
+        // 「我」「为」这些字），这些候选必须出现，否则用户既选不到，
+        // 也没法拿它去建自造词条。
+        if (node.words != null && partial.size() < partialLimit) {
+            for (Payload payload : node.words) {
+                if (partial.size() >= partialLimit) {
+                    break;
+                }
+                partial.add(new Match(payload.word, payload.pinyin, payload.freq,
+                        qualityOf(syllables, abbrev, errors), errors, pos, false));
+            }
+        }
+
+        char c = input.charAt(pos);
+        int remaining = input.length();
+
+        // 第一遍：只走精确匹配（整音节、首字母）。
+        //
+        // 精确匹配必须全部走完再碰容错。两件事混在一个循环里深度优先走的话，
+        // 容错分支会先把访问预算吃光，后面那些音节的精确匹配根本排不上 ——
+        // 实测：打 zhongguo 时「中」一直不出现，就是 zha、zhe 这些分支的容错
+        // 试探把预算耗完了，等轮到 zhong 已经没额度了。
+        for (int i = 0; i < node.count; i++) {
+            String syllable = node.syllables[i];
+            Node child = node.children[i];
+            int len = syllable.length();
+
+            // 整音节：消费整个音节
+            if (input.startsWith(syllable, pos)) {
+                walk(child, input, pos + len, syllables + 1, abbrev, errors,
+                        maxErrors, visited, visitBudget, complete, partial,
+                        completeLimit, partialLimit);
+            }
+            // 首字母：只消费一个字符。单字母音节走上面那条就够了，再走这条会重复
+            if (len > 1 && syllable.charAt(0) == c) {
+                walk(child, input, pos + 1, syllables + 1, abbrev + 1, errors,
+                        maxErrors, visited, visitBudget, complete, partial,
+                        completeLimit, partialLimit);
+            }
+        }
+
+        if (errors >= maxErrors) {
+            return;
+        }
+
+        // 第二遍：容错（打错、少打、多打一个字母）
+        for (int i = 0; i < node.count; i++) {
+            String syllable = node.syllables[i];
+            Node child = node.children[i];
+            int len = syllable.length();
+
+            // 打错了一个字母：长度一样，只有一位不同。太短的音节不参与，那是瞎猜
+            if (len >= MIN_SUBSTITUTION_LEN && oneSubstitutionApart(syllable, input, pos)) {
+                walk(child, input, pos + len, syllables + 1, abbrev, errors + 1,
+                        maxErrors, visited, visitBudget, complete, partial,
+                        completeLimit, partialLimit);
+            }
+            // 少打了一个字母：音节比输入片段长一位（konge 里的 e 其实是 ge）
+            if (len > 1 && pos + len - 1 <= remaining
+                    && syllableOneDeletionFrom(syllable, input, pos, len - 1)) {
+                walk(child, input, pos + len - 1, syllables + 1, abbrev, errors + 1,
+                        maxErrors, visited, visitBudget, complete, partial,
+                        completeLimit, partialLimit);
+            }
+            // 多打了一个字母：输入片段比音节长一位
+            if (len >= MIN_SUBSTITUTION_LEN && pos + len + 1 <= remaining
+                    && inputOneDeletionFrom(input, pos, len + 1, syllable)) {
+                walk(child, input, pos + len + 1, syllables + 1, abbrev, errors + 1,
+                        maxErrors, visited, visitBudget, complete, partial,
+                        completeLimit, partialLimit);
+            }
+        }
+    }
+
+    /** syllable 与 input[pos, pos+len) 是否长度相同且只差一个字符。 */
+    private static boolean oneSubstitutionApart(String syllable, String input, int pos) {
+        int len = syllable.length();
+        if (pos + len > input.length()) {
+            return false;
+        }
+        int diff = 0;
+        for (int i = 0; i < len; i++) {
+            if (syllable.charAt(i) != input.charAt(pos + i)) {
+                if (++diff > 1) {
+                    return false;
+                }
+            }
+        }
+        return diff == 1;
+    }
+
+    /**
+     * syllable 删掉一个字符后，是否等于 input 的 [pos, pos+inputLen)。
+     * 也就是"用户少打了一个字母"。
+     */
+    private static boolean syllableOneDeletionFrom(String syllable, String input,
+                                                   int pos, int inputLen) {
+        if (syllable.length() != inputLen + 1) {
+            return false;
+        }
+        int j = 0;
+        int i = pos;
+        int end = pos + inputLen;
+        boolean skipped = false;
+        while (j < syllable.length() && i < end) {
+            if (syllable.charAt(j) == input.charAt(i)) {
+                i++;
+                j++;
+            } else if (!skipped) {
+                skipped = true;
+                j++;
+            } else {
+                return false;
+            }
+        }
+        return i == end;
+    }
+
+    /**
+     * input 的 [pos, pos+inputLen) 删掉一个字符后，是否等于 syllable。
+     * 也就是"用户多打了一个字母"。
+     */
+    private static boolean inputOneDeletionFrom(String input, int pos, int inputLen,
+                                                String syllable) {
+        if (inputLen != syllable.length() + 1) {
+            return false;
+        }
+        int i = pos;
+        int j = 0;
+        int end = pos + inputLen;
+        boolean skipped = false;
+        while (i < end && j < syllable.length()) {
+            if (input.charAt(i) == syllable.charAt(j)) {
+                i++;
+                j++;
+            } else if (!skipped) {
+                skipped = true;
+                i++;
+            } else {
+                return false;
+            }
+        }
+        return j == syllable.length();
+    }
+
+    private static float qualityOf(int syllables, int abbrev, int errors) {
+        if (syllables <= 0) {
+            return 1f;
+        }
+        float quality = 1f - (1f - MIN_QUALITY) * ((float) abbrev / syllables);
+        for (int i = 0; i < errors; i++) {
+            quality *= ERROR_PENALTY;
+        }
+        return Math.max(quality, MIN_FUZZY_QUALITY);
+    }
+
+    /** 树里有多少个词。 */
+    public int wordCount() {
+        return wordCount;
+    }
+
+    /** 树里有多少个节点，主要给测试和内存评估用。 */
+    public int nodeCount() {
+        return nodeCount;
+    }
+
+    /** 清空。用户词库被清掉时用它重建。 */
+    public void clear() {
+        root.syllables = EMPTY_SYLLABLES;
+        root.children = EMPTY_NODES;
+        root.count = 0;
+        root.words = null;
+        wordCount = 0;
+        nodeCount = 1;
+        nextNodeId = 1;
+    }
+
+    /** 空树。 */
+    public static PinyinTrie empty() {
+        return new PinyinTrie();
+    }
+
+    /** 只读的空结果，省得调用方判空。 */
+    static List<Match> none() {
+        return Collections.emptyList();
+    }
+}

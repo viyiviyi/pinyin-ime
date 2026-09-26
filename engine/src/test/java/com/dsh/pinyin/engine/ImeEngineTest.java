@@ -1,0 +1,1268 @@
+package com.dsh.pinyin.engine;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Assume;
+import org.junit.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 引擎整体行为的测试。
+ *
+ * 用的是真词库（构建产物），所以这里断言的东西就是用户实际会看到的东西：
+ * 候选长什么样、在应用里用多了会不会往前排、删掉重选之后有没有记住。
+ */
+public class ImeEngineTest {
+
+    private static final String DICT_PATH = "../app/src/main/assets/pinyin.dict";
+    private static final String MODEL_PATH = "../app/src/main/assets/pinyin.model";
+
+    private static boolean dictExists() {
+        return new File(DICT_PATH).exists();
+    }
+
+    private static ImeEngine newEngine() throws IOException {
+        Assume.assumeTrue("词库还没生成，跳过", dictExists());
+        try (FileInputStream in = new FileInputStream(DICT_PATH)) {
+            return ImeEngine.create(in, null, false);
+        }
+    }
+
+    private static int rankOf(List<ImeEngine.Candidate> list, String word) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).word.equals(word)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static float scoreOf(List<ImeEngine.Candidate> list, String word) {
+        for (ImeEngine.Candidate candidate : list) {
+            if (candidate.word.equals(word)) {
+                return candidate.score;
+            }
+        }
+        return Float.NaN;
+    }
+
+    private static boolean contains(List<ImeEngine.Candidate> list, String word) {
+        return rankOf(list, word) >= 0;
+    }
+
+    /**
+     * 取"拼音已经打完"的那组候选里的第 index 个。
+     *
+     * 候选分两组：输入刚好把词打完的，和还没打完的长词。后一组被刻意压在后面，
+     * 所以拿它当学习目标再去断言"应该排到前面"是没意义的 —— 这些测试关心的是
+     * 前一组内部的排序变化。
+     */
+    private static String completeAt(List<ImeEngine.Candidate> list, int index) {
+        List<ImeEngine.Candidate> complete = new ArrayList<>();
+        for (ImeEngine.Candidate candidate : list) {
+            if (candidate.complete) {
+                complete.add(candidate);
+            }
+        }
+        assertTrue("已经打完拼音的候选不够多（" + complete.size() + " 个）：" + list,
+                complete.size() > index);
+        return complete.get(index).word;
+    }
+
+    // ------------------------------------------------------------ 基本 ----
+
+    @Test
+    public void 常用词能查出来() throws IOException {
+        ImeEngine engine = newEngine();
+        List<ImeEngine.Candidate> list = engine.candidates("nihao");
+        assertFalse(list.isEmpty());
+        assertTrue("「你好」应该在前排，实际：" + list.subList(0, Math.min(5, list.size())),
+                rankOf(list, "你好") >= 0 && rankOf(list, "你好") < 3);
+    }
+
+    @Test
+    public void 首字母缩写能查出来() throws IOException {
+        ImeEngine engine = newEngine();
+        List<ImeEngine.Candidate> list = engine.candidates("nh");
+        assertTrue("简拼 nh 应该能查到「你好」，实际：" + list,
+                rankOf(list, "你好") >= 0);
+    }
+
+    @Test
+    public void 拼音没打完也有候选() throws IOException {
+        ImeEngine engine = newEngine();
+        List<ImeEngine.Candidate> list = engine.candidates("niha");
+        assertFalse("输入没打完也该给出候选", list.isEmpty());
+        assertTrue("应该包含以 nihao 开头的词", rankOf(list, "你好") >= 0);
+    }
+
+    @Test
+    public void 空输入没有候选() throws IOException {
+        ImeEngine engine = newEngine();
+        assertTrue(engine.candidates("").isEmpty());
+        assertTrue(engine.candidates(null).isEmpty());
+    }
+
+    // ------------------------------------------------------ 应用内词频 ----
+
+    @Test
+    public void 同一个词在不同应用里学出不同偏好() throws IOException {
+        ImeEngine engine = newEngine();
+        String word = "实施";
+
+        // 微信里反复打「实施」
+        engine.setPackage("com.tencent.mm");
+        for (int i = 0; i < 30; i++) {
+            engine.commit("shishi", word);
+        }
+        // 另一个应用里打的是别的词 —— 有了这个参照，"全局分布"才有意义，
+        // 否则只在一个应用里打过字时，应用偏好和全局偏好本来就无从区分
+        engine.setPackage("com.android.documentsui");
+        for (int i = 0; i < 30; i++) {
+            engine.commit("shijian", "时间");
+        }
+
+        engine.setPackage("com.tencent.mm");
+        engine.setPrecedingText("");
+        List<ImeEngine.Candidate> inWeChat = engine.candidates("shishi");
+        float scoreInWeChat = scoreOf(inWeChat, word);
+
+        engine.setPackage("com.android.documentsui");
+        engine.setPrecedingText("");
+        List<ImeEngine.Candidate> inDocs = engine.candidates("shishi");
+        float scoreInDocs = scoreOf(inDocs, word);
+
+        assertFalse("两个应用里都该有这个候选", Float.isNaN(scoreInWeChat) || Float.isNaN(scoreInDocs));
+        assertTrue("这个词在微信里打了 30 次，分数应该明显高于没打过它的应用："
+                        + scoreInWeChat + " vs " + scoreInDocs,
+                scoreInWeChat > scoreInDocs + 1.0f);
+
+        ImeEngine.Candidate picked = null;
+        for (ImeEngine.Candidate candidate : inWeChat) {
+            if (candidate.word.equals(word)) {
+                picked = candidate;
+            }
+        }
+        assertNotNull(picked);
+        assertTrue("候选项上应该标出这是应用偏好", picked.appPreferred);
+        assertTrue("在没打过它的应用里不该被标成应用偏好",
+                !appPreferredOf(inDocs, word));
+    }
+
+    private static boolean appPreferredOf(List<ImeEngine.Candidate> list, String word) {
+        for (ImeEngine.Candidate candidate : list) {
+            if (candidate.word.equals(word)) {
+                return candidate.appPreferred;
+            }
+        }
+        return false;
+    }
+
+    @Test
+    public void 应用内高频词会被顶到最前() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPackage("com.test.writer");
+        // 用单音节的 shi：同音字多，"打完拼音"的候选足够挑
+        List<ImeEngine.Candidate> before = engine.candidates("shi");
+        Assume.assumeTrue("词库得先能给出这个拼音的候选", before.size() >= 5);
+
+        // 挑一个原本排在后面的词，把它在这个应用里打熟
+        String target = completeAt(before, 3);
+        assertFalse("挑中的词不能本来就是第一", target.equals(completeAt(before, 0)));
+
+        // 先在另一个应用里打点别的东西。没有这个参照物，"全局分布"就等于
+        // "这个应用的分布"，期望次数和实际次数一样，偏好也就无从谈起。
+        engine.setPackage("com.test.other");
+        for (int i = 0; i < 10; i++) {
+            engine.commit("nihao", "你好");
+        }
+
+        engine.setPackage("com.test.writer");
+        for (int i = 0; i < 40; i++) {
+            engine.commit("shi", target);
+        }
+        engine.setPrecedingText("");
+        List<ImeEngine.Candidate> after = engine.candidates("shi");
+
+        assertTrue("「" + target + "」打了 40 次之后应该排进前两名，实际："
+                        + after.subList(0, Math.min(4, after.size())),
+                rankOf(after, target) >= 0 && rankOf(after, target) < 2);
+
+        // 直接验机制：这个词在本应用里的偏好该是正的，在别的应用里该是负的
+        float inWriter = engine.learning().appBoost("com.test.writer", target);
+        float elsewhere = engine.learning().appBoost("com.test.other", target);
+        assertTrue("这个应用里的偏好该被记下来，实际 " + inWriter, inWriter > 0f);
+        assertTrue("别的应用不该有这份偏好：" + elsewhere + " vs " + inWriter,
+                elsewhere < inWriter);
+    }
+
+    @Test
+    public void 学习数据能落盘再读回() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPackage("com.test.app");
+        for (int i = 0; i < 7; i++) {
+            engine.commit("shishi", "事实");
+        }
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        java.io.Writer writer = new java.io.OutputStreamWriter(out, "UTF-8");
+        engine.learning().save(writer);
+        writer.flush();
+
+        LearningStore restored = new LearningStore();
+        restored.load(new java.io.InputStreamReader(
+                new ByteArrayInputStream(out.toByteArray()), "UTF-8"));
+
+        assertEquals(engine.learning().wordsFor("com.test.app"),
+                restored.wordsFor("com.test.app"));
+        assertEquals(7, restored.totalCommits());
+        assertEquals("事实", restored.topWords("com.test.app", 1).get(0));
+    }
+
+    // --------------------------------------------------------- 纠错 ----
+
+    @Test
+    public void 删掉重选之后会记住用户真正想要的词() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPackage("com.test.chat");
+        engine.setPrecedingText("这是一份");
+
+        List<ImeEngine.Candidate> before = engine.candidates("shi");
+        Assume.assumeTrue("词库得先能给出这个拼音的候选", before.size() >= 5);
+
+        String wrong = completeAt(before, 0);
+        String right = completeAt(before, 3);
+        assertFalse(wrong.equals(right));
+
+        // 第一次：用户选了排第一的那个
+        engine.commit("shi", wrong);
+        // 发现不对，删掉（删完之后光标前的文本恢复原样）
+        engine.setPrecedingText("这是一份");
+        engine.backspaceOnCommitted();
+        // 重新选
+        engine.commit("shi", right);
+
+        // 同样的上文、同样的拼音，这次他想要的词该排前面了
+        engine.setPrecedingText("这是一份");
+        List<ImeEngine.Candidate> after = engine.candidates("shi");
+
+        int wrongRank = rankOf(after, wrong);
+        int rightRank = rankOf(after, right);
+        assertTrue("两个词都该还在候选里", wrongRank >= 0 && rightRank >= 0);
+        assertTrue("纠错之后「" + right + "」应该排在「" + wrong + "」前面，实际 "
+                        + rightRank + " vs " + wrongRank,
+                rightRank < wrongRank);
+
+        ImeEngine.Candidate picked = null;
+        for (ImeEngine.Candidate candidate : after) {
+            if (candidate.word.equals(right)) {
+                picked = candidate;
+            }
+        }
+        assertNotNull(picked);
+        assertTrue("该候选应被标为纠错学来的", picked.fromCorrection);
+    }
+
+    @Test
+    public void 纠错只在同一个拼音下才认() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPackage("com.test.chat");
+        engine.setPrecedingText("你好");
+
+        engine.commit("shishi", "事实");
+        engine.setPrecedingText("你好");
+        engine.backspaceOnCommitted();
+        // 换了个拼音重新输入，这是新的输入，不是纠错
+        engine.commit("shijian", "时间");
+
+        assertEquals("不该记下任何纠错", 0, engine.learning().correctionEntries());
+    }
+
+    @Test
+    public void 补全成更长的词不算纠错() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPackage("com.test.chat");
+        engine.setPrecedingText("");
+
+        engine.commit("shishi", "事实");
+        engine.backspaceOnCommitted();
+        // 同一个词只是因为没打完才又选了一次，词没变，不算纠错
+        engine.commit("shishi", "事实");
+
+        assertEquals(0, engine.learning().correctionEntries());
+    }
+
+    @Test
+    public void 被否掉的词在同一上下文里会被压低() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPackage("com.test.chat");
+        engine.setPrecedingText("下面");
+
+        List<ImeEngine.Candidate> before = engine.candidates("shi");
+        Assume.assumeTrue(before.size() >= 5);
+        String wrong = completeAt(before, 0);
+        String right = completeAt(before, 3);
+
+        // 反复纠正三次，让计数攒起来
+        for (int i = 0; i < 3; i++) {
+            engine.setPrecedingText("下面");
+            engine.commit("shi", wrong);
+            engine.setPrecedingText("下面");
+            engine.backspaceOnCommitted();
+            engine.commit("shi", right);
+        }
+
+        engine.setPrecedingText("下面");
+        // 只看纠错带来的加成。上面那些 commit 会把"上一个词"设上，于是随机初始化
+        // 的模型开始参与打分，把要观察的东西搅浑 —— 这里把它清掉。
+        engine.setPreviousWord(null);
+
+        // 先确认账本本身记对了，再看排序
+        assertTrue("想要的词该有纠错加成，实际 "
+                        + engine.learning().correctionBoost("下面", "shi", right),
+                engine.learning().correctionBoost("下面", "shi", right) > 0f);
+        assertTrue("被否掉的词该有惩罚，实际 "
+                        + engine.learning().rejectionBoost("下面", "shi", wrong),
+                engine.learning().rejectionBoost("下面", "shi", wrong) < 0f);
+
+        List<ImeEngine.Candidate> after = engine.candidates("shi");
+        int rightRank = rankOf(after, right);
+        int wrongRank = rankOf(after, wrong);
+        assertTrue("纠正过三次，想要的词该排到前面，实际第 " + rightRank,
+                rightRank >= 0 && rightRank < 3);
+        // 被否掉的那个可能只是被压到后面，也可能干脆掉出候选 —— 两种都算压下去了
+        assertTrue("被否掉的词该被压下去：" + wrong + " 第 " + wrongRank
+                        + "，" + right + " 第 " + rightRank,
+                wrongRank < 0 || wrongRank > rightRank);
+
+        LearningStore store = engine.learning();
+        assertTrue("同一上下文下的其他拼音不该受影响",
+                store.correctionBoost("下面", "qita", right) == 0f);
+    }
+
+    // ------------------------------------------------------- 模型存取 ----
+
+    @Test
+    public void 学到的权重能存盘再读回() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPackage("com.test.app");
+        for (int i = 0; i < 20; i++) {
+            engine.commit("shishi", "实施");
+        }
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ModelSerializer.save(engine.ranker(), engine.vocabulary(), out);
+
+        NeuralRanker reloaded = ModelSerializer.load(
+                new ByteArrayInputStream(out.toByteArray()), engine.vocabulary());
+
+        // 量化会带来误差，但整体量级不该跑偏
+        double original = engine.ranker().weightMagnitude();
+        double restored = reloaded.weightMagnitude();
+        assertTrue("权重总量级应当接近：原 " + original + "，还原 " + restored,
+                Math.abs(original - restored) / Math.max(1.0, original) < 0.05);
+
+        // 同一组上下文下打分也应该接近
+        int[] prev = engine.vocabulary().charsOf("实施");
+        NeuralRanker.Context a = engine.ranker().context(prev, 3);
+        NeuralRanker.Context b = reloaded.context(prev, 3);
+        for (String word : new String[]{"实施", "时间", "事实", "世界", "今天天气"}) {
+            int[] target = engine.vocabulary().charsOf(word);
+            float sa = engine.ranker().score(a, target);
+            float sb = reloaded.score(b, target);
+            assertTrue("「" + word + "」打分差太多：" + sa + " vs " + sb,
+                    Math.abs(sa - sb) < 0.05f * (1f + Math.abs(sa)));
+        }
+    }
+
+    @Test
+    public void 模型体积符合半兆参数的口径() {
+        long params = ModelConfig.paramCount();
+        assertTrue("参数量应该在 0.45M ~ 0.55M 之间，实际 " + params,
+                params > 450_000 && params < 550_000);
+
+        long bytes = ModelSerializer.estimatedSizeBytes(ModelConfig.CHARS);
+        assertTrue("int8 存下来应该在一兆以内，实际 " + bytes + " 字节",
+                bytes < 1024 * 1024);
+    }
+
+    /**
+     * 词表外的词也要能被模型打分 —— 这是把模型改成字级的全部理由。
+     *
+     * 早先模型是"一个词占输出层一行"，词表外的词（用户自造的「今天天气」之类）
+     * 下标是 -1：打分恒为 0，在线学习里也直接 return，怎么用都学不会。现在词的
+     * 向量由组成它的字拼出来，任何一个汉字组成的词都有分数，也都能学。
+     */
+    @Test
+    public void 词表外的词也能被模型打分并学进去() throws IOException {
+        ImeEngine engine = newEngine();
+        Vocabulary vocab = engine.vocabulary();
+
+        // 一个词库里没有、但每个字都很常见的组合
+        String novel = "今天天气";
+        // 注意这里必须**直接问词库**，不能再用"候选里没有它"来证明它不在词库里 ——
+        // 词库没有的词现在也能靠组合拼出来，那正是组合的用途。
+        assertFalse("这个词不该在内置词库里，否则这个测试就白测了",
+                dictHas(engine, "jin'tian'tian'qi", novel));
+
+        int[] chars = vocab.charsOf(novel);
+        assertEquals("四个字都该能转成下标", 4, chars.length);
+        for (int c : chars) {
+            assertTrue("下标必须落在字表里：" + c, c >= 0 && c < vocab.size());
+        }
+
+        int[] prev = vocab.charsOf("今天");
+        float before = engine.ranker().score(engine.ranker().context(prev, 0), chars);
+        assertTrue("新词该有一个有限的分数，实际 " + before, Float.isFinite(before));
+
+        // 连着上屏四十次，模型该把它抬起来 —— 词级模型在这里是原地不动的
+        for (int i = 0; i < 40; i++) {
+            engine.commit("jintiantianqi", novel);
+        }
+        float after = engine.ranker().score(engine.ranker().context(prev, 0), chars);
+        assertTrue("学了几十次之后分数该上升：" + before + " → " + after, after > before);
+    }
+
+    @Test
+    public void 应用槽位用满后淘汰最久未用的() {
+        AppSlots slots = new AppSlots(4);
+        assertEquals(AppSlots.GENERAL, slots.slotFor(null));
+        assertEquals(AppSlots.GENERAL, slots.slotFor(""));
+
+        int a = slots.slotFor("app.a");
+        int b = slots.slotFor("app.b");
+        int c = slots.slotFor("app.c");
+        assertTrue(a != b && b != c && a != c);
+        assertEquals("重复问同一个应用必须给同一个槽位", a, slots.slotFor("app.a"));
+
+        // 槽位用完，再要一个就得淘汰最久没用的 app.b
+        int d = slots.slotFor("app.d");
+        assertEquals(b, d);
+        assertEquals(3, slots.assignedCount());
+        assertTrue(slots.snapshot().containsKey("app.a"));
+        assertFalse(slots.snapshot().containsKey("app.b"));
+    }
+
+    // --------------------------------------------- 不完整拼音与自动建词 ----
+
+    @Test
+    public void 打完的词排在没打完的长词前面() throws IOException {
+        ImeEngine engine = newEngine();
+        // 取多一点，保证"没打完的长词"也能出现在列表里
+        List<ImeEngine.Candidate> list = engine.candidates("zhongguo", 100);
+
+        assertTrue("打 zhongguo 应该能出「中国」，实际：" + list.subList(0, Math.min(6, list.size())),
+                contains(list, "中国"));
+        assertTrue("「中国」不该被挤到很后面，实际第 " + rankOf(list, "中国") + " 位",
+                rankOf(list, "中国") < 8);
+
+        // 直接验证分组：一旦出现"还没打完"的候选，后面就不该再冒出"已打完"的
+        boolean seenIncomplete = false;
+        for (ImeEngine.Candidate candidate : list) {
+            if (!candidate.complete) {
+                seenIncomplete = true;
+            } else {
+                assertFalse("已经打完的词不该排在没打完的长词后面：" + candidate.word,
+                        seenIncomplete);
+            }
+        }
+        assertTrue("总该有一部分候选是没打完的长词，否则这条规则没被真正验证", seenIncomplete);
+    }
+
+    @Test
+    public void 混拼能打出内置词() throws IOException {
+        ImeEngine engine = newEngine();
+        assertTrue("整串简拼 zg", contains(engine.candidates("zg"), "中国"));
+        assertTrue("前简后全 zguo", contains(engine.candidates("zguo"), "中国"));
+        assertTrue("前全后简 zhongg", contains(engine.candidates("zhongg"), "中国"));
+        assertTrue("全拼 zhongguo", contains(engine.candidates("zhongguo"), "中国"));
+        assertTrue("简拼 nh", contains(engine.candidates("nh"), "你好"));
+    }
+
+    @Test
+    public void 连着打两个词会自动建出新词条并在混拼下可用() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPackage("com.test.app");
+
+        // 前提：内置词库里没有「这个啦」。
+        //
+        // 这里原来用的是「这个是」，换了 CC-CEDICT 词库之后它已经被收进去了，
+        // 得换一个确实不在词库里的组合，否则测的就不是"自动建词"而是"查词"了。
+        assertFalse("词库里本来不该有这个词", dictHas(engine, "zhe'ge'la", "这个啦"));
+
+        // 用户分两步打出来（有了组合之后一步也行，但自造词条这条路必须还在）
+        engine.commit("zhege", "这个");
+        engine.commit("la", "啦");
+
+        assertEquals("应该自动建了一个词条", 1, engine.userDictionary().size());
+        UserDictionary.Entry made = engine.userDictionary().entries().get(0);
+        assertEquals("这个啦", made.word);
+        assertEquals("拼音该记成规范形式", "zhe'ge'la", made.pinyin);
+
+        // 建好之后，用户给的那几种不完整写法都该能直接打出来
+        for (String input : new String[]{"zgl", "zhegl", "zgel", "zhegela", "zgla"}) {
+            List<ImeEngine.Candidate> list = engine.candidates(input);
+            assertTrue("「" + input + "」应该能打出「这个啦」，实际：" + list,
+                    contains(list, "这个啦"));
+        }
+    }
+
+    @Test
+    public void 逐字打三个字也能组出词条() throws IOException {
+        ImeEngine engine = newEngine();
+
+        engine.commit("zhe", "这");
+        engine.commit("ge", "个");
+        engine.commit("la", "啦");
+
+        boolean hasFull = false;
+        for (UserDictionary.Entry entry : engine.userDictionary().entries()) {
+            if (entry.word.equals("这个啦")) {
+                hasFull = true;
+            }
+        }
+        assertTrue("逐字打也该组出「这个啦」，实际：" + engine.userDictionary().entries(), hasFull);
+        assertTrue(contains(engine.candidates("zgl"), "这个啦"));
+    }
+
+    @Test
+    public void 自造词条能存能读() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.commit("zhege", "这个");
+        engine.commit("la", "啦");
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        java.io.Writer writer = new java.io.OutputStreamWriter(out, "UTF-8");
+        engine.userDictionary().save(writer);
+        writer.flush();
+
+        ImeEngine fresh = newEngine();
+        assertFalse("新引擎本来打不出这个词", contains(fresh.candidates("zgl"), "这个啦"));
+        fresh.importUserDictionary(new java.io.InputStreamReader(
+                new ByteArrayInputStream(out.toByteArray()), "UTF-8"));
+
+        assertEquals(1, fresh.userDictionary().size());
+        assertTrue("导入之后混拼就能打出来", contains(fresh.candidates("zgl"), "这个啦"));
+    }
+
+    @Test
+    public void 词库里已有的组合不会重复记() throws IOException {
+        ImeEngine engine = newEngine();
+        // 「中国」是内置词，连着打出「中」和「国」不该另建一条
+        engine.commit("zhong", "中");
+        engine.commit("guo", "国");
+
+        for (UserDictionary.Entry entry : engine.userDictionary().entries()) {
+            assertFalse("不该把内置词再记一遍：" + entry, entry.word.equals("中国"));
+        }
+    }
+
+    @Test
+    public void 清空学习数据会连自造词条一起清掉() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.commit("zhege", "这个");
+        engine.commit("la", "啦");
+        assertTrue(engine.userDictionary().size() > 0);
+
+        engine.resetLearning();
+
+        assertEquals(0, engine.userDictionary().size());
+        assertFalse("清空之后就不该再命中", contains(engine.candidates("zgl"), "这个啦"));
+    }
+
+    @Test
+    public void 混拼匹配要够快() throws IOException {
+        ImeEngine engine = newEngine();
+        for (int i = 0; i < 30; i++) {
+            engine.candidates("zhegeshi");   // 预热
+        }
+        int rounds = 300;
+        long start = System.nanoTime();
+        for (int i = 0; i < rounds; i++) {
+            engine.candidates("zhegeshi");
+        }
+        long micros = (System.nanoTime() - start) / rounds / 1000;
+        assertTrue("单次候选计算该远低于一帧，实际 " + micros + " 微秒", micros < 20_000);
+    }
+
+    @Test
+    public void 音节树构建不能太慢() throws IOException {
+        long start = System.currentTimeMillis();
+        ImeEngine engine = newEngine();
+        long cost = System.currentTimeMillis() - start;
+        assertTrue("词库加载加建树应该在 3 秒内，实际 " + cost + " 毫秒", cost < 3000);
+        assertTrue("树里该有两万多个词", engine.trie().wordCount() > 20000);
+    }
+
+    // ------------------------------------------------------------ 容错 ----
+
+    @Test
+    public void 少打一个字母也能打出词() throws IOException {
+        ImeEngine engine = newEngine();
+        // 「银行」是 yin'hang，这里少打了一个 g
+        List<ImeEngine.Candidate> list = engine.candidates("yinhan");
+        assertTrue("yinhan 应该能容错出「银行」，实际：" + list.subList(0, Math.min(8, list.size())),
+                contains(list, "银行"));
+    }
+
+    @Test
+    public void 打错一个字母也能打出词() throws IOException {
+        ImeEngine engine = newEngine();
+        // 「中国」是 zhong'guo，这里把 guo 打成了 gui
+        List<ImeEngine.Candidate> list = engine.candidates("zhonggui");
+        assertTrue("zhonggui 应该能容错出「中国」，实际：" + list.subList(0, Math.min(8, list.size())),
+                contains(list, "中国"));
+    }
+
+    @Test
+    public void 容错猜出来的候选会被标记() throws IOException {
+        ImeEngine engine = newEngine();
+        ImeEngine.Candidate picked = find(engine.candidates("zhonggui"), "中国");
+        assertNotNull(picked);
+        assertTrue("靠猜出来的候选应当有标记，否则界面上没法区分", picked.fuzzy);
+    }
+
+    @Test
+    public void 精确打出来的候选不会被误标成容错() throws IOException {
+        ImeEngine engine = newEngine();
+        ImeEngine.Candidate picked = find(engine.candidates("zhongguo"), "中国");
+        assertNotNull(picked);
+        assertFalse("精确打出来的不该标成容错", picked.fuzzy);
+    }
+
+    @Test
+    public void 容错救回来的词下次会被记住() throws IOException {
+        ImeEngine engine = newEngine();
+
+        // 第一次：拼音打错了，靠容错把「银行」猜出来
+        List<ImeEngine.Candidate> first = engine.candidates("yinhan");
+        ImeEngine.Candidate bank = find(first, "银行");
+        assertNotNull("容错该把「银行」猜出来，实际：" + first.subList(0, Math.min(8, first.size())),
+                bank);
+        assertTrue("它应该是被标成容错的", bank.fuzzy);
+        int firstRank = rankOf(first, "银行");
+
+        // 用户把它选走了
+        engine.commit("yinhan", "银行");
+        assertEquals("该记下这次'输入串 → 词'", 1, engine.learning().inputFixEntries());
+
+        // 第二次：同样的输入，它该更靠前，而且是直接命中而不是又猜一遍
+        List<ImeEngine.Candidate> second = engine.candidates("yinhan");
+        ImeEngine.Candidate again = find(second, "银行");
+        assertNotNull(again);
+        assertTrue("第二次该不比第一次差：" + firstRank + " → " + rankOf(second, "银行"),
+                rankOf(second, "银行") <= firstRank);
+        assertTrue("这个输入串该被记下加成",
+                engine.learning().inputFixBoost("yinhan", "银行") > 0f);
+    }
+
+    @Test
+    public void 用户举的例子_打konge能出空格() throws IOException {
+        ImeEngine engine = newEngine();
+        List<ImeEngine.Candidate> list = engine.candidates("konge");
+        assertTrue("konge 应该能容错出「空格」，实际：" + list.subList(0, Math.min(8, list.size())),
+                contains(list, "空格"));
+        ImeEngine.Candidate picked = find(list, "空格");
+        assertNotNull(picked);
+        assertTrue("它是靠少打一个 g 猜出来的，该被标记", picked.fuzzy);
+    }
+
+    @Test
+    public void 啊和饿都能打出来() throws IOException {
+        ImeEngine engine = newEngine();
+        System.out.println("=== 输入 a  -> " + engine.candidates("a", 200));
+        System.out.println("=== 输入 e  -> " + engine.candidates("e", 200));
+        assertTrue("a 应该能打出「啊」", contains(engine.candidates("a", 200), "啊"));
+        assertTrue("e 应该能打出「饿」", contains(engine.candidates("e", 200), "饿"));
+    }
+
+    @Test
+    public void 单字母a能打出啊() throws IOException {
+        ImeEngine engine = newEngine();
+        List<ImeEngine.Candidate> list = engine.candidates("a");
+        System.out.println("=== candidates(\"a\") = " + list);
+        assertTrue("a 应该能打出「啊」，实际：" + list, contains(list, "啊"));
+    }
+
+    @Test
+    public void 常用单字覆盖检查() throws IOException {
+        ImeEngine engine = newEngine();
+        String[] common = ("的 一 是 了 我 不 人 在 他 有 这 上 们 来 到 时 大 地 为 子 中 你 说 生 国 年 " +
+                "着 就 那 和 要 她 出 也 得 里 后 自 以 会 家 可 下 而 过 天 去 能 对 小 多 然 于 心 " +
+                "学 么 之 都 好 看 起 发 当 没 成 只 如 事 把 还 用 第 样 道 想 作 种 开 美 总 从 无 " +
+                "情 己 面 最 女 但 现 前 些 所 同 日 手 又 行 意 动 方 期 它 头 经 长 儿 回 位 分 爱 " +
+                "老 因 很 给 名 法 间 知 世 什 两 次 使 身 者 被 高 已 亲 其 进 此 话 常 与 活 正 感 " +
+                "啊 哦 嗯 哎 唉 喂 呀 吧 吗 呢 妈 爸 哥 姐 弟 妹 吃 喝 睡 走 跑 买 卖 钱 车 房 手 机").split(" ");
+        List<String> missing = new ArrayList<>();
+        for (String word : common) {
+            if (word.isEmpty()) {
+                continue;
+            }
+            // 只看首字：单字查自己，多字词查它的第一个字
+            String ch = word.substring(0, 1);
+            String pinyin = engine.dict().charPinyin(ch);
+            if (pinyin == null) {
+                missing.add(ch + "(词库里没这个字)");
+            } else if (!contains(engine.candidates(pinyin, 200), ch)) {
+                missing.add(ch + "(" + pinyin + " 打不出它)");
+            }
+        }
+        // 结果写成 UTF-8 文件，免得在控制台被 GBK 解成乱码没法看
+        java.nio.file.Path out = java.nio.file.Paths.get("build", "coverage-report.txt");
+        java.nio.file.Files.createDirectories(out.getParent());
+        String report = "检查了 " + common.length + " 个常用字，打不出来的 " + missing.size() + " 个：\n"
+                + String.join("  ", missing) + "\n";
+        java.nio.file.Files.write(out, report.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        System.out.println("=== 覆盖报告见 engine/build/coverage-report.txt");
+
+        assertTrue("常用字不该有这么多的缺口：" + missing, missing.size() <= 2);
+    }
+
+    @Test
+    public void 没有模型文件也能出候选() throws IOException {
+        Assume.assumeTrue("词库还没生成，跳过", dictExists());
+        // 候选必须完全由词库产生：模型文件缺失、损坏、或者和词库对不上，
+        // 都不该让用户打不出字来
+        try (FileInputStream in = new FileInputStream(DICT_PATH)) {
+            ImeEngine engine = ImeEngine.create(in, null, false);
+            assertTrue("没有模型也该能打出「你好」", contains(engine.candidates("nihao"), "你好"));
+            assertTrue("没有模型也该能打出「啊」", contains(engine.candidates("a"), "啊"));
+            assertTrue("没有模型也该能混拼", contains(engine.candidates("zg"), "中国"));
+            assertTrue("没有模型也该能容错", contains(engine.candidates("yinhan"), "银行"));
+        }
+    }
+
+    @Test
+    public void 候选集合不随模型权重变化() throws IOException {
+        Assume.assumeTrue("词库还没生成，跳过", dictExists());
+        PinyinDict dict;
+        try (FileInputStream in = new FileInputStream(DICT_PATH)) {
+            dict = PinyinDict.load(in);
+        }
+        Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
+
+        // 两个引擎，只有模型权重不同（随机种子不一样）
+        ImeEngine one = new ImeEngine(dict, vocab, new NeuralRanker(vocab.size(), 11L),
+                new AppSlots(), new LearningStore(), false);
+        ImeEngine two = new ImeEngine(dict, vocab, new NeuralRanker(vocab.size(), 987654321L),
+                new AppSlots(), new LearningStore(), false);
+
+        String[] inputs = {"nihao", "shi", "zhongguo", "zgs", "konge", "yinhan", "a", "niha"};
+        for (String input : inputs) {
+            // 上限给得足够大，保证不会因为截断而让"集合"看起来不一样 ——
+            // 截断是按排序来的，那样比出来的差异是排序差异，不是集合差异
+            java.util.Set<String> first = wordsOf(one.candidates(input, 3000));
+            java.util.Set<String> second = wordsOf(two.candidates(input, 3000));
+            assertEquals("「" + input + "」的候选集合不该随模型权重变化 —— "
+                    + "模型只该影响顺序，不该影响有没有", first, second);
+        }
+    }
+
+    private static java.util.Set<String> wordsOf(List<ImeEngine.Candidate> list) {
+        java.util.Set<String> words = new java.util.LinkedHashSet<>();
+        for (ImeEngine.Candidate candidate : list) {
+            words.add(candidate.word);
+        }
+        return words;
+    }
+
+    @Test
+    public void 打a时a音的字排在容错猜测前面() throws IOException {
+        ImeEngine engine = newEngine();
+        List<ImeEngine.Candidate> list = engine.candidates("a", 400);
+        System.out.println("=== candidates(\"a\") 前 12 个 = "
+                + list.subList(0, Math.min(12, list.size())));
+
+        int aRank = rankOf(list, "啊");
+        assertTrue("a 该能打出「啊」", aRank >= 0);
+
+        // 前面这些位置该全是 a 音的字（精确匹配），不能有别个音节靠容错混进来。
+        // 关键不是"容错结果不存在"，而是"它压不过精确匹配"。
+        for (int i = 0; i < Math.min(10, list.size()); i++) {
+            assertFalse("第 " + (i + 1) + " 个是「" + list.get(i).word
+                            + "」，它是别的音节容错猜来的，不该压过 a 音的字",
+                    list.get(i).fuzzy);
+        }
+
+        // 容错结果不是被丢掉，而是排到了后面，往下滑还能找到
+        ImeEngine.Candidate fa = find(list, "法");
+        if (fa != null) {
+            assertTrue("「法」是 fa 少打了个 f，该排在「啊」后面：" + aRank + " vs " + rankOf(list, "法"),
+                    aRank < rankOf(list, "法"));
+            assertTrue("而且该被标成容错", fa.fuzzy);
+        }
+    }
+
+    @Test
+    public void 打e时e音的字排在容错猜测前面() throws IOException {
+        ImeEngine engine = newEngine();
+        List<ImeEngine.Candidate> list = engine.candidates("e", 400);
+        System.out.println("=== candidates(\"e\") 前 12 个 = "
+                + list.subList(0, Math.min(12, list.size())));
+
+        assertTrue("e 该能打出「饿」", contains(list, "饿"));
+        for (int i = 0; i < Math.min(10, list.size()); i++) {
+            assertFalse("第 " + (i + 1) + " 个是「" + list.get(i).word + "」，不该压过 e 音的字",
+                    list.get(i).fuzzy);
+        }
+    }
+
+    @Test
+    public void 长输入的容错照常生效() throws IOException {
+        ImeEngine engine = newEngine();
+        // 这几个是容错该管的事：输入够长，漏打一个字母才判断得出来
+        assertTrue("yinhan 少个 g 该出「银行」", contains(engine.candidates("yinhan"), "银行"));
+        assertTrue("zhonggui 把 guo 打成 gui 该出「中国」",
+                contains(engine.candidates("zhonggui"), "中国"));
+    }
+
+    @Test
+    public void 输入多个字母时候选里也要有单字() throws IOException {
+        ImeEngine engine = newEngine();
+        List<ImeEngine.Candidate> list = engine.candidates("nihao", 600);
+
+        assertTrue("nihao 的候选里该有「你好」", contains(list, "你好"));
+        assertTrue("nihao 的候选里也该有单字「你」，实际前 20 个是："
+                        + list.subList(0, Math.min(20, list.size())),
+                contains(list, "你"));
+
+        ImeEngine.Candidate you = find(list, "你");
+        assertNotNull(you);
+        assertFalse("「你」还没把输入吃完", you.complete);
+        assertEquals("它只吃掉了前两个字母", 2, you.consumed);
+
+        ImeEngine.Candidate hello = find(list, "你好");
+        assertNotNull(hello);
+        assertTrue("「你好」是打完了的", hello.complete);
+        assertEquals(5, hello.consumed);
+    }
+
+    @Test
+    public void 打得越长能接上的候选越多() throws IOException {
+        ImeEngine engine = newEngine();
+        // 逐字打「中国」的每一步，都该能看到已经攒出来的那段
+        assertTrue("zhong 能出「中」", contains(engine.candidates("zhong", 200), "中"));
+
+        // 打到 zhongg 时，完整的词还没出现，但半截的「中」得在
+        List<ImeEngine.Candidate> step2 = engine.candidates("zhongg", 500);
+        assertTrue("zhongg 里该有半截的「中」，实际前 10 个："
+                        + step2.subList(0, Math.min(10, step2.size())),
+                contains(step2, "中"));
+
+        // 打完 zhongguo，「中国」出来了，半截的「中」也还在
+        List<ImeEngine.Candidate> step3 = engine.candidates("zhongguo", 600);
+        assertTrue("zhongguo 里该有「中国」", contains(step3, "中国"));
+        assertTrue("zhongguo 里该有半截的「中」", contains(step3, "中"));
+    }
+
+    @Test
+    public void 诊断各种短输入的候选() throws IOException {
+        ImeEngine engine = newEngine();
+        String[] inputs = {"w", "ww", "we", "sh", "zhe", "nihao", "zhongguo", "shi"};
+        StringBuilder sb = new StringBuilder();
+        for (String input : inputs) {
+            List<ImeEngine.Candidate> list = engine.candidates(input, 400);
+            sb.append("=== ").append(input).append("  共 ").append(list.size()).append(" 个\n");
+            for (int i = 0; i < Math.min(25, list.size()); i++) {
+                ImeEngine.Candidate c = list.get(i);
+                sb.append("    ").append(c.word)
+                        .append(c.complete ? "" : "[半截]")
+                        .append(c.fuzzy ? "[猜]" : "")
+                        .append('\n');
+            }
+            sb.append('\n');
+        }
+        java.nio.file.Files.write(java.nio.file.Paths.get("build", "short-input-report.txt"),
+                sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        System.out.println("=== 短输入候选报告见 engine/build/short-input-report.txt");
+    }
+
+    @Test
+    public void 输入ww既有两字词也有单字还有按错键的修正() throws IOException {
+        ImeEngine engine = newEngine();
+        List<ImeEngine.Candidate> list = engine.candidates("ww", 300);
+
+        // 两个 w 各算一个缩写单位，凑出完整的两字词
+        assertTrue("该有完整的两字词「往往」，实际前 10 个："
+                        + list.subList(0, Math.min(10, list.size())), contains(list, "往往"));
+        // 第一个 w 本身就是一个完整的输入单位，它对应的字也得给 ——
+        // 只打了半个拼音的时候，这些字就是用户想要的东西
+        assertTrue("也该有单字「我」", contains(list, "我"));
+        assertTrue("还有「无」", contains(list, "无"));
+        // ww 很可能是按错了旁边那个键（w 和 e 挨着）
+        assertTrue("还该有按错键猜出来的「为」", contains(list, "为"));
+
+        // 顺序上，完整的两字词排在单字前面
+        assertTrue("完整的两字词该排在单字前面：「往往」第 " + rankOf(list, "往往")
+                        + "，「我」第 " + rankOf(list, "我"),
+                rankOf(list, "往往") < rankOf(list, "我"));
+    }
+
+    @Test
+    public void 邻键表反映真实的键盘排布() {
+        assertTrue("w 和 e 挨着", QwertyNeighbors.adjacent('w', 'e'));
+        assertTrue("反过来也算", QwertyNeighbors.adjacent('e', 'w'));
+        assertTrue("s 和 d 挨着", QwertyNeighbors.adjacent('s', 'd'));
+        assertTrue("a 和 z 斜着挨着", QwertyNeighbors.adjacent('a', 'z'));
+        assertFalse("q 和 p 隔了老远", QwertyNeighbors.adjacent('q', 'p'));
+        assertFalse("a 和 l 根本不挨着", QwertyNeighbors.adjacent('a', 'l'));
+        assertEquals("非字母没有邻居", "", QwertyNeighbors.of('1'));
+        assertEquals("非字母没有邻居", "", QwertyNeighbors.of(' '));
+    }
+
+    // ------------------------------------------------------------ 联想 ----
+
+    @Test
+    public void 还没有上文时不联想() throws IOException {
+        ImeEngine engine = newEngine();
+        assertTrue("刚进输入框，没有上一个词，不该硬猜",
+                engine.suggestions(8).isEmpty());
+    }
+
+    @Test
+    public void 联想不会把上一个词自己推出来() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPreviousWord("你好");
+
+        List<ImeEngine.Suggestion> list = engine.suggestions(8);
+        assertFalse("有上文时联想该有东西", list.isEmpty());
+        for (ImeEngine.Suggestion suggestion : list) {
+            assertFalse("不该联想它自己：" + suggestion.word, "你好".equals(suggestion.word));
+        }
+    }
+
+    @Test
+    public void 模型会让联想结果不同于纯词频() throws IOException {
+        ImeEngine engine = newEngineWithModel();
+        engine.setPreviousWord("公司");
+
+        engine.setSuggestModelWeight(0f);
+        List<String> byFrequency = suggestionWords(engine.suggestions(8));
+
+        engine.setSuggestModelWeight(ImeEngine.DEFAULT_SUGGEST_MODEL_WEIGHT);
+        List<String> byModel = suggestionWords(engine.suggestions(8));
+
+        assertFalse("纯词频也该摆得出东西", byFrequency.isEmpty());
+        assertFalse("模型该真的参与排序，而不是摆设：" + byFrequency,
+                byFrequency.equals(byModel));
+    }
+
+    @Test
+    public void 从联想里选词会把上文接到新词上() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPreviousWord("今天");
+        engine.commitSuggestion("天气");
+
+        // 连续联想就是靠这一条：选了「天气」之后，上文变成「天气」，
+        // 下一次联想就顺着「天气」往下猜
+        assertEquals("天气", engine.previousWord());
+    }
+
+    @Test
+    public void 反复连着打同一个词对会让联想记住它() throws IOException {
+        ImeEngine engine = newEngineWithModel();
+        String previous = "今天";
+        String target = "天气";
+
+        // 先走一次真实上屏，把"上次上屏时间"立起来 —— 词对表只认连着打的，
+        // 光用 setPreviousWord 摆一个上文是不算的
+        engine.commitSuggestion(previous);
+        engine.setPreviousWord(previous);
+
+        int before = suggestionRank(engine.suggestions(50), target);
+
+        for (int i = 0; i < 5; i++) {
+            engine.setPreviousWord(previous);
+            engine.suggestions(8);
+            engine.commitSuggestion(target);
+        }
+
+        engine.setPreviousWord(previous);
+        int after = suggestionRank(engine.suggestions(50), target);
+
+        // 「天气」不在模型词表里（词表是按法律语料词频选的），模型帮不上忙，
+        // 全靠"用户自己这么打过"这一条把它顶上来
+        assertTrue("连着打过的词对，联想该记住（第 " + before + " 名 → 第 " + after + " 名）",
+                after >= 0 && (before < 0 || after < before));
+        assertEquals("刚打过一次的词对，该直接排到第一个", 0, after);
+    }
+
+    @Test
+    public void 上文不在模型词表里时靠词频兜底() throws IOException {
+        ImeEngine engine = newEngine();
+        // 用户自己造的词不在模型词表里，模型没有它的嵌入。这时候模型分要退成 0，
+        // 只让词频说话 —— 拿一个空上下文的模型先验去瞎排，还不如不排。
+        String handmade = "这个词肯定不在词表里";
+        engine.setPreviousWord(handmade);
+
+        List<ImeEngine.Suggestion> list = engine.suggestions(5);
+        assertFalse("词频这一路该兜住底", list.isEmpty());
+        assertFalse("也不该把上文自己列出来", suggestionWords(list).contains(handmade));
+    }
+
+    private static List<String> suggestionWords(List<ImeEngine.Suggestion> list) {
+        List<String> out = new ArrayList<>();
+        for (ImeEngine.Suggestion suggestion : list) {
+            out.add(suggestion.word);
+        }
+        return out;
+    }
+
+    private static int suggestionRank(List<ImeEngine.Suggestion> list, String word) {
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).word.equals(word)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static ImeEngine newEngineWithModel() throws IOException {
+        Assume.assumeTrue("词库还没生成，跳过", dictExists());
+        Assume.assumeTrue("模型还没生成，跳过", new File(MODEL_PATH).exists());
+        try (FileInputStream dictIn = new FileInputStream(DICT_PATH);
+             FileInputStream modelIn = new FileInputStream(MODEL_PATH)) {
+            return ImeEngine.create(dictIn, modelIn, false);
+        }
+    }
+
+    private static ImeEngine.Candidate find(List<ImeEngine.Candidate> list, String word) {
+        for (ImeEngine.Candidate candidate : list) {
+            if (candidate.word.equals(word)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 内置词库里有没有这个词条。
+     *
+     * 有组合候选之后，"候选里有它"不再等于"词库里有它" —— 想断言"词库里没有"，
+     * 就得直接问词库。
+     */
+    private static boolean dictHas(ImeEngine engine, String pinyin, String word) {
+        for (PinyinDict.Entry entry : engine.dict().exact(pinyin)) {
+            if (entry.word.equals(word)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------ 组合 ----
+
+    /**
+     * 词库里没有的词，用几个词接起来也要能打出来。
+     *
+     * 这是"任何拼音都能出字"的底线。以前整串输入只要不是词典里的词，就直接没有
+     * 精确候选 —— 打 yidou 出来的全是容错猜的（以后、也都、一口），「抖」连候选
+     * 都进不去，因为音节树只从第 0 位开始匹配，"dou" 在偏移 2 上永远轮不到。
+     */
+    @Test
+    public void 词库里没有的词用组合也能打出来() throws IOException {
+        ImeEngine engine = newEngine();
+
+        assertFalse("「一抖」不该在词库里，否则这一条测的就不是组合了",
+                dictHas(engine, "yi'dou", "一抖"));
+        List<ImeEngine.Candidate> list = engine.candidates("yidou", 60);
+        assertTrue("「一抖」该靠组合出现在候选里：" + list, contains(list, "一抖"));
+        assertTrue("「一抖」还得排得够靠前才知道有它，实际第 "
+                        + (rankOf(list, "一抖") + 1) + " 位",
+                rankOf(list, "一抖") < 20);
+
+        // 分两次打也要通：打 yidou 选出「一」，剩下的 dou 里得能选出「抖」
+        assertTrue("单打 dou 时「抖」也该在候选里", contains(engine.candidates("dou", 60), "抖"));
+    }
+
+    /**
+     * 组合是兜底，不能把真正的词挤下去。
+     *
+     * 拼接的分数就是把各部分的词频加起来再扣罚分，很容易盖过真词 ——
+     * 「一」+「服」加起来当然比「衣服」"大"，可「一服」根本不是词。
+     */
+    @Test
+    public void 有组合之后真词还排在前面() throws IOException {
+        ImeEngine engine = newEngine();
+
+        List<ImeEngine.Candidate> konge = engine.candidates("konge", 60);
+        assertTrue("「空格」该在候选里：" + konge, contains(konge, "空格"));
+        int real = rankOf(konge, "空格");
+        int junk = rankOf(konge, "空个");
+        assertTrue("拼出来的「空个」不该排在真词「空格」前面（" + junk + " vs " + real + "）",
+                junk < 0 || real < junk);
+
+        List<ImeEngine.Candidate> yifu = engine.candidates("yifu", 60);
+        assertTrue("「衣服」该在候选里：" + yifu, contains(yifu, "衣服"));
+        real = rankOf(yifu, "衣服");
+        junk = rankOf(yifu, "一服");
+        assertTrue("拼出来的「一服」不该排在真词「衣服」前面（" + junk + " vs " + real + "）",
+                junk < 0 || real < junk);
+
+        // 容错救回来的真词也不能被组合挤到看不见
+        List<ImeEngine.Candidate> yinhan = engine.candidates("yinhan", 60);
+        assertTrue("靠容错救回的「银行」该还在候选里：" + yinhan, contains(yinhan, "银行"));
+    }
+
+    /** 整串输入本来就是词库里的词时，根本不该走组合。 */
+    @Test
+    public void 整串就是个真词时不走组合() throws IOException {
+        ImeEngine engine = newEngine();
+
+        assertEquals("「你好」该排第一", "你好", engine.candidates("nihao", 60).get(0).word);
+        // 组合被跳过了，拼接出来的东西就不会冒出来
+        assertFalse("「你哈」不该在词库里，这条断言才有意义",
+                dictHas(engine, "ni'ha", "你哈"));
+        assertFalse("整串输入本来就是真词，不该再走组合：" + engine.candidates("nihao", 60),
+                contains(engine.candidates("nihao", 60), "你哈"));
+    }
+
+    /**
+     * 用户自己打过的词，下次打简拼也要能排在前面。
+     *
+     * 这条是"自动学习输入习惯"能不能被用户感知到的分界线。用户词条的词频是个
+     * 固定值（`UserDictionary.freqFor`），全拼下本来就排第一（同音的人少），
+     * 但简拼下竞争者有两百个 —— 用户新造的那个会被埋到第一百九十位，
+     * 表现就是"我打过这个词，下次打首字母还是出不来"。
+     */
+    @Test
+    public void 用户打过的词简拼也要能排在前面() throws IOException {
+        ImeEngine engine = newEngine();
+
+        assertFalse("「一抖」不该在内置词库里，否则这一条测的就不是学习",
+                dictHas(engine, "yi'dou", "一抖"));
+        assertFalse("打之前简拼里不该有它",
+                contains(engine.candidates("yd", 60), "一抖"));
+
+        // 用户逐字打一遍
+        engine.commit("yi", "一");
+        engine.commit("dou", "抖");
+        assertTrue("该自动建出词条", engine.userDictionary().contains("yi'dou", "一抖"));
+
+        List<ImeEngine.Candidate> full = engine.candidates("yidou", 60);
+        assertEquals("全拼里该在最前面：" + full, "一抖", full.get(0).word);
+
+        List<ImeEngine.Candidate> brief = engine.candidates("yd", 60);
+        int rank = rankOf(brief, "一抖");
+        assertTrue("简拼「yd」里也该在前排，实际第 " + (rank + 1) + " 位：" + brief,
+                rank >= 0 && rank < 3);
+    }
+
+    /** 诊断用：用户自己打过的词，下一次能不能直接出。 */
+    @Test
+    public void 导出用户词条的复现情况() throws IOException {
+        ImeEngine engine = newEngine();
+        StringBuilder sb = new StringBuilder();
+
+        sb.append("=== 打之前\n");
+        dumpCandidates(sb, engine, "yidou", "一抖");
+        dumpCandidates(sb, engine, "yd", "一抖");
+        dumpCandidates(sb, engine, "yidoudou", "一抖抖");
+
+        // 用户逐字打「一抖」
+        engine.commit("yi", "一");
+        engine.commit("dou", "抖");
+        sb.append("=== 逐字打过「一抖」之后\n");
+        sb.append("用户词条：");
+        for (UserDictionary.Entry entry : engine.userDictionary().entries()) {
+            sb.append('[').append(entry.word).append('/').append(entry.pinyin)
+                    .append(" x").append(entry.count).append("] ");
+        }
+        sb.append('\n');
+        dumpCandidates(sb, engine, "yidou", "一抖");
+        dumpCandidates(sb, engine, "yd", "一抖");
+        dumpCandidates(sb, engine, "yidoudou", "一抖斗");
+
+        // 再打一次，看重复上屏会不会把它抬起来
+        engine.commit("yidou", "一抖");
+        engine.commit("yidou", "一抖");
+        sb.append("=== 又整词上屏两次之后\n");
+        sb.append("用户词条：");
+        for (UserDictionary.Entry entry : engine.userDictionary().entries()) {
+            sb.append('[').append(entry.word).append('/').append(entry.pinyin)
+                    .append(" x").append(entry.count).append("] ");
+        }
+        sb.append('\n');
+        dumpCandidates(sb, engine, "yidou", "一抖");
+        dumpCandidates(sb, engine, "yd", "一抖");
+
+        File file = new File("build/user-word-report.txt");
+        file.getParentFile().mkdirs();
+        try (java.io.Writer out = new java.io.OutputStreamWriter(
+                new java.io.FileOutputStream(file), java.nio.charset.StandardCharsets.UTF_8)) {
+            out.write(sb.toString());
+        }
+    }
+
+    private static void dumpCandidates(StringBuilder sb, ImeEngine engine,
+                                       String input, String... targets) {
+        List<ImeEngine.Candidate> list = engine.candidates(input, 200);
+        sb.append("  ").append(input).append(" 共 ").append(list.size()).append(" 个");
+        for (String target : targets) {
+            int rank = rankOf(list, target);
+            sb.append("；「").append(target).append("」")
+                    .append(rank < 0 ? "没有" : "第 " + (rank + 1));
+        }
+        sb.append('\n');
+        for (int i = 0; i < Math.min(5, list.size()); i++) {
+            ImeEngine.Candidate c = list.get(i);
+            sb.append("      ").append(i + 1).append(". ").append(c.word)
+                    .append("  ").append(c.pinyin)
+                    .append(String.format("  score=%.3f", c.score))
+                    .append(c.complete ? " 完整" : " 半截").append('\n');
+        }
+    }
+
+    /** 诊断用：把一串输入的候选原样落到文件里，好看出到底缺什么。 */
+    @Test
+    public void 导出长串输入的候选() throws IOException {
+        ImeEngine engine = newEngine();
+        StringBuilder sb = new StringBuilder();
+        String[][] cases = {
+                {"yi", "一", "以"},
+                {"dou", "都", "抖"},
+                {"yidou", "一抖", "一都"},
+                {"yidouyidou", "一抖一抖", "一都一都"},
+                {"yifu", "衣服", "一副"},
+                {"nihao", "你好"},
+                {"zhongguo", "中国"},
+                {"zhongguoren", "中国人"},
+        };
+        for (String[] item : cases) {
+            String input = item[0];
+            List<ImeEngine.Candidate> all = engine.candidates(input, 9999);
+            List<ImeEngine.Candidate> list = engine.candidates(input, 80);
+            sb.append("=== ").append(input).append("  (共 ").append(all.size())
+                    .append(" 个，接口给 80 个)\n");
+            for (int i = 1; i < item.length; i++) {
+                int rank = rankOf(all, item[i]);
+                sb.append("    「").append(item[i]).append("」全池排名 ")
+                        .append(rank < 0 ? "没有" : String.valueOf(rank + 1)).append('\n');
+            }
+            for (int i = 0; i < list.size(); i++) {
+                ImeEngine.Candidate c = list.get(i);
+                sb.append(String.format("  %3d. %-12s %-18s score=%7.3f %s%s%n", i + 1,
+                        c.word, c.pinyin, c.score,
+                        c.complete ? "完整" : "半截", c.fuzzy ? " 容错" : ""));
+            }
+            sb.append('\n');
+        }
+        File file = new File("build/compose-report.txt");
+        file.getParentFile().mkdirs();
+        try (java.io.Writer out = new java.io.OutputStreamWriter(
+                new java.io.FileOutputStream(file), java.nio.charset.StandardCharsets.UTF_8)) {
+            out.write(sb.toString());
+        }
+    }
+}
