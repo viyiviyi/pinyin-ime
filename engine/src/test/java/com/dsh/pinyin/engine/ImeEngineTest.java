@@ -1256,6 +1256,46 @@ public class ImeEngineTest {
     }
 
     /**
+     * 补全拼音之后，选中的字只能吃掉"它自己那一段"，不能把下一段的首字母也吃掉。
+     *
+     * 用户报的场景：打 lxygwqf，滑一下候选补成 luoxygwqf，选「落」之后剩下的
+     * 拼音是 ygwqf —— 那个 x（「霞」的首字母）被吃掉了。原因是「落」同时有两条
+     * 匹配路径：精确的 luo（consumed=3），和"luo 后面多打了一个 x"的容错匹配
+     * （consumed=4）；后者把前者的消耗长度盖掉了。
+     */
+    @Test
+    public void 补全之后选字吃掉的字母数要对得上() throws IOException {
+        ImeEngine engine = newEngine();
+
+        List<ImeEngine.Candidate> list = engine.candidates("luoxygwqf", 250);
+        ImeEngine.Candidate luo = null;
+        for (ImeEngine.Candidate c : list) {
+            if (c.word.equals("落")) {
+                luo = c;
+                break;
+            }
+        }
+        assertNotNull("补全成 luoxygwqf 之后候选里该有「落」：" + list, luo);
+        StringBuilder trieInfo = new StringBuilder();
+        for (PinyinTrie.Match m : engine.trie().match("luoxygwqf", 400, 1)) {
+            if (m.word.equals("落")) {
+                trieInfo.append("[trie consumed=").append(m.consumed)
+                        .append(" fuzzy=").append(m.fuzzy())
+                        .append(" complete=").append(m.complete).append(']');
+            }
+        }
+        assertEquals("「落」只该吃掉 luo 三个字母，不能连下一段的 x 也吃掉"
+                        + "（池中 consumed=" + luo.consumed
+                        + " complete=" + luo.complete
+                        + " fuzzy=" + luo.fuzzy + "）" + trieInfo,
+                3, luo.consumed);
+
+        // 同样的道理：cursor 落在 luo 后面时，「霞」还没开始打，不该被消化
+        String rest = "luoxygwqf".substring(luo.consumed);
+        assertEquals("xygwqf", rest);
+    }
+
+    /**
      * 组合是兜底，不能把真正的词挤下去。
      *
      * 拼接的分数就是把各部分的词频加起来再扣罚分，很容易盖过真词 ——

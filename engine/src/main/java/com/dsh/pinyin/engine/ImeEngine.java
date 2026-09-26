@@ -964,10 +964,31 @@ public final class ImeEngine {
                 // 后来又靠"zhong + guo 打错一个字母"完整命中。要是让先来的
                 // 那条把标记压住，它就会被当成精确匹配，界面上也就标不出"猜"。
                 existing.complete = true;
-                existing.consumed = consumed;
+                // 但**消耗长度**得留个心眼：容错匹配会把"多打的那个字母"也算进
+                // consumed。用户补全成 luoxygwqf 之后，「落」既有精确的 luo
+                // （consumed=3），又有"luo 后面多了个 x"的容错匹配（consumed=4）。
+                // 后者盖掉前者，用户选「落」就会看到剩下的拼音是 ygwqf ——
+                // 那个 x 被吃掉了，可它明明是下一段（「霞」）的首字母。
+                // 所以精确匹配的 consumed 不让容错覆盖。
+                if (!(fuzzy && !existing.fuzzy)) {
+                    existing.consumed = consumed;
+                }
                 existing.fuzzy = fuzzy;
             } else if (complete == existing.complete && !fuzzy) {
-                // 同样完整的路径之间，精确的那条说了算
+                // 同样是精确路径 —— 它说了算。注意这里要分两种情况，因为音节树
+                // 把半截候选按"吃掉多少字母"从大到小排，**容错的那条会先到**：
+                // 打 luoxygwqf 时「落」的到达顺序是 consumed=4(容错，"luo 后面多了
+                // 个 x")、consumed=3(精确的 luo)、…… 先来的容错把它标成 4，
+                // 精确的那条必须能把它改回来，否则用户选「落」会连下一段的 x
+                // 一起吃掉，剩下的拼音就成了 ygwqf。
+                if (existing.fuzzy) {
+                    // 旧的是猜的、新的是准的：直接以准的为准，哪怕数字更小
+                    existing.consumed = consumed;
+                } else if (consumed > existing.consumed) {
+                    // 两条都是准的：取吃掉更多的那个。打 luoxygwqf 时「落」
+                    // 既靠单字母 l 进来（1），又靠完整的 luo 进来（3）。
+                    existing.consumed = consumed;
+                }
                 existing.fuzzy = false;
             }
             return;
