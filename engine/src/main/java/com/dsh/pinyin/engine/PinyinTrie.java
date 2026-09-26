@@ -12,23 +12,39 @@ import java.util.Set;
 /**
  * 拼音音节树：把用户敲的字母串匹配到词上。
  *
- * 匹配的粒度是**音节**，树上每一条边是一个音节，而一个音节可以用好几种方式
+ * 匹配的粒度是**音节**，树上每一条边是一个音节，而一个音节可以用这几种方式
  * 把输入吃下去：
  *
  *   1. 整音节  —— 输入从当前位置起正好是它，消费 len(音节) 个字符
  *   2. 首字母  —— 输入当前位置就是它的首字母，消费 1 个字符
- *   3. 替换一个字母  —— 打成了别的字母（konge 里的 kon → kong 之外的那类错）
+ *   3. 打错一个键  —— 只认键盘上真的挨着的键（以及 n/l、f/h、r/l 这类混淆音）
  *   4. 少打一个字母  —— 音节里有字母没敲出来（konge → kong'e 时 e 其实是 ge）
- *   5. 多打一个字母  —— 多敲了一个字母
+ *   5. 多打一个字母  —— 只认连着敲了两下同一个字母（konggge 里的 gg）
  *
  * 前两种合起来解决了"半全拼半简拼"（zgs / zhegs / zges / zgshi 都指向
- * 「这个是」）。后三种是**容错**：用户把拼音打错了，仍然应该能打出想要的词 ——
- * 打 konge 的时候，除了 kong'e 这种合法切法，也应该给出 kon'ge、kong'ge
- * 这类把字母打错或漏打的解释。
+ * 「这个是」）。后三种是**容错**，每一种都有明确的边界 —— 边界这件事很重要，
+ * 见下面"为什么容错必须收窄"。
  *
- * 容错会显著放大搜索空间，所以有三道闸门：容错次数有预算（默认 1 次）、
- * 用 (节点, 位置, 已用容错) 去重、以及一个总的访问次数上限。容错命中的词
- * 还会按次数打折，保证它们排在精确命中的后面。
+ * 容错会放大搜索空间，所以有三道闸门：容错次数有预算（默认 1 次）、用
+ * (节点, 位置, 已用容错) 去重、以及一个总的访问次数上限。容错命中的词还会
+ * 按次数打折，保证它们排在精确命中的后面。
+ *
+ * ## 为什么容错必须收窄
+ *
+ * 这三条规则一开始都是"放开"的：任何一位不同就算打错键，多一个任何字母就算
+ * 多敲。那等于把**所有长度相近的音节**都当成候选，于是：
+ *
+ *   打 `yidou`  → dou 被读成 hou/you/kou/lou/sou/zou，前十几名是「以后」
+ *                「已有」「一口」；再叠上"多一个字母"，`yidou` 还能被解释成
+ *                「也都」（只取声母 y + 都，多出来的 i 丢掉）。
+ *   打 `luoxia` → luo 被读成 zuo/tuo/suo，前四名是「坐下」「脱下」「所辖」「左下」。
+ *
+ * 而真正按用户敲的字母读出来的候选（yi+dou、luo+xia）被挤到几十名开外。
+ * 用户的原话是"而不是把很多与这个拼音无关的内容塞插到前面来"。
+ *
+ * 收窄之后每条规则都对应一个**真实的打字动作**：按到旁边那个键、漏敲一个
+ * 字母、手指抖了连敲两下。收窄的代价是有些"错法"不再救得回来 —— 那是故意的，
+ * 救不回来的那些由"用户选过一次之后记住"来兜（见 ImeEngine 的纠错账本）。
  */
 public final class PinyinTrie {
 
@@ -355,8 +371,10 @@ public final class PinyinTrie {
             Node child = node.children[i];
             int len = syllable.length();
 
-            // 打错了一个字母：长度一样，只有一位不同。太短的音节不参与，那是瞎猜
-            if (len >= MIN_SUBSTITUTION_LEN && oneSubstitutionApart(syllable, input, pos)) {
+            // 打错了一个键：长度一样、只差一位，而且那一对字母在键盘上是**挨着**的
+            // （或者是最常见的混淆音 n/l、f/h、r/l）。见 plausibleTypo 的说明：
+            // 认任意一个字母等于把所有同长度的音节都收进来。
+            if (len >= MIN_SUBSTITUTION_LEN && plausibleTypoApart(syllable, input, pos)) {
                 walk(child, input, pos + len, syllables + 1, abbrev, errors + 1,
                         maxErrors, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);
@@ -368,9 +386,10 @@ public final class PinyinTrie {
                         maxErrors, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);
             }
-            // 多打了一个字母：输入片段比音节长一位
+            // 多打了一个字母：输入片段比音节长一位，**而且多出来的那个是重复敲的
+            // 同一个字母**（konggge 里的 gg）。见 doubledLetterApart 的说明。
             if (len >= MIN_SUBSTITUTION_LEN && pos + len + 1 <= remaining
-                    && inputOneDeletionFrom(input, pos, len + 1, syllable)) {
+                    && doubledLetterApart(input, pos, len + 1, syllable)) {
                 walk(child, input, pos + len + 1, syllables + 1, abbrev, errors + 1,
                         maxErrors, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);
@@ -378,21 +397,81 @@ public final class PinyinTrie {
         }
     }
 
-    /** syllable 与 input[pos, pos+len) 是否长度相同且只差一个字符。 */
-    private static boolean oneSubstitutionApart(String syllable, String input, int pos) {
+    /**
+     * 打错的那一个键，是不是"真的可能按错"。
+     *
+     * 只认两类：
+     *   1. 键盘上紧挨着的键（QWERTY 空间模型，和 ImeEngine 里"换邻键"那条路
+     *      用的是同一张表）；
+     *   2. 最常见的那几组混淆音：n/l、f/h、r/l。
+     *
+     * **不能是任意一个字母。** 放开成任意字母等于把"所有长度相同的音节"都算成
+     * 候选：打 `yidou`，`dou` 会被读成 hou/you/kou/lou/sou/zou，前十几名全是
+     * 「以后」「已有」「一口」这种跟输入无关的词；打 `luoxia`，`luo` 会被读成
+     * zuo/tuo/suo，前四名是「坐下」「脱下」「所辖」「左下」。用户的原话是
+     * "而不是把很多与这个拼音无关的内容塞插到前面来" —— 那些不是"打错了"，
+     * 是输入法自己换了一个音节。
+     */
+    private static boolean plausibleTypo(char typed, char expected) {
+        if (typed == expected) {
+            return true;
+        }
+        if (QwertyNeighbors.adjacent(typed, expected)) {
+            return true;
+        }
+        return (typed == 'n' && expected == 'l') || (typed == 'l' && expected == 'n')
+                || (typed == 'f' && expected == 'h') || (typed == 'h' && expected == 'f')
+                || (typed == 'r' && expected == 'l') || (typed == 'l' && expected == 'r');
+    }
+
+    /** syllable 与 input[pos, pos+len) 是否长度相同、只差一个"可能按错"的键。 */
+    private static boolean plausibleTypoApart(String syllable, String input, int pos) {
         int len = syllable.length();
         if (pos + len > input.length()) {
             return false;
         }
         int diff = 0;
         for (int i = 0; i < len; i++) {
-            if (syllable.charAt(i) != input.charAt(pos + i)) {
-                if (++diff > 1) {
+            char expected = syllable.charAt(i);
+            char typed = input.charAt(pos + i);
+            if (expected != typed) {
+                if (++diff > 1 || !plausibleTypo(typed, expected)) {
                     return false;
                 }
             }
         }
         return diff == 1;
+    }
+
+    /**
+     * input 的 [pos, pos+inputLen) 去掉一个**重复字母**之后是否等于 syllable。
+     *
+     * 也就是"手指哆嗦把同一个键敲了两下"：konggge → kong + gge，多出来的那个 g
+     * 和旁边那个 g 一模一样。
+     *
+     * 为什么必须限定"重复"：不限定的话，多出来的可以是任意字母，于是
+     * `yidou` 会被解释成 也（只取声母 y）+ 都（`idou` 去掉那个 i）—— 「也都」
+     * 就这么冒到了第一名，而它跟用户敲的 yi+dou 没有任何关系。漏敲一个字母
+     * （上面那条）不受影响：**漏敲是最常见的，多敲基本只发生在连击上。**
+     */
+    private static boolean doubledLetterApart(String input, int pos, int inputLen,
+                                             String syllable) {
+        if (inputLen != syllable.length() + 1) {
+            return false;
+        }
+        int end = pos + inputLen;
+        for (int k = pos; k < end; k++) {
+            char extra = input.charAt(k);
+            boolean repeated = (k > pos && input.charAt(k - 1) == extra)
+                    || (k + 1 < end && input.charAt(k + 1) == extra);
+            if (!repeated) {
+                continue;
+            }
+            if (syllable.equals(input.substring(pos, k) + input.substring(k + 1, end))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -420,33 +499,6 @@ public final class PinyinTrie {
             }
         }
         return i == end;
-    }
-
-    /**
-     * input 的 [pos, pos+inputLen) 删掉一个字符后，是否等于 syllable。
-     * 也就是"用户多打了一个字母"。
-     */
-    private static boolean inputOneDeletionFrom(String input, int pos, int inputLen,
-                                                String syllable) {
-        if (inputLen != syllable.length() + 1) {
-            return false;
-        }
-        int i = pos;
-        int j = 0;
-        int end = pos + inputLen;
-        boolean skipped = false;
-        while (i < end && j < syllable.length()) {
-            if (input.charAt(i) == syllable.charAt(j)) {
-                i++;
-                j++;
-            } else if (!skipped) {
-                skipped = true;
-                i++;
-            } else {
-                return false;
-            }
-        }
-        return j == syllable.length();
     }
 
     private static float qualityOf(int syllables, int abbrev, int errors) {

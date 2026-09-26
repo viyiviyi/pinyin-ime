@@ -28,6 +28,16 @@ public class PinyinTrieTest {
         return false;
     }
 
+    /** 输入被这个词吃完（而不是"半截命中"）。 */
+    private static boolean containsComplete(List<PinyinTrie.Match> matches, String word) {
+        for (PinyinTrie.Match match : matches) {
+            if (match.word.equals(word) && match.complete) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static float qualityOf(List<PinyinTrie.Match> matches, String word) {
         for (PinyinTrie.Match match : matches) {
             if (match.word.equals(word)) {
@@ -265,27 +275,56 @@ public class PinyinTrieTest {
         assertTrue("kongge 少了个 g", contains(trie.match("konge", 10, 1), "空格"));
     }
 
+    /**
+     * 打错的那个键**必须是键盘上挨着的**。
+     *
+     * 这条边界是必须的：放开成"任意一个字母"等于把所有长度相同的音节都收进来，
+     * 于是打 yidou 时 dou 会被读成 hou/you/kou/lou/sou/zou，打 luoxia 时 luo
+     * 会被读成 zuo/tuo/suo —— 前几名全是跟输入无关的词。
+     */
     @Test
-    public void 打错一个字母能命中() {
+    public void 打错的那个键必须是挨着的() {
         PinyinTrie trie = trieWith("ni'hao", "你好", 500);
-        assertTrue("nihab：o 打成了 b", contains(trie.match("nihab", 10, 1), "你好"));
-        assertTrue("nihap：o 打成了 p", contains(trie.match("nihap", 10, 1), "你好"));
+        // o 和 p 在键盘上紧挨着
+        assertTrue("nihap：o 按成了旁边的 p", contains(trie.match("nihap", 10, 1), "你好"));
+        // o 和 b 隔着两行，不许猜
+        assertFalse("nihab：b 离 o 很远，不该当成打错",
+                containsComplete(trie.match("nihab", 10, 1), "你好"));
 
         PinyinTrie longSyllable = trieWith("kong'ge", "空格", 500);
-        assertTrue("konhge：kong 的最后一个字母打成了 h",
-                contains(longSyllable.match("konhge", 10, 1), "空格"));
+        // g 和 h 紧挨着
+        assertTrue("konhge：g 按成了旁边的 h",
+                containsComplete(longSyllable.match("konhge", 10, 1), "空格"));
+        // g 和 k 不挨着
+        assertFalse("konkge：k 离 g 很远，不该当成打错",
+                containsComplete(longSyllable.match("konkge", 10, 1), "空格"));
+    }
+
+    /**
+     * 多出来的那个字母**必须是连击**：手指抖了，同一个键敲了两下。
+     *
+     * 不限定"重复"的话，多出来的可以是任意字母 —— 打 yidou 会被解释成
+     * 也（只取声母 y）+ 都（`idou` 把那个 i 丢掉），「也都」就这么冒到第一名。
+     */
+    @Test
+    public void 多打的那个字母必须是连击() {
+        PinyinTrie trie = trieWith("kong'ge", "空格", 500);
+        assertTrue("konggge：g 敲了两下",
+                containsComplete(trie.match("konggge", 10, 1), "空格"));
+        assertFalse("kongxge：x 不是连击，不该算多敲",
+                containsComplete(trie.match("kongxge", 10, 1), "空格"));
     }
 
     @Test
-    public void 两个字母的音节不参与打错容错() {
+    public void 两个字母的音节不参与多打一个字母的容错() {
         PinyinTrie trie = trieWith("kong'ge", "空格", 500);
-        // 「ge」只有两个字母，替换掉一个就面目全非 —— 那不叫打错，叫瞎猜。
-        // 不设这条，打 zhe 会被解释成 z（zhe 的首字母）+ he（冒充 ge）
-        PinyinTrie.Match fuzzyHit = find(trie.match("kongfe", 20, 1), "空格");
+        // 「ge」只有两个字母，多一个少一个就面目全非 —— 那不叫打错，叫瞎猜。
+        // 所以"多打一个字母"只在音节本身够长时才启用（MIN_SUBSTITUTION_LEN）。
+        PinyinTrie.Match fuzzyHit = find(trie.match("konggee", 20, 1), "空格");
         if (fuzzyHit != null) {
-            // 它可能靠"kong 少打了个 g"从别的路绕进来，但那样输入没被吃完，
+            // 它可能靠"kong 那段漏了个字母"从别的路绕进来，但那样输入没被吃完，
             // 只能算半截候选，不能算把「空格」打出来了
-            assertFalse("kongfe 不该把「空格」算成完整命中", fuzzyHit.complete);
+            assertFalse("konggee 不该把「空格」算成完整命中", fuzzyHit.complete);
         }
         // 但漏打一个字母仍然认
         assertTrue("konge 少了个 g，该认", contains(trie.match("konge", 10, 1), "空格"));

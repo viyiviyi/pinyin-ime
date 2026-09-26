@@ -1367,6 +1367,46 @@ public class ImeEngineTest {
     }
 
     /**
+     * 容错只认"真的可能打错的那一下"。
+     *
+     * 这条测的是**边界**，不是"某个词排第几"：
+     *
+     *   - 挨着的键（o/p、g/h）打错了，认；
+     *   - 隔着两三行的键（o/b、g/k）不算打错 —— 不设这条边界，等于把所有
+     *     长度相同的音节都当成候选（打 yidou 的 dou→hou/you/kou、打 luoxia 的
+     *     luo→zuo/tuo/suo 全是这么来的）；
+     *   - 多敲的一个字母必须是连击（konggge 的 gg），随便多个字母不算 ——
+     *     不设这条，`yidou` 会被解释成「也都」（取声母 y + 都，多出来的 i 丢掉）。
+     *
+     * 同时钉住另一面：**用户教过一次之后，它压过默认排序**（那是"模型真的学到了
+     * 用户会这样输入"，也是容错猜不准时唯一的补救办法）。
+     */
+    @Test
+    public void 容错只认真的可能打错的那一下() throws IOException {
+        ImeEngine engine = newEngine();
+
+        // 少打一个字母：kongge 打成了 konge
+        assertTrue("konge 少了个 g，该能出「空格」：" + engine.candidates("konge", 60).subList(0, 8),
+                contains(engine.candidates("konge", 60), "空格"));
+        // 打错旁边那个键：kongge 的 g 按成了 h
+        assertTrue("konhge 该能出「空格」",
+                contains(engine.candidates("konhge", 60), "空格"));
+
+        // 打错了一个不挨着的键：不该把同长度的音节全收进来
+        List<ImeEngine.Candidate> luoxia = engine.candidates("luoxia", 60);
+        for (String junk : new String[]{"坐下", "脱下", "所辖"}) {
+            assertFalse(junk + " 是把 luo 读成了别的音节，不该出现在 luoxia 的候选里："
+                            + luoxia.subList(0, 8),
+                    luoxia.contains(junk));
+        }
+
+        // 用户选了一次「空格」，此后它就是这个词的第一名
+        engine.commit("konge", "空格");
+        List<ImeEngine.Candidate> again = engine.candidates("konge", 60);
+        assertEquals("用户教过之后该排第一：" + again, "空格", again.get(0).word);
+    }
+
+    /**
      * 组合是兜底，不能把真正的词挤下去。
      *
      * 拼接的分数就是把各部分的词频加起来再扣罚分，很容易盖过真词 ——
@@ -1519,6 +1559,9 @@ public class ImeEngineTest {
                 {"yi", "一", "以"},
                 {"dou", "都", "抖"},
                 {"yidou", "一抖", "一都"},
+                {"konge", "空格", "空个", "空额"},
+                {"yinhan", "银行"},
+                {"xian", "西安", "先"},
                 {"yidouyidou", "一抖一抖", "一都一都"},
                 {"yifu", "衣服", "一副"},
                 {"nihao", "你好"},
@@ -1538,9 +1581,10 @@ public class ImeEngineTest {
             }
             for (int i = 0; i < list.size(); i++) {
                 ImeEngine.Candidate c = list.get(i);
-                sb.append(String.format("  %3d. %-12s %-18s score=%7.3f %s%s%n", i + 1,
+                sb.append(String.format("  %3d. %-12s %-18s score=%7.3f %s%s%s%n", i + 1,
                         c.word, c.pinyin, c.score,
-                        c.complete ? "完整" : "半截", c.fuzzy ? " 容错" : ""));
+                        c.complete ? "完整" : "半截", c.fuzzy ? " 容错" : "",
+                        c.composed ? " 组合" : ""));
             }
             sb.append('\n');
         }

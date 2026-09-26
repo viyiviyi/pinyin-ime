@@ -65,16 +65,30 @@ public final class ImeEngine {
          * 界面可以据此把它和真词区分开；排序上它也单独占一档，排在真词后面。
          */
         public final boolean composed;
+        /**
+         * 用户**教过**这个输入串就是这个词（同一个输入串下他选过它，或者在这个
+         * 上下文里纠正成过它）。
+         *
+         * 这一档排在所有默认规则之前：默认排序必须先是"正常人打正常拼音"的结果，
+         * 只有用户真教过之后，才允许他的习惯覆盖默认。见 {@code ranked.sort}。
+         */
+        public final boolean learnt;
 
         Candidate(String word, String pinyin, float score,
                   boolean fromCorrection, boolean appPreferred, boolean complete,
                   boolean fuzzy, int consumed) {
-            this(word, pinyin, score, fromCorrection, appPreferred, complete, fuzzy, consumed, false);
+            this(word, pinyin, score, fromCorrection, appPreferred, complete, fuzzy, consumed, false, false);
         }
 
         Candidate(String word, String pinyin, float score,
                   boolean fromCorrection, boolean appPreferred, boolean complete,
                   boolean fuzzy, int consumed, boolean composed) {
+            this(word, pinyin, score, fromCorrection, appPreferred, complete, fuzzy, consumed, composed, false);
+        }
+
+        Candidate(String word, String pinyin, float score,
+                  boolean fromCorrection, boolean appPreferred, boolean complete,
+                  boolean fuzzy, int consumed, boolean composed, boolean learnt) {
             this.word = word;
             this.pinyin = pinyin;
             this.score = score;
@@ -84,6 +98,7 @@ public final class ImeEngine {
             this.fuzzy = fuzzy;
             this.consumed = consumed;
             this.composed = composed;
+            this.learnt = learnt;
         }
 
         @Override
@@ -676,37 +691,40 @@ public final class ImeEngine {
                     + (float) Math.log(match.quality);
             scored.add(new Candidate(match.word, match.pinyin, total,
                     corrBoost > 0f, appBoost > 0.5f, match.complete, match.fuzzy,
-                    match.consumed, match.composed));
+                    match.consumed, match.composed, corrBoost > 0f || fixBoost > 0f));
         }
 
         scored.sort((a, b) -> {
-            // 分五层，可信度从上到下依次降低：
-            //   1. 拼音已经打完 + 精确匹配（打 nihao 出「你好」）
-            //   2. 拼音已经打完 + 靠容错猜的（打 konge 出「空格」）
-            //   3. 拼音已经打完 + 但这个词是**拼**出来的（打 luoxia 出「落霞」）
-            //   4. 拼音还没打完 + 精确匹配（同一次输入里的「你」）
-            //   5. 拼音还没打完 + 靠容错猜的
+            // 分层，从上到下依次降低可信度：
             //
-            // 先看打没打完，再看是不是猜的 —— 这个顺序不能反。
-            // 反过来的话，打 yinhan（少个 g）时，半截的「因」会压过猜出来的
-            // 「银行」，而后者才是用户要的：它把整串输入都消化了。
+            //   1. 用户教过的（同一个输入串下他选过、或在这个上下文里纠正成过）
+            //   2. 拼音已经打完（打 nihao 时的「你好」）
+            //   3. 拼音还没打完（同一次输入里的「你」），逐字选要靠它们
             //
-            // 组内再看精确压容错：猜出来的东西不该盖过确定的匹配。少了这条，
-            // 打 a 的时候「法」（fa 少打了个 f）会靠高词频把「啊」挤到几十名开外。
-            // 容错结果本身照旧保留，只是排在后面，往下滑还能找到。
-            //
-            // 组合单独拎出来放在容错之后：它也是"打完了"，但词典里根本没这个词，
-            // 只是几段拼起来恰好凑满。让拼出来的东西和真词平起平坐，打 luoxia 时
-            // 「咯下」「路下」会盖过「落下」—— 实测就是这么把十几个测试打挂的。
-            // 组合单独拎出来，排在"真词"（精确的和容错的）之后：它也是"打完了"，
-            // 但词典里根本没这个词，只是几段拼起来恰好凑满。让拼出来的东西和真词
-            // 平起平坐，打 konge 时「空哦」「空阿」会盖过容错救回来的「空格」，
-            // 打 luoxia 时「咯下」「路下」会盖过「落下」—— 实测就是这么把十几个
-            // 测试打挂的。注意这一条必须排在 fuzzy 之前判断：组合的 fuzzy 是 false，
-            // 按 fuzzy 先比的话它会跑到容错候选前面去。
+            // 层内先比"读法对不对"，再比"是真词还是拼出来的"，最后才比分数。
+            if (a.learnt != b.learnt) {
+                return a.learnt ? -1 : 1;
+            }
             if (a.complete != b.complete) {
                 return a.complete ? -1 : 1;
             }
+            // **层内的先后有两股力在拉扯，这里的选择是明确的：真词 > 拼出来的词，
+            // 然后才是"读法精确 > 读法靠猜"。**
+            //
+            // 用户的诉求是"读法正确的应该排前面，而不是把无关内容塞插到前面来"。
+            // 但"无关内容"的真正来源是容错规则没有边界（见 PinyinTrie 的说明：
+            // 任意差一个字母都算打错、任意多一个字母都算多敲），那才是要修的地方，
+            // 已经收窄成"只认真的挨着的键""只认连击"。
+            //
+            // 剩下的那股力是：**用户把拼音打错时，靠猜救回来的真词要不要排在
+            // 字面读法前面？** 「空格」（kong'e 少个 g）、「银行」（yin'han 少个 g）
+            // 就属于这一类，它们的字面读法是一串拼出来的词（kong'e →「空哦」
+            // 「空额」…）。这里是"先当个正常可用的输入法"：**真词优先**，猜出来的
+            // 真词排在字面拼出来的词前面，否则打 konge 时前几十个位置全是
+            // 「空哦」「空阿」这种拼出来的东西，「空格」要翻很久才看得到。
+            //
+            // 字面读法里那些真正的真词（比如 kong'e 的「空额」）不受影响，它们在
+            // 上面那一档里，本来就排在这些拼出来的词前面。
             int byComposed = Boolean.compare(a.composed, b.composed);
             if (byComposed != 0) {
                 return byComposed;
