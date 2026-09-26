@@ -3,6 +3,7 @@ package com.dsh.pinyinime;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
@@ -374,11 +375,25 @@ public class KeyboardView extends View {
 
     private final Paint keyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    /** 铺底色用。悬浮键盘时底色是圆角的，得走 Path 不能用 drawColor。 */
+    private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final List<Key> keys = new ArrayList<>();
 
     private ImeTheme theme = ImeTheme.of(ImeTheme.LIGHT);
     /** 键盘高度的缩放系数，由设置里的滑块给。 */
     private float heightScale = 1f;
+    /**
+     * 键盘最多占多高（像素），0 表示不限。
+     *
+     * 横屏要它：行高是按**宽度**推的（`width / 10 * 1.4`），横屏宽度是竖屏的两倍多，
+     * 四行排下来直接把整屏占满 —— 上面那个输入框就看不见了。上层按"半屏"给一个
+     * 上限，这里照着压住。
+     */
+    private int maxHeightPx;
+    /** 拆到两边：一行从中间切开，左半靠左、右半靠右（横屏的左右手方案）。 */
+    private boolean split;
+    /** 下边两个角的圆角半径（dp）。悬浮键盘时用，0 表示直角。 */
+    private int bottomRadiusDp;
 
     private Listener listener;
     private boolean shifted;
@@ -482,6 +497,44 @@ public class KeyboardView extends View {
         return heightScale;
     }
 
+    /** 横屏时压住键盘总高（像素）；0 表示不限制。 */
+    public void setMaxHeightPx(int px) {
+        if (maxHeightPx == px) {
+            return;
+        }
+        maxHeightPx = px;
+        requestLayout();
+        invalidate();
+    }
+
+    /**
+     * 拆到两边。
+     *
+     * 只作用于字母页这几页（网格页是另一套布局算法，见 {@link #layoutGrid}）：
+     * 数字和符号那几页是"一列 tab + 一片格子"，本来就不需要左右手分区。
+     */
+    public void setSplit(boolean split) {
+        if (this.split == split) {
+            return;
+        }
+        this.split = split;
+        requestLayout();
+        invalidate();
+    }
+
+    public boolean isSplit() {
+        return split;
+    }
+
+    /** 下边两个角做成圆角（dp），悬浮键盘用；0 恢复直角。 */
+    public void setBottomRadiusDp(int radiusDp) {
+        if (bottomRadiusDp == radiusDp) {
+            return;
+        }
+        bottomRadiusDp = radiusDp;
+        invalidate();
+    }
+
     public boolean isShifted() {
         return shifted;
     }
@@ -507,10 +560,13 @@ public class KeyboardView extends View {
         }
         // 十列排下来每个键大约这么宽，行高取它的 1.4 倍，手指点得中
         rowHeight = width / 10f * 1.4f * heightScale;
-        keyGap = rowHeight * 0.09f;
-        swipeThreshold = rowHeight * 0.35f;
         // 网格页和别的页一样四行
         int rows = page == PAGE_GRID ? GRID_CONTENT_ROWS : activeLayout.length;
+        if (maxHeightPx > 0 && rowHeight * rows > maxHeightPx) {
+            rowHeight = maxHeightPx / (float) rows;
+        }
+        keyGap = rowHeight * 0.09f;
+        swipeThreshold = rowHeight * 0.35f;
         int height = Math.round(rowHeight * rows);
         setMeasuredDimension(width, height);
         layoutKeys(width, height);
@@ -545,22 +601,81 @@ public class KeyboardView extends View {
             if (r > 0 && r == activeLayout.length - 1) {
                 row = bottomRowSpecs(row, activeLayout[r - 1], width);
             }
-            float totalWeight = 0f;
-            for (KeySpec spec : row) {
-                totalWeight += spec.weight;
-            }
-            // 行宽留出左右边距，行内按键按权重分
-            float usable = width - keyGap * (row.length + 1);
-            float x = keyGap;
             float top = r * rowHeight + keyGap;
             float bottom = (r + 1) * rowHeight - keyGap;
-            for (KeySpec spec : row) {
-                float w = usable * (spec.weight / totalWeight);
-                Key key = new Key(spec, AREA_MAIN);
-                key.bounds.set(x, top, x + w, bottom);
-                keys.add(key);
-                x += w + keyGap;
+            layoutRow(row, top, bottom, width, r == activeLayout.length - 1);
+        }
+    }
+
+    /**
+     * 摆一行键。
+     *
+     * 铺满时按键的权重横向分完整宽度；拆到两边时从中间切开，左半靠左、右半靠右，
+     * 中间留一道缝。
+     *
+     * 拆开的道理是**大拇指的行程**：横屏时屏幕有一千多像素宽，手指从边上够不到
+     * 正中那一片（"t/y" 那一带）。拆开之后每一边各占半屏、各自贴着自己那边的
+     * 屏幕边，拇指正好落上去 —— 中间那道缝就是两只手都够不着的那条。
+     */
+    private void layoutRow(KeySpec[] row, float top, float bottom, int width,
+                           boolean bottomRow) {
+        if (!split) {
+            layoutGroup(row, 0, row.length, 0f, width, top, bottom);
+            return;
+        }
+        // 按权重切还是按个数切：字母排的键宽窄不一样（`a` `l` `⌫` 是加宽的），
+        // 按权重切两半才一样宽；底排正相反 —— 回车把剩下的宽度全吃了，
+        // 按权重切会把空格划到左边、回车划到右边还剩一堆零碎，按个数切才对得上
+        // "左手管一半、右手管一半"。
+        int cut = bottomRow ? (row.length + 1) / 2 : splitPoint(row);
+        // 中间那道缝取屏宽的一小截。这不是"顺手留的间距"，是**够不着的那条带**：
+        // 太窄（只是键缝的三倍）两个半边会贴到中间，拆分就白拆了。
+        float gap = Math.max(keyGap * 3f, width * SPLIT_GAP_RATIO);
+        float halfWidth = (width - gap) / 2f;
+        layoutGroup(row, 0, cut, 0f, halfWidth, top, bottom);
+        layoutGroup(row, cut, row.length, halfWidth + gap, halfWidth, top, bottom);
+    }
+
+    /** 中间那条"够不着的带"占屏宽的比例。 */
+    private static final float SPLIT_GAP_RATIO = 0.08f;
+
+    /**
+     * 一行从第几个键切开：按累计权重找到"一半"落在哪儿。
+     *
+     * 按权重而不是按键数切，是因为有的键是加宽的（`a` `l` `⌫`），按键数切会让
+     * 两半的宽度差一截。
+     */
+    private static int splitPoint(KeySpec[] row) {
+        float total = 0f;
+        for (KeySpec spec : row) {
+            total += spec.weight;
+        }
+        float half = total / 2f;
+        float acc = 0f;
+        for (int i = 0; i < row.length - 1; i++) {
+            acc += row[i].weight;
+            if (acc >= half) {
+                return i + 1;
             }
+        }
+        return row.length / 2;
+    }
+
+    /** 把 row 的 [from, to) 摆进 [left, left+groupWidth)。 */
+    private void layoutGroup(KeySpec[] row, int from, int to, float left, float groupWidth,
+                            float top, float bottom) {
+        float totalWeight = 0f;
+        for (int i = from; i < to; i++) {
+            totalWeight += row[i].weight;
+        }
+        float usable = groupWidth - keyGap * ((to - from) + 1);
+        float x = left + keyGap;
+        for (int i = from; i < to; i++) {
+            float w = usable * (row[i].weight / totalWeight);
+            Key key = new Key(row[i], AREA_MAIN);
+            key.bounds.set(x, top, x + w, bottom);
+            keys.add(key);
+            x += w + keyGap;
         }
     }
 
@@ -849,7 +964,17 @@ public class KeyboardView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        canvas.drawColor(theme.keyboardBackground);
+        if (bottomRadiusDp > 0) {
+            // 悬浮键盘的下半角是圆的。drawColor 会铺满整个矩形，圆角就没了
+            float r = bottomRadiusDp * getResources().getDisplayMetrics().density;
+            Path bg = new Path();
+            bg.addRoundRect(new RectF(0, 0, getWidth(), getHeight()),
+                    new float[]{0, 0, 0, 0, r, r, r, r}, Path.Direction.CW);
+            bgPaint.setColor(theme.keyboardBackground);
+            canvas.drawPath(bg, bgPaint);
+        } else {
+            canvas.drawColor(theme.keyboardBackground);
+        }
         textPaint.setColor(theme.keyText);
         float radius = keyGap * 1.6f;
         float baseTextSize = rowHeight * 0.42f;
@@ -1537,6 +1662,11 @@ public class KeyboardView extends View {
     /** 一行按键的高（含上下留的缝更宽），测试拿来反推行高。 */
     float rowHeightForTest() {
         return rowHeight;
+    }
+
+    /** 键盘的总高上限，0 表示不限。 */
+    int maxHeightForTest() {
+        return maxHeightPx;
     }
 
     /** 某个键**画出来的**矩形。测试拿它算"缝在哪" —— 判定区比它大一圈。 */

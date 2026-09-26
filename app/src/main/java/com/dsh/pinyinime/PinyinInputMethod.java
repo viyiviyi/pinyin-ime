@@ -5,6 +5,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.inputmethodservice.InputMethodService;
@@ -13,6 +14,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.Log;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -111,6 +113,27 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final String KEY_DARK = "dark";
     private static final String KEY_KEYBOARD_HEIGHT = "keyboardHeight";
     private static final String KEY_SUGGEST = "suggest";
+    /**
+     * 横屏方案一：半屏（默认）还是全屏。
+     *
+     * 全屏走的是系统的 fullscreen 模式：IME 窗口铺满整屏，上半是系统的提取输入框、
+     * 下半是键盘。半屏就是平常那样，键盘占下面一截，上面的输入框照常看得见。
+     */
+    private static final String KEY_LANDSCAPE_FULLSCREEN = "landscapeFullscreen";
+    /** 横屏方案二：键盘铺满整个宽度，还是拆到左右两边（左右拇指各管一半）。 */
+    private static final String KEY_LANDSCAPE_SPLIT = "landscapeSplit";
+    /** 横屏方案三：悬浮键盘。键盘收成一块圆角面板浮在应用上面，不带底部那条修饰键。 */
+    private static final String KEY_LANDSCAPE_FLOAT = "landscapeFloat";
+
+    /**
+     * 悬浮键盘四周那层底色。
+     *
+     * 输入法窗口永远是贴在屏幕底部的（系统的窗口类型就是这样），做不出"拖到任意
+     * 位置"的自由窗口 —— 那要 SYSTEM_ALERT_WINDOW 悬浮窗权限。所以"悬浮"是**观感**
+     * 上做出来的：整块界面缩进一圈、四周铺一层暗色，键盘本身带圆角，看上去就是
+     * 一块浮在应用上面的面板。
+     */
+    private static final int FLOAT_SCRIM = 0x73000000;
 
     /** 键盘区当前摆的是哪一块。 */
     private static final int PANEL_KEYBOARD = 0;
@@ -168,6 +191,20 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     private int activePanel = PANEL_KEYBOARD;
 
+    /**
+     * 现在是不是横屏。横屏那三种方案、拆不拆、悬浮按钮都看它。
+     *
+     * 在 onCreate 里读一次，之后靠 onConfigurationChanged 更新 —— 每个触摸事件里
+     * 都去问 Configuration 是白花钱。
+     */
+    private boolean landscape;
+    /** 横屏方案一：全屏（上半输入框、下半键盘）。默认半屏。 */
+    private boolean landscapeFullscreen;
+    /** 横屏方案二：键盘拆到左右两边。默认铺满。 */
+    private boolean landscapeSplit;
+    /** 横屏方案三：悬浮键盘。默认不悬浮。 */
+    private boolean landscapeFloat;
+
     /** 三个粘滞修饰键。点亮之后按下一个字母，发出去的是组合键。 */
     private boolean ctrlSticky;
     private boolean altSticky;
@@ -217,7 +254,33 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 prefs.getFloat(KEY_KEYBOARD_HEIGHT,
                         KeyboardMetrics.scaleForStep(KeyboardMetrics.DEFAULT_STEP)));
         suggestEnabled = prefs.getBoolean(KEY_SUGGEST, true);
+        landscapeFullscreen = prefs.getBoolean(KEY_LANDSCAPE_FULLSCREEN, false);
+        landscapeSplit = prefs.getBoolean(KEY_LANDSCAPE_SPLIT, false);
+        landscapeFloat = prefs.getBoolean(KEY_LANDSCAPE_FLOAT, false);
+        landscape = isLandscapeNow();
         loadEngineAsync();
+    }
+
+    /**
+     * 系统在横竖屏切换时叫这里。
+     *
+     * 输入法窗口不会因为转屏被重建（服务一直活着），所以横屏那套东西必须自己在这里
+     * 重新算：高度上限、拆不拆、悬浮、还有工具栏上那个只在横屏出现的悬浮按钮。
+     */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean now = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        if (now == landscape) {
+            return;
+        }
+        landscape = now;
+        applyLandscapeMode();
+    }
+
+    private boolean isLandscapeNow() {
+        return getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
     }
 
     @Override
@@ -330,6 +393,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
 
         applyTheme();
+        // 横屏那三种方案（高度上限、拆不拆、悬浮、悬浮按钮）在这里统一落一次
+        applyLandscapeMode();
         refreshStatus();
         refreshCandidates();
         return rootView;
@@ -366,8 +431,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     @Override
     public boolean onEvaluateFullscreenMode() {
-        // 全屏模式会把候选栏顶掉，这里不需要
-        return false;
+        // 全屏（上半输入框、下半键盘）是横屏的一个可选方案，在设置里切换。
+        // 竖屏一律不要：竖屏本来就够高，全屏只会把候选栏顶掉。
+        return landscape && landscapeFullscreen;
     }
 
     /**
@@ -819,6 +885,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         toolBar.setGravity(Gravity.CENTER_VERTICAL);
         addToolButton(iconToolButton(ImeIcons.GEAR, "设置",
                 v -> showPanel(PANEL_SETTINGS)));
+        // 悬浮键盘的开关紧挨着设置。**只有横屏有它** —— 竖屏的输入法窗口本来就只有
+        // 小半屏，缩进一圈变成"悬浮"没有意义，反而更难点。
+        if (landscape) {
+            addToolButton(floatToolButton());
+        }
         addToolButton(iconToolButton(ImeIcons.CURSOR, "光标",
                 v -> showPanel(PANEL_CURSOR)));
         addToolButton(toolButton("←", v -> moveCursor(-1)));
@@ -875,6 +946,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setContentDescription(name);
         view.setScaleType(ImageView.ScaleType.CENTER);
         view.setOnClickListener(onClick);
+        return view;
+    }
+
+    /**
+     * 悬浮键盘的开关按钮。
+     *
+     * 开着的时候图标用强调色 —— 这一排六个按钮都是灰的，只有它能一眼看出
+     * 当前处在哪种方案下。
+     */
+    private View floatToolButton() {
+        ImageView view = new ImageView(this);
+        view.setImageDrawable(ImeIcons.of(ImeIcons.FLOAT,
+                landscapeFloat ? theme.accent : theme.barSubText, dp(21)));
+        view.setContentDescription(landscapeFloat ? "取消悬浮键盘" : "悬浮键盘");
+        view.setScaleType(ImageView.ScaleType.CENTER);
+        view.setOnClickListener(v -> toggleLandscapeFloat());
         return view;
     }
 
@@ -971,6 +1058,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             buildToolButtons(true);
         }
         refreshModifiers();
+        // 悬浮那套外观是叠在主题色上面的（面板圆角 + 四周那层暗色），
+        // 换主题之后得重新铺一遍
+        applyFloatChrome();
         // 面板里的按钮颜色是在构建时定死的，换主题得整块重建
         if (activePanel != PANEL_KEYBOARD) {
             showPanel(activePanel);
@@ -982,6 +1072,128 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (keyboard != null) {
             keyboard.setHeightScale(keyboardHeight);
         }
+    }
+
+    // ------------------------------------------------------- 横屏三种方案 ----
+
+    /**
+     * 把横屏那三种方案落到界面上。
+     *
+     *   方案一 半屏 / 全屏   —— 全屏是系统的 fullscreen 模式（上半是系统的提取输入框），
+     *                          这里只负责让框架重新评估一次；半屏则要给键盘一个高度
+     *                          上限，否则按宽度推出来的行高会把整屏占满。
+     *   方案二 铺满 / 拆两边 —— 交给 KeyboardView.setSplit。
+     *   方案三 悬浮          —— 整块界面缩进一圈 + 铺一层暗色，键盘带圆角，看着是
+     *                          浮在应用上的一块面板；底部那条修饰键（Ctrl/Alt/Shift/
+     *                          剪贴板）整个不出现。
+     *
+     * 竖屏时这三样全部复位（横屏的方案不该影响竖屏），悬浮按钮也不出现在工具栏上。
+     */
+    private void applyLandscapeMode() {
+        if (keyboard != null) {
+            keyboard.setMaxHeightPx(landscape ? landscapeKeyboardMaxHeight() : 0);
+            keyboard.setSplit(landscape && landscapeSplit);
+        }
+        if (modifierBar != null) {
+            modifierBar.setVisibility(landscape && landscapeFloat ? View.GONE : View.VISIBLE);
+        }
+        applyFloatChrome();
+        // 悬浮按钮只在横屏出现，得强制重建这一排
+        buildToolButtons(true);
+        // 全屏/半屏变了要让框架重新评估，不然用户得切出去再回来才生效
+        updateFullscreenMode();
+    }
+
+    /**
+     * 横屏时键盘最多占多高。
+     *
+     * "半屏"不是拿屏高除以二那么简单：上面还有候选栏、下面还有那条修饰键，
+     * 它们也算在这半屏里的。所以先扣掉那两条，剩下的才是键盘的额度。
+     *
+     * 下限 dp(150) 是兜底：极端比例的屏（比如矮胖的平板横屏）算出来会让四行键
+     * 矮到按不准，宁可稍微超过半屏也不能让人点不着。
+     */
+    private int landscapeKeyboardMaxHeight() {
+        DisplayMetrics metrics = getResources().getDisplayMetrics();
+        // 横屏时屏幕的"高"是短边
+        int screenHeight = Math.min(metrics.widthPixels, metrics.heightPixels);
+        int panel = Math.round(screenHeight * LANDSCAPE_PANEL_RATIO) - dp(BARS_HEIGHT_DP);
+        return Math.max(dp(150), panel);
+    }
+
+    /** 横屏时整块输入面板占屏高的比例（"半屏"这个方案的由来）。 */
+    private static final float LANDSCAPE_PANEL_RATIO = 0.55f;
+    /** 候选栏那一条 + 底部修饰键条大约占掉多少 dp。 */
+    private static final int BARS_HEIGHT_DP = 86;
+
+    /**
+     * 悬浮键盘的外观。
+     *
+     * 上面说过：输入法窗口是系统钉在屏幕底部的，"悬浮"只能在观感上做 —— 四周缩进
+     * 一圈、铺一层暗色，键盘和候选栏合成一块带圆角的面板，看着就是浮在应用上面。
+     */
+    private void applyFloatChrome() {
+        if (rootView == null) {
+            return;
+        }
+        boolean floating = landscape && landscapeFloat;
+        if (floating) {
+            rootView.setBackgroundColor(FLOAT_SCRIM);
+            rootView.setPadding(dp(16), dp(10), dp(16), dp(10));
+        } else {
+            rootView.setBackgroundColor(theme.barBackground);
+            rootView.setPadding(0, 0, 0, 0);
+        }
+        if (topBar != null) {
+            if (floating) {
+                topBar.setBackground(roundedPanel(theme.barBackground, 14, 0));
+            } else {
+                topBar.setBackgroundColor(theme.barBackground);
+            }
+        }
+        if (candidateScroll != null) {
+            candidateScroll.setBackgroundColor(floating ? 0 : theme.barBackground);
+        }
+        if (keyboard != null) {
+            // 键盘自己铺底色（KeyboardView.onDraw 里那一层），所以圆角也得画在它身上
+            keyboard.setBottomRadiusDp(floating ? 14 : 0);
+        }
+    }
+
+    /** 只有上半圆角或只有下半圆角的面板底色。 */
+    private GradientDrawable roundedPanel(int color, int topRadiusDp, int bottomRadiusDp) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        float top = dp(topRadiusDp);
+        float bottom = dp(bottomRadiusDp);
+        bg.setCornerRadii(new float[]{top, top, top, top, bottom, bottom, bottom, bottom});
+        return bg;
+    }
+
+    private void setLandscapeFullscreen(boolean fullscreen) {
+        if (landscapeFullscreen == fullscreen) {
+            return;
+        }
+        landscapeFullscreen = fullscreen;
+        prefs().edit().putBoolean(KEY_LANDSCAPE_FULLSCREEN, fullscreen).apply();
+        applyLandscapeMode();
+        showPanel(PANEL_SETTINGS);   // 重建面板，让选中的那一项高亮跟上
+    }
+
+    private void setLandscapeSplit(boolean split) {
+        if (landscapeSplit == split) {
+            return;
+        }
+        landscapeSplit = split;
+        prefs().edit().putBoolean(KEY_LANDSCAPE_SPLIT, split).apply();
+        applyLandscapeMode();
+        showPanel(PANEL_SETTINGS);
+    }
+
+    private void toggleLandscapeFloat() {
+        landscapeFloat = !landscapeFloat;
+        prefs().edit().putBoolean(KEY_LANDSCAPE_FLOAT, landscapeFloat).apply();
+        applyLandscapeMode();
     }
 
     // ---------------------------------------------------------- 设置面板 ----
@@ -1056,6 +1268,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         ticks.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(16)));
         panel.addView(ticks);
+
+        panel.addView(panelLabel("横屏键盘"));
+        panel.addView(panelChoiceRow(
+                panelChoice("半屏", !landscapeFullscreen,
+                        v -> setLandscapeFullscreen(false)),
+                panelChoice("全屏", landscapeFullscreen,
+                        v -> setLandscapeFullscreen(true))));
+        panel.addView(panelChoiceRow(
+                panelChoice("铺满", !landscapeSplit, v -> setLandscapeSplit(false)),
+                panelChoice("拆两边", landscapeSplit, v -> setLandscapeSplit(true))));
 
         panel.addView(panelLabel("主题颜色"));
         LinearLayout themeRow = new LinearLayout(this);
@@ -1326,8 +1548,23 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return view;
     }
 
-    /** 主题选择那种左右并排的按钮，选中的那个高亮。 */
-    private TextView panelChoice(String label, boolean selected, View.OnClickListener onClick) {
+    /**
+     * 把两三个并排的选项摆成一行。
+     *
+     * 高度必须在这里定死（横排里子 View 用的是 MATCH_PARENT 高度，见 addWithWeight）。
+     */
+    private View panelChoiceRow(View... choices) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (View choice : choices) {
+            addWithWeight(row, choice, 1f);
+        }
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+        return row;
+    }
+
+    /** 主题选择那种左右并排的按钮，选中的那个高亮。 */    private TextView panelChoice(String label, boolean selected, View.OnClickListener onClick) {
         TextView view = panelKey(label, onClick);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(selected ? theme.accent : theme.panelKey);
@@ -1909,6 +2146,41 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 自绘的键盘本体。 */
     KeyboardView keyboardForTest() {
         return keyboard;
+    }
+
+    /** 整个输入面板的最外层容器。 */
+    View rootViewForTest() {
+        return rootView;
+    }
+
+    /** 底部那条修饰键（Ctrl/Alt/Shift/剪贴板）。 */
+    View modifierBarForTest() {
+        return modifierBar;
+    }
+
+    /** 现在算不算横屏。 */
+    boolean landscapeForTest() {
+        return landscape;
+    }
+
+    /** 悬浮键盘开着没有。 */
+    boolean landscapeFloatForTest() {
+        return landscapeFloat;
+    }
+
+    /** 相当于用户点了工具栏上那个悬浮按钮。 */
+    void toggleFloatForTest() {
+        toggleLandscapeFloat();
+    }
+
+    /** 相当于用户在设置里选"半屏/全屏"。 */
+    void setFullscreenForTest(boolean fullscreen) {
+        setLandscapeFullscreen(fullscreen);
+    }
+
+    /** 相当于用户在设置里选"铺满/拆两边"。 */
+    void setSplitForTest(boolean split) {
+        setLandscapeSplit(split);
     }
 
     /** 联想词区（可以横向滑的那块）。 */

@@ -2147,4 +2147,175 @@ public class PinyinImeAndroidTest {
             events.add("swipe:" + text);
         }
     }
+
+    // ------------------------------------------------------ 横屏的三套方案 ----
+
+    /**
+     * 方案一：默认半屏 —— 横屏时键盘高度要有个上限。
+     *
+     * 不压的话行高是按**宽度**推出来的（`width / 10 * 1.4`），而横屏宽度是竖屏的
+     * 两倍多，四行排下来直接把整屏占满，上面那个输入框就看不见了。上限的口径是
+     * "整块面板（候选栏 + 键盘 + 底部修饰键条）大约占屏高一半"。
+     */
+    @Test
+    @Config(qualifiers = "land")
+    public void 横屏默认半屏且键盘高度有上限() throws Exception {
+        PinyinInputMethod service = startService();
+        KeyboardView keyboard = service.keyboardForTest();
+        assertTrue("横屏时该给键盘一个高度上限，实际 " + keyboard.maxHeightForTest(),
+                keyboard.maxHeightForTest() > 0);
+
+        keyboard.measure(View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.AT_MOST));
+        assertTrue("四行压完不能超过上限：" + keyboard.getMeasuredHeight()
+                        + " > " + keyboard.maxHeightForTest(),
+                keyboard.getMeasuredHeight() <= keyboard.maxHeightForTest());
+
+        // 前提：不加限制的话，这个宽度下四行确实会超过 1000
+        KeyboardView free = new KeyboardView(app());
+        free.measure(View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        assertTrue("前提：不加限制时四行会超过 1000，实际 " + free.getMeasuredHeight(),
+                free.getMeasuredHeight() > 1000);
+    }
+
+    @Test
+    public void 竖屏不限键盘高度() throws Exception {
+        PinyinInputMethod service = startService();
+        assertEquals("竖屏照旧按宽度推行高", 0,
+                service.keyboardForTest().maxHeightForTest());
+    }
+
+    /**
+     * 方案一的分支：全屏（上半输入框、下半键盘）走系统的 fullscreen 模式，
+     * 在设置里切换，而且**只有横屏**才有意义 —— 竖屏本来就够高，全屏只会把
+     * 候选栏顶掉。
+     */
+    @Test
+    @Config(qualifiers = "land")
+    public void 横屏可以在设置里切半屏和全屏() throws Exception {
+        PinyinInputMethod service = startService();
+        assertFalse("默认半屏", service.onEvaluateFullscreenMode());
+
+        service.setFullscreenForTest(true);
+        assertTrue("选了全屏就该走系统的全屏模式", service.onEvaluateFullscreenMode());
+
+        service.setFullscreenForTest(false);
+        assertFalse(service.onEvaluateFullscreenMode());
+    }
+
+    @Test
+    public void 竖屏不进全屏模式() throws Exception {
+        PinyinInputMethod service = startService();
+        service.setFullscreenForTest(true);
+        assertFalse("竖屏选了全屏也不进，全屏是横屏的方案",
+                service.onEvaluateFullscreenMode());
+    }
+
+    /** 方案二：铺满还是拆两边，也在设置里切换，竖屏不拆。 */
+    @Test
+    @Config(qualifiers = "land")
+    public void 横屏可以在设置里选铺满或拆两边() throws Exception {
+        PinyinInputMethod service = startService();
+        assertFalse("默认铺满", service.keyboardForTest().isSplit());
+
+        service.setSplitForTest(true);
+        assertTrue(service.keyboardForTest().isSplit());
+
+        service.setSplitForTest(false);
+        assertFalse(service.keyboardForTest().isSplit());
+    }
+
+    @Test
+    public void 竖屏不拆键盘() throws Exception {
+        PinyinInputMethod service = startService();
+        service.setSplitForTest(true);
+        assertFalse("竖屏不拆", service.keyboardForTest().isSplit());
+    }
+
+    /**
+     * 拆到两边时，一行从中间切开：左半靠左、右半靠右，中间空出一道缝。
+     *
+     * 拆开的理由是**大拇指的行程**：横屏一千多像素宽，手指够不到屏幕正中那一片。
+     */
+    @Test
+    public void 拆两边的键各靠一边() {
+        KeyboardView split = new KeyboardView(app());
+        split.setSplit(true);
+        split.measure(View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+
+        RectF q = split.boundsForTest("q");
+        RectF t = split.boundsForTest("t");
+        RectF y = split.boundsForTest("y");
+        RectF p = split.boundsForTest("p");
+        assertNotNull("找不到 q", q);
+        assertNotNull("找不到 t", t);
+        assertNotNull("找不到 y", y);
+        assertNotNull("找不到 p", p);
+        assertTrue("q 该在左半屏：" + q, q.right < 500);
+        assertTrue("t 是左半最后一个键，也该在左半：" + t, t.right < 500);
+        assertTrue("y 是右半第一个键，该在右半：" + y, y.left >= 500);
+        assertTrue("p 该贴到最右边：" + p, p.right > 950);
+        float splitGap = y.left - t.right;
+
+        KeyboardView full = new KeyboardView(app());
+        full.measure(View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        float fullGap = full.boundsForTest("y").left - full.boundsForTest("t").right;
+
+        assertTrue("拆开之后中间该空出一条够不着的带：拆 " + splitGap + " 对铺满 " + fullGap,
+                splitGap > 60f && splitGap > fullGap + 40f);
+
+        // 底排：左半边该拿到空格，右半边该拿到回车（按个数对半分，不是按权重）
+        assertTrue("空格该在左半边：" + split.boundsForTest("空格"),
+                split.boundsForTest("空格").right < 500);
+        assertTrue("回车该在右半边：" + split.boundsForTest("↵"),
+                split.boundsForTest("↵").left >= 500);
+    }
+
+    /** 方案三：悬浮键盘的开关就在"设置"右边，而且只有横屏才有这个按钮。 */
+    @Test
+    @Config(qualifiers = "land")
+    public void 横屏工具栏多出悬浮按钮() throws Exception {
+        PinyinInputMethod service = startService();
+        assertEquals("这一排该是七个，悬浮按钮紧挨着设置：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("设置", "悬浮键盘", "光标", "←", "→", "Tab", "收起键盘"),
+                service.visibleToolsForTest());
+    }
+
+    @Test
+    public void 竖屏没有悬浮按钮() throws Exception {
+        PinyinInputMethod service = startService();
+        assertEquals("竖屏这一排还是六个：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("设置", "光标", "←", "→", "Tab", "收起键盘"),
+                service.visibleToolsForTest());
+    }
+
+    /** 悬浮键盘：整块面板缩进一圈浮起来，底部那条修饰键（Ctrl/Alt/Shift）整个不出现。 */
+    @Test
+    @Config(qualifiers = "land")
+    public void 悬浮键盘不带底部修饰键条() throws Exception {
+        PinyinInputMethod service = startService();
+        View modifierBar = service.modifierBarForTest();
+        assertEquals(View.VISIBLE, modifierBar.getVisibility());
+
+        service.toggleFloatForTest();
+        assertTrue(service.landscapeFloatForTest());
+        assertEquals("悬浮时底部那条 Ctrl/Alt/Shift 不该出现",
+                View.GONE, modifierBar.getVisibility());
+        assertTrue("悬浮时整块界面要缩进一圈：left="
+                        + service.rootViewForTest().getPaddingLeft(),
+                service.rootViewForTest().getPaddingLeft() > 0);
+        assertTrue("按钮该变成「取消悬浮键盘」：" + service.visibleToolsForTest(),
+                service.visibleToolsForTest().contains("取消悬浮键盘"));
+
+        service.toggleFloatForTest();
+        assertFalse(service.landscapeFloatForTest());
+        assertEquals(View.VISIBLE, modifierBar.getVisibility());
+        assertEquals("取消悬浮之后不留缩进", 0,
+                service.rootViewForTest().getPaddingLeft());
+        assertTrue("按钮该变回「悬浮键盘」：" + service.visibleToolsForTest(),
+                service.visibleToolsForTest().contains("悬浮键盘"));
+    }
 }

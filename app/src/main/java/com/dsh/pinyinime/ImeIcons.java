@@ -35,6 +35,13 @@ public final class ImeIcons {
     public static final int SPACE = 3;
     /** 回到键盘：画的就是个键盘。和"收起键盘"的区别是它没有那个收起的箭头。 */
     public static final int KEYBOARD = 4;
+    /**
+     * 悬浮键盘：一块小面板压在一条底线上。
+     *
+     * 画法就是"窗口浮起来"那个惯例：底线代表屏幕底边，小方框比它大一圈、
+     * 往右上角错开一点，看上去是浮在上面的。
+     */
+    public static final int FLOAT = 5;
 
     private ImeIcons() {
     }
@@ -76,6 +83,9 @@ public final class ImeIcons {
                 break;
             case KEYBOARD:
                 drawKeyboard(canvas, cx, cy, unit, fill, stroke);
+                break;
+            case FLOAT:
+                drawFloat(canvas, cx, cy, unit, stroke);
                 break;
             default:
                 drawHideKeyboard(canvas, cx, cy, unit, fill, stroke);
@@ -145,6 +155,29 @@ public final class ImeIcons {
                 thickness / 2f, thickness / 2f, fill);
         canvas.drawRoundRect(new RectF(cx + halfW - thickness, top, cx + halfW, bottom),
                 thickness / 2f, thickness / 2f, fill);
+    }
+
+    /**
+     * 悬浮键盘：一条底线（屏幕底边）+ 一块浮在它上面的面板。
+     *
+     * 面板里横着一条短线当"候选栏"，让人认出它是个输入法面板而不是个空方框。
+     */
+    private static void drawFloat(Canvas canvas, float cx, float cy, float unit, Paint stroke) {
+        float half = unit * 0.46f;
+        // 底线：屏幕底边
+        canvas.drawLine(cx - half, cy + half * 0.72f, cx + half, cy + half * 0.72f, stroke);
+
+        // 浮起来的面板：比底线窄一圈，整体往上抬
+        float left = cx - half * 0.78f;
+        float right = cx + half * 0.78f;
+        float bottom = cy + half * 0.36f;
+        float top = cy - half * 0.86f;
+        canvas.drawRoundRect(new RectF(left, top, right, bottom),
+                unit * 0.08f, unit * 0.08f, stroke);
+
+        // 里面横一条，代表候选栏
+        canvas.drawLine(left + unit * 0.12f, top + unit * 0.17f,
+                right - unit * 0.12f, top + unit * 0.17f, stroke);
     }
 
     /** 回到键盘：一个键盘轮廓，上面一排键点，下面一条空格键。 */
