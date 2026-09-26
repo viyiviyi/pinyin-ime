@@ -367,13 +367,13 @@ public class ImeEngineTest {
         NeuralRanker reloaded = ModelSerializer.load(
                 new ByteArrayInputStream(out.toByteArray()), engine.vocabulary());
 
-        // 量化会带来误差，但整体量级不该跑偏
+        // float32 原样存，来回一趟应当一个字节都不差
         double original = engine.ranker().weightMagnitude();
         double restored = reloaded.weightMagnitude();
-        assertTrue("权重总量级应当接近：原 " + original + "，还原 " + restored,
-                Math.abs(original - restored) / Math.max(1.0, original) < 0.05);
+        assertEquals("权重总体量级应当精确还原：" + original + " vs " + restored,
+                original, restored, 0.0);
 
-        // 同一组上下文下打分也应该接近
+        // 同一组上下文下打分也应该完全一致
         int[] prev = engine.vocabulary().charsOf("实施");
         NeuralRanker.Context a = engine.ranker().context(prev, 3);
         NeuralRanker.Context b = reloaded.context(prev, 3);
@@ -381,8 +381,7 @@ public class ImeEngineTest {
             int[] target = engine.vocabulary().charsOf(word);
             float sa = engine.ranker().score(a, target);
             float sb = reloaded.score(b, target);
-            assertTrue("「" + word + "」打分差太多：" + sa + " vs " + sb,
-                    Math.abs(sa - sb) < 0.05f * (1f + Math.abs(sa)));
+            assertEquals("「" + word + "」打分应当精确还原：" + sa + " vs " + sb, sa, sb, 0f);
         }
     }
 
@@ -392,9 +391,12 @@ public class ImeEngineTest {
         assertTrue("参数量应该在 0.45M ~ 0.55M 之间，实际 " + params,
                 params > 450_000 && params < 550_000);
 
+        // 参数量的意义是端侧前向反向跑得动，不是省磁盘 —— 所以权重按 float32
+        // 原样存、不做量化。量化的那点体积换来的是"在线学习的小改动在存盘时被
+        // 四舍五入抹掉"，不值得。
         long bytes = ModelSerializer.estimatedSizeBytes(ModelConfig.CHARS);
-        assertTrue("int8 存下来应该在一兆以内，实际 " + bytes + " 字节",
-                bytes < 1024 * 1024);
+        assertTrue("float32 存下来应当是 参数量 × 4 字节，实际 " + bytes + " 字节",
+                bytes >= params * 4 && bytes < params * 4 + 64);
     }
 
     /**

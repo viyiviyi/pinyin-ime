@@ -239,22 +239,6 @@ def train(params, word_chars, word_mask, weights,
 
 
 # ----------------------------------------------------------- 导出 ----
-def quantize_rows(matrix, row_len):
-    """按行量化：每行自己的缩放系数。返回 (scales, int8 矩阵)。"""
-    rows = matrix.shape[0]
-    flat = matrix.reshape(rows, row_len)
-    scales = np.abs(flat).max(axis=1) / 127.0
-    scales[scales == 0] = 1.0
-    q = np.clip(np.round(flat / scales[:, None]), -127, 127).astype(np.int8)
-    return scales.astype(np.float32), q
-
-
-def quantize_flat(array):
-    scale = float(np.abs(array).max() / 127.0) or 1.0
-    q = np.clip(np.round(array / scale), -127, 127).astype(np.int8)
-    return np.float32(scale), q
-
-
 def chars_hash(chars):
     """
     字表的校验和，算法必须和 Java 的 ModelSerializer.vocabHash 完全一致：
@@ -276,7 +260,13 @@ def chars_hash(chars):
 
 def write_model(path, params, chars):
     """
-    格式必须和 Java 的 ModelSerializer 一致（大端 float，int8 为有符号字节）。
+    格式必须和 Java 的 ModelSerializer 一致（大端 float32）。
+
+    权重按 float32 原样存，**不量化**。早先是按行 int8 量化存成 519 KB 的，但那时
+    每行只有 127 级，一行动态范围越大、一个量化格越粗，而在线学习每次挪动的幅度
+    并不随行缩放 —— 实测超高频字那一行一次梯度下降只挪了 0.27 个格，存盘一
+    四舍五入就全抹掉了，训练看起来在跑、其实什么也没留下。改成 float32 之后这个
+    洞没有了，代价是文件约 1.8 MB。参数量的意义是端侧跑得动，不是省磁盘。
 
     先写到临时文件、成功了再改名覆盖。不然中途出错就会留下一个几十字节的
     半成品，输入法加载它直接报错 —— 那比没有模型还糟。
@@ -285,31 +275,13 @@ def write_model(path, params, chars):
     tmp = path + '.tmp'
     with open(tmp, 'wb') as f:
         f.write(b'PYM1')
-        f.write(struct.pack('>H', 3))
+        f.write(struct.pack('>H', 4))
         f.write(struct.pack('>i', CHARS))
         f.write(struct.pack('>q', chars_hash(chars)))
 
-        scales, q = quantize_rows(params['E'], EMBED)
-        for i in range(CHARS):
-            f.write(struct.pack('>f', float(scales[i])))
-            f.write(q[i].tobytes())
-
-        scales, q = quantize_rows(params['O'], HIDDEN)
-        for i in range(CHARS):
-            f.write(struct.pack('>f', float(scales[i])))
-            f.write(q[i].tobytes())
-
-        scale, q = quantize_flat(params['A'].reshape(-1))
-        f.write(struct.pack('>f', float(scale)))
-        f.write(q.tobytes())
-
-        scale, q = quantize_flat(params['W1'].reshape(-1))
-        f.write(struct.pack('>f', float(scale)))
-        f.write(q.tobytes())
-
-        scale, q = quantize_flat(params['b1'].reshape(-1))
-        f.write(struct.pack('>f', float(scale)))
-        f.write(q.tobytes())
+        # 大端 float32，和 Java 的 ByteOrder.BIG_ENDIAN 对齐
+        for key in ('E', 'O', 'A', 'W1', 'b1'):
+            f.write(np.asarray(params[key], dtype='>f4').tobytes())
 
     os.replace(tmp, path)
     return os.path.getsize(path)
@@ -352,7 +324,7 @@ def main():
     train(params, word_chars, word_mask, weights,
           args.steps, args.batch, args.negatives, args.lr, args.seed)
 
-    print('== 4/4 量化导出 ==')
+    print('== 4/4 导出 ==')
     size = write_model(OUT_PATH, params, chars)
     params_count = (CHARS * EMBED + CHARS * HIDDEN + APP_SLOTS * APP_EMBED
                     + HIDDEN * INPUT + HIDDEN)

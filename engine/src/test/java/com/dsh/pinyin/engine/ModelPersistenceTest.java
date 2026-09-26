@@ -21,15 +21,17 @@ import static org.junit.Assert.assertTrue;
 /**
  * 在线训练的结果到底存没存住。
  *
- * 这件事有个不显然的风险：权重是 int8 量化着存的，而在线学习每次只改动几千个
- * 参数、幅度不大。如果改动量比量化步长还小，那"学了"就等于没学 —— 存盘时被
- * 四舍五入抹平了。这两个测试就是盯着这一点。
+ * 这件事曾经有个很难发现的坑：权重早先是按行 int8 量化着存的，每行 127 级，而
+ * 在线学习每次只挪动几千个参数、幅度并不随行缩放。实测超高频字那一行，一次梯度
+ * 下降只挪了 0.27 个量化格 —— 训练照常跑，存盘一四舍五入全抹掉，模型看起来在学，
+ * 其实什么也没留下。
+ *
+ * 现在权重按 float32 原样存。下面这几个测试钉住的就是"一个字节都不许差"。
  */
 public class ModelPersistenceTest {
 
     private static final String DICT_PATH = "../app/src/main/assets/pinyin.dict";
     private static final String MODEL_PATH = "../app/src/main/assets/pinyin.model";
-    private static final String REPORT = "build/persistence-report.txt";
 
     private static boolean assetsExist() {
         return new File(DICT_PATH).exists() && new File(MODEL_PATH).exists();
@@ -37,6 +39,18 @@ public class ModelPersistenceTest {
 
     private static byte[] readAll(String path) throws Exception {
         return Files.readAllBytes(Paths.get(path));
+    }
+
+    private static PinyinDict loadDict() throws Exception {
+        try (InputStream in = new FileInputStream(DICT_PATH)) {
+            return PinyinDict.load(in);
+        }
+    }
+
+    private static NeuralRanker loadModel(Vocabulary vocab) throws Exception {
+        try (InputStream in = new FileInputStream(MODEL_PATH)) {
+            return ModelSerializer.load(in, vocab);
+        }
     }
 
     private static int rankOf(List<ImeEngine.Candidate> list, String word) {
@@ -48,38 +62,29 @@ public class ModelPersistenceTest {
         return -1;
     }
 
-    /** 一行的量化步长：和 ModelSerializer 里算的是同一个东西。 */
-    private static float rowStep(float[] data, int offset, int len) {
-        float max = 0f;
-        for (int i = 0; i < len; i++) {
-            float v = Math.abs(data[offset + i]);
-            if (v > max) {
-                max = v;
-            }
+    private static float maxDiff(float[] a, float[] b) {
+        float worst = 0f;
+        for (int i = 0; i < a.length; i++) {
+            worst = Math.max(worst, Math.abs(a[i] - b[i]));
         }
-        return max / 127f;
+        return worst;
     }
 
     /**
-     * 反复存盘读盘五十轮，看权重会不会一路磨下去。
+     * 反复存盘读盘五十轮，权重应当一个字节都不变。
      *
-     * 每行都有自己独立的缩放系数，所以"已经量化过的值再量化一次"基本是无损的；
-     * 真正会引入漂移的是每行最大值发生变化的那几行。这里要确认漂移有界。
+     * float32 原样存，理论上第一轮就该精确一致。之所以还要跑五十轮，是因为
+     * "存"和"读"各自都可能悄悄做转换（换行、字节序、缓冲），一轮看不出来、
+     * 五十轮就会显出漂移。
      */
     @Test
-    public void 反复存盘五十轮权重不会磨坏() throws Exception {
+    public void 反复存盘五十轮一个字节都不变() throws Exception {
         Assume.assumeTrue("assets 还没生成，跳过", assetsExist());
 
-        PinyinDict dict;
-        try (InputStream in = new FileInputStream(DICT_PATH)) {
-            dict = PinyinDict.load(in);
-        }
+        PinyinDict dict = loadDict();
         Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
+        NeuralRanker model = loadModel(vocab);
 
-        NeuralRanker model;
-        try (InputStream in = new FileInputStream(MODEL_PATH)) {
-            model = ModelSerializer.load(in, vocab);
-        }
         float[] first = model.outputVectors().clone();
         double firstMagnitude = model.weightMagnitude();
 
@@ -88,117 +93,75 @@ public class ModelPersistenceTest {
             ModelSerializer.save(model, vocab, out);
             model = ModelSerializer.load(new ByteArrayInputStream(out.toByteArray()), vocab);
         }
-        float[] last = model.outputVectors();
 
-        double maxDiff = 0;
-        double sumDiff = 0;
-        for (int i = 0; i < first.length; i++) {
-            double d = Math.abs(first[i] - last[i]);
-            maxDiff = Math.max(maxDiff, d);
-            sumDiff += d;
-        }
-        double meanDiff = sumDiff / first.length;
-        double magnitudeDrift = Math.abs(model.weightMagnitude() - firstMagnitude) / firstMagnitude;
+        float worst = maxDiff(first, model.outputVectors());
+        double magnitudeDrift = Math.abs(model.weightMagnitude() - firstMagnitude);
 
-        StringBuilder sb = new StringBuilder();
-        sb.append("反复存盘读盘 50 轮\n");
-        sb.append(String.format("输出向量：最大改变 %.6f，平均改变 %.8f%n", maxDiff, meanDiff));
-        sb.append(String.format("整体幅度漂移 %.6f%n", magnitudeDrift));
+        Files.write(Paths.get("build/persistence-report.txt"),
+                String.format("反复存盘读盘 50 轮%n输出向量最大改变 %.9f%n整体幅度漂移 %.9f%n",
+                        worst, magnitudeDrift).getBytes(StandardCharsets.UTF_8));
 
-        Files.write(Paths.get(REPORT), sb.toString().getBytes(StandardCharsets.UTF_8));
-
-        // 平均改变必须小到看不出来；最大改变也只是个别行的缩放系数变了
-        assertTrue("平均漂移不该超过千分之一：" + meanDiff, meanDiff < 0.001);
-        assertTrue("整体幅度不该跑偏超过 1%：" + magnitudeDrift, magnitudeDrift < 0.01);
+        assertEquals("float32 原样存取，五十轮之后不该有任何改变", 0f, worst, 0f);
+        assertEquals("权重总量级也不该动", firstMagnitude, model.weightMagnitude(), 0.0);
     }
 
     /**
-     * 一次在线学习挪动的幅度，和存盘时的量化步长比一比。
+     * 在线学习挪动的每一分，都要能原样存回来。
      *
-     * 这是整个"端侧可训练"设计里最脆的一环：权重存盘要量化成 int8，每行 127 级。
-     * 如果一次梯度下降只把某个权重挪了半个量化格，存盘一四舍五入，这次学习就
-     * 白学了 —— 模型看起来在训练，实际上什么也留不下。
-     *
-     * 实测（见 build/learning-step-report.txt）：「抖」是 6.4 倍步长、「今」「天」
-     * 是 10 倍，都留得住；但超高频字「一」只有 0.27 倍 —— 它那一行的动态范围大，
-     * 每行的量化步长跟着变大，而梯度更新量并不随行缩放，于是一次学习在存盘时
-     * 被抹掉。词里只要有几个超高频字，这次学习就打折。
-     *
-     * 这里只断言"确实动了"。0.27 那个洞是已知的、记在案的，没修之前不把它写成
-     * 硬断言 —— 否则整套测试永远是红的，反而没人看。真要修有两条路：存盘精度
-     * 提到 int16（文件 519 KB → 约 1 MB），或者给每行的学习率乘上该行的尺度比。
+     * 这是"端侧可训练"能不能成立的底线：如果训练改的东西存不住，那它就不是
+     * 一个会学习的输入法，只是一个每次开机都重置的输入法。
      */
     @Test
-    public void 量一次在线学习够不够扛过存盘量化() throws Exception {
+    public void 在线学习的改动能原样存回来() throws Exception {
         Assume.assumeTrue("assets 还没生成，跳过", assetsExist());
 
-        PinyinDict dict;
-        try (InputStream in = new FileInputStream(DICT_PATH)) {
-            dict = PinyinDict.load(in);
-        }
+        PinyinDict dict = loadDict();
         Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
-        NeuralRanker model;
-        try (InputStream in = new FileInputStream(MODEL_PATH)) {
-            model = ModelSerializer.load(in, vocab);
-        }
+        NeuralRanker model = loadModel(vocab);
 
         int[] positive = vocab.charsOf("一抖");
         int[] previous = vocab.charsOf("今天");
         int[][] negatives = {vocab.charsOf("以后"), vocab.charsOf("也都"), vocab.charsOf("一口")};
 
-        float[] before = model.outputVectors().clone();
+        float[] beforeTrain = model.outputVectors().clone();
         float[] beforeEmbed = model.charEmbed().clone();
 
         NeuralRanker.Context ctx = model.context(previous, 0);
-        // App 里纠错时的学习率是 0.1，普通上屏是 0.05；这里取小的那个
+        // App 里普通上屏用 0.05，纠错时 0.1。取小的那个，改动更小、更难存住。
         model.learn(ctx, positive, negatives, 0.05f);
 
-        float[] after = model.outputVectors();
-        float[] afterEmbed = model.charEmbed();
+        float[] afterTrain = model.outputVectors().clone();
+        float[] afterEmbedTrain = model.charEmbed().clone();
 
-        // 只看正样本那几个字所在的行 —— 就是这次学习想抬起来的东西
-        double worstRatio = Double.MAX_VALUE;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ModelSerializer.save(model, vocab, out);
+        NeuralRanker reloaded = ModelSerializer.load(new ByteArrayInputStream(out.toByteArray()), vocab);
+
+        float trained = maxDiff(beforeTrain, afterTrain);
+        float embedTrained = maxDiff(beforeEmbed, afterEmbedTrain);
+        float modelLoss = maxDiff(afterTrain, reloaded.outputVectors());
+        float embedLoss = maxDiff(afterEmbedTrain, reloaded.charEmbed());
+
         StringBuilder sb = new StringBuilder();
-        sb.append("一次在线学习（学习率 0.05，3 个负样本）改动了什么\n\n");
-        sb.append("正样本「一抖」的输出向量行：\n");
-        for (int c : positive) {
-            int row = c * ModelConfig.HIDDEN;
-            float step = rowStep(before, row, ModelConfig.HIDDEN);
-            double maxChange = 0;
-            for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-                maxChange = Math.max(maxChange, Math.abs(before[row + k] - after[row + k]));
-            }
-            double ratio = step > 0 ? maxChange / step : Double.MAX_VALUE;
-            worstRatio = Math.min(worstRatio, ratio);
-            sb.append(String.format("  字 %s：最大改动 %.6f，该行量化步长 %.6f，是步长的 %.2f 倍%n",
-                    vocab.charOf(c), maxChange, step, ratio));
-        }
-
-        sb.append("\n上文「今天」的输入嵌入行：\n");
-        for (int c : previous) {
-            int row = c * ModelConfig.EMBED;
-            float step = rowStep(beforeEmbed, row, ModelConfig.EMBED);
-            double maxChange = 0;
-            for (int k = 0; k < ModelConfig.EMBED; k++) {
-                maxChange = Math.max(maxChange, Math.abs(beforeEmbed[row + k] - afterEmbed[row + k]));
-            }
-            double ratio = step > 0 ? maxChange / step : Double.MAX_VALUE;
-            sb.append(String.format("  字 %s：最大改动 %.6f，该行量化步长 %.6f，是步长的 %.2f 倍%n",
-                    vocab.charOf(c), maxChange, step, ratio));
-        }
-
+        sb.append("一次在线学习（学习率 0.05，3 个负样本）\n\n");
+        sb.append(String.format("训练把输出向量挪动了       %.9f%n", trained));
+        sb.append(String.format("训练把输入嵌入挪动了       %.9f%n", embedTrained));
+        sb.append(String.format("存盘读回之后输出向量的误差 %.9f%n", modelLoss));
+        sb.append(String.format("存盘读回之后输入嵌入的误差 %.9f%n", embedLoss));
         Files.write(Paths.get("build/learning-step-report.txt"),
                 sb.toString().getBytes(StandardCharsets.UTF_8));
 
-        assertTrue("正样本行总得被挪动一下，否则这次学习等于没发生：最差 " + worstRatio,
-                worstRatio > 0.0);
+        assertTrue("训练总得真的改动权重，否则这个测试什么也没验：" + trained, trained > 0f);
+        assertTrue("输入嵌入也该被改动：" + embedTrained, embedTrained > 0f);
+        assertEquals("训练改动的每一分都必须原样存回来", 0f, modelLoss, 0f);
+        assertEquals("输入嵌入同理", 0f, embedLoss, 0f);
     }
 
     /**
      * 端到端：学一个词 → 存盘 → 重启 → 学到的还在。
      *
      * 这是用户真正在乎的那件事 —— "我用几天之后，它记不记得我"。走的是 App 里
-     * 真用的那条路：模型量化存盘、学习账本写文本、用户词库写文本，重启时逐样读回。
+     * 真用的那条路：模型存盘、学习账本写文本、用户词库写文本，重启时逐样读回。
      */
     @Test
     public void 学到的词存盘重启之后还在() throws Exception {
@@ -240,6 +203,7 @@ public class ModelPersistenceTest {
                 restarted.userDictionary().entries().size()));
         Files.write(Paths.get("build/learning-persistence-report.txt"),
                 sb.toString().getBytes(StandardCharsets.UTF_8));
+
         assertEquals("打过的词应该是第一", 1, learnedRank);
         assertEquals("重启之后不该忘", learnedRank, restoredRank);
     }

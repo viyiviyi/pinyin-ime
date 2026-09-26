@@ -8,6 +8,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -15,18 +17,24 @@ import java.security.NoSuchAlgorithmException;
 /**
  * 模型权重的落盘格式。
  *
- * 参数是 int8 量化后存的：0.5M 个参数压到 0.5MB 左右，正好是"内置模型"
- * 能接受的体积。量化按行做 —— 每行单独算自己的缩放系数，而不是整个矩阵
- * 共用一个。词嵌入不同行的数值范围差得很远，共用一个系数会让幅度小的那些行
- * 被压成一片零。
+ * 权重按 float32 原样存，**不做量化**。
  *
- * 训练仍然在 float 上做，存盘时才量化；下次加载反量化回来。
- * 反复存取的量化误差是有的，所以只在有必要时才写盘（见 LearningStore 的说明）。
+ * 早先是 int8 量化着存的，0.5M 个参数压到 519 KB。但那个体积是用不着的：
+ * 参数量的意义在于"手机上前向和反向够快"，跟磁盘占用没关系 —— 加载之后不管
+ * 存的是什么，内存里都是 float32。省下的那 1.3 MB 磁盘，换来的是一个很难发现的
+ * bug：量化每行 127 级，一行的动态范围越大、一个量化格就越粗，而在线学习每次
+ * 挪动的幅度并不随行缩放。实测超高频字（比如「一」）那一行，一次梯度下降只挪
+ * 了 0.27 个量化格 —— 训练照常跑，存盘一四舍五入全抹掉，模型看起来在学，其实
+ * 什么也没留下。改成 float32 之后这个洞彻底没有了。
+ *
+ * 代价是模型文件从 519 KB 变成约 1.8 MB。这是划算的：在线学习是这版输入法
+ * 的核心功能之一，让它静默失效不能接受。
  */
 public final class ModelSerializer {
 
     private static final byte[] MAGIC = {'P', 'Y', 'M', '1'};
-    private static final int VERSION = 3;
+    /** 4：权重改为 float32 直存（3 及以前是按行 int8 量化）。 */
+    private static final int VERSION = 4;
 
     private ModelSerializer() {
     }
@@ -66,12 +74,11 @@ public final class ModelSerializer {
         out.writeInt(model.charCount());
         out.writeLong(vocabHash(vocab));
 
-        int charCount = model.charCount();
-        writeRows(out, model.charEmbed(), charCount, ModelConfig.EMBED);
-        writeRows(out, model.outputVectors(), charCount, ModelConfig.HIDDEN);
-        writeFlat(out, model.appEmbed());
-        writeFlat(out, model.hiddenWeights());
-        writeFlat(out, model.hiddenBias());
+        writeFloats(out, model.charEmbed());
+        writeFloats(out, model.outputVectors());
+        writeFloats(out, model.appEmbed());
+        writeFloats(out, model.hiddenWeights());
+        writeFloats(out, model.hiddenBias());
 
         out.flush();
     }
@@ -102,90 +109,43 @@ public final class ModelSerializer {
         }
 
         NeuralRanker model = new NeuralRanker(charCount, 1L);
-        readRows(in, model.charEmbed(), charCount, ModelConfig.EMBED);
-        readRows(in, model.outputVectors(), charCount, ModelConfig.HIDDEN);
-        readFlat(in, model.appEmbed());
-        readFlat(in, model.hiddenWeights());
-        readFlat(in, model.hiddenBias());
+        readFloats(in, model.charEmbed());
+        readFloats(in, model.outputVectors());
+        readFloats(in, model.appEmbed());
+        readFloats(in, model.hiddenWeights());
+        readFloats(in, model.hiddenBias());
         return model;
     }
 
-    // ------------------------------------------------------------ 写 ----
+    // ------------------------------------------------------------ 读写 ----
 
-    /** 按行写：每行一个缩放系数，随后是这一行的 int8。 */
-    private static void writeRows(DataOutputStream out, float[] data, int rows, int rowLen)
-            throws IOException {
-        for (int r = 0; r < rows; r++) {
-            int offset = r * rowLen;
-            float scale = scaleOf(data, offset, rowLen);
-            out.writeFloat(scale);
-            float inv = scale > 0f ? 1f / scale : 0f;
-            for (int i = 0; i < rowLen; i++) {
-                out.writeByte(quantize(data[offset + i] * inv));
-            }
-        }
+    /**
+     * 整块写 float32，大端。
+     *
+     * 走 ByteBuffer 而不是逐个 writeFloat：四十多万次调用虽然也能跑，但没道理
+     * 白花那个时间。大端是为了和 Python 侧的 struct '&gt;f' 对得上。
+     */
+    private static void writeFloats(DataOutputStream out, float[] data) throws IOException {
+        ByteBuffer buffer = ByteBuffer.allocate(data.length * 4).order(ByteOrder.BIG_ENDIAN);
+        buffer.asFloatBuffer().put(data);
+        out.write(buffer.array());
     }
 
-    /** 整块写：共用一个缩放系数。 */
-    private static void writeFlat(DataOutputStream out, float[] data) throws IOException {
-        float scale = scaleOf(data, 0, data.length);
-        out.writeFloat(scale);
-        float inv = scale > 0f ? 1f / scale : 0f;
-        for (float value : data) {
-            out.writeByte(quantize(value * inv));
-        }
+    private static void readFloats(DataInputStream in, float[] data) throws IOException {
+        byte[] raw = new byte[data.length * 4];
+        in.readFully(raw);
+        ByteBuffer.wrap(raw).order(ByteOrder.BIG_ENDIAN).asFloatBuffer().get(data);
     }
 
-    private static float scaleOf(float[] data, int offset, int len) {
-        float max = 0f;
-        for (int i = 0; i < len; i++) {
-            float v = Math.abs(data[offset + i]);
-            if (v > max) {
-                max = v;
-            }
-        }
-        return max / 127f;
-    }
-
-    private static byte quantize(float normalized) {
-        int q = Math.round(normalized);
-        if (q > 127) {
-            q = 127;
-        } else if (q < -127) {
-            q = -127;
-        }
-        return (byte) q;
-    }
-
-    // ------------------------------------------------------------ 读 ----
-
-    private static void readRows(DataInputStream in, float[] data, int rows, int rowLen)
-            throws IOException {
-        for (int r = 0; r < rows; r++) {
-            int offset = r * rowLen;
-            float scale = in.readFloat();
-            for (int i = 0; i < rowLen; i++) {
-                data[offset + i] = in.readByte() * scale;
-            }
-        }
-    }
-
-    private static void readFlat(DataInputStream in, float[] data) throws IOException {
-        float scale = in.readFloat();
-        for (int i = 0; i < data.length; i++) {
-            data[i] = in.readByte() * scale;
-        }
-    }
-
-    /** 估算存盘体积，便于确认"0.5M 参数 ≈ 0.5MB"这个口径。 */
+    /** 存盘体积：每个参数 4 字节，外加文件头。 */
     public static long estimatedSizeBytes(int charCount) {
-        long embed = (long) charCount * (4 + ModelConfig.EMBED);
-        long out = (long) charCount * (4 + ModelConfig.HIDDEN);
-        long app = 4L + (long) ModelConfig.APP_SLOTS * ModelConfig.APP_EMBED;
-        long w1 = 4L + (long) ModelConfig.HIDDEN * ModelConfig.INPUT;
-        long b1 = 4L + ModelConfig.HIDDEN;
+        long params = (long) charCount * ModelConfig.EMBED
+                + (long) charCount * ModelConfig.HIDDEN
+                + (long) ModelConfig.APP_SLOTS * ModelConfig.APP_EMBED
+                + (long) ModelConfig.HIDDEN * ModelConfig.INPUT
+                + ModelConfig.HIDDEN;
         long header = MAGIC.length + 2 + 4 + 8;
-        return header + embed + out + app + w1 + b1;
+        return header + params * 4;
     }
 
     /** 供测试判断文件是否被截断。 */
