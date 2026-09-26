@@ -79,14 +79,17 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 和只吃了一截的（同一次输入里的「你」）。后者排在后面，但必须能在列表里
      * 找得到，否则想逐字打的人会发现"候选里压根没单字"。
      *
-     * 50 不够。实测打 xygwqf（「落霞与孤鹜齐飞」的中间一段）时，「霞」在全池
-     * 排第 105 —— 一个首字母对应四百多个同音字是常态，中低频字就得排到这个
-     * 位置。用户想一个字一个字拼出词库里没有的短语，第一步就得能选到这些字，
-     * 所以候选给到 200 条、栏里摆 150 个，横向滑动去找。
+     * 50 不够，150 也不够。实测「落霞与孤鹜齐飞」逐个字在首字母串里的名次：
+     * 与 5、飞 9、落 55、齐 76、孤 107、霞 150、**鹜 197** —— 一个声母底下
+     * 有几百个字（w 开头一千多个候选），中低频字就得排到这个位置。
+     * 摆 250 个才盖得住。代价是候选栏要建 250 个 View，比原来重。
+     *
+     * 所以更可靠的办法是**一个字一个字打全拼**（luo、xia、yu……）：
+     * 同样七个字，全拼下的名次是 3 / 8 / 1 / 9 / 33 / 7 / 2，全在前五十。
      */
-    private static final int CANDIDATES_SHOWN = 150;
+    private static final int CANDIDATES_SHOWN = 250;
     /** 向引擎要多少条候选。要得比摆出来的多，留出滑动的余量。 */
-    private static final int CANDIDATES_REQUESTED = 200;
+    private static final int CANDIDATES_REQUESTED = 300;
 
     /**
      * 联想一次摆几个。

@@ -1137,6 +1137,112 @@ public class ImeEngineTest {
                 contains(byInitials, "落霞与孤鹜齐飞"));
     }
 
+    /**
+     * 短语里的**每一个字**都要能在候选栏里选到 —— 不是只有第一个。
+     *
+     * 之前那条「逐字选出来的短语会自动记住」只验了「霞」一个字，后面六个直接
+     * commit 进去，等于把"能不能选到"这件事跳过了。这里逐步走完全程：
+     * 每选完一个字，拿**候选栏实际会要的数量**（150）去查下一个字在不在、
+     * 排第几。排在 150 之内才算用户真的滑得到。
+     */
+    @Test
+    public void 短语里每一个字都能在候选栏里选到() throws IOException {
+        ImeEngine engine = newEngine();
+
+        String[] chars = {"落", "霞", "与", "孤", "鹜", "齐", "飞"};
+        String[] pinyins = {"luo", "xia", "yu", "gu", "wu", "qi", "fei"};
+        // UI 的 CANDIDATES_SHOWN，见 PinyinInputMethod
+        final int visible = 250;
+
+        StringBuilder report = new StringBuilder();
+        report.append("逐字选「落霞与孤鹜齐飞」，每一步该字的名次\n");
+        report.append("（候选栏一次摆 ").append(visible).append(" 个，超出就滑不到）\n\n");
+
+        String rest = "lxygwqf";
+        StringBuilder missing = new StringBuilder();
+        for (int i = 0; i < chars.length; i++) {
+            // 池子里到底有没有（9999 = 全都要），和用户滑得到的（150）分开看 ——
+            // "排在 150 名开外"和"压根没进池子"是两种完全不同的毛病。
+            List<ImeEngine.Candidate> all = engine.candidates(rest, 9999);
+            List<ImeEngine.Candidate> shown = engine.candidates(rest, visible);
+            int inPool = rankOf(all, chars[i]);
+            int rank = rankOf(shown, chars[i]);
+            // 池子里 consumed=1 的有多少个：这就是"第一个字能选哪些"
+            int singleChar = 0;
+            for (ImeEngine.Candidate c : all) {
+                if (c.consumed == 1 && c.word.length() == 1) {
+                    singleChar++;
+                }
+            }
+            report.append(String.format(
+                    "  输入 %-8s 选「%s」  池子里第 %-6s 候选栏第 %-6s 池中单字共 %d 个%n",
+                    rest, chars[i],
+                    inPool < 0 ? "没有" : String.valueOf(inPool + 1),
+                    rank < 0 ? "滑不到" : String.valueOf(rank + 1),
+                    singleChar));
+            if (rank < 0) {
+                missing.append(chars[i]).append(inPool < 0 ? "(不在池子) " : "(第" + (inPool + 1) + ") ");
+            }
+            engine.commit(pinyins[i], chars[i]);
+            rest = rest.substring(1);
+        }
+
+        File file = new File("build/every-char-report.txt");
+        file.getParentFile().mkdirs();
+        try (java.io.Writer out = new java.io.OutputStreamWriter(
+                new java.io.FileOutputStream(file), java.nio.charset.StandardCharsets.UTF_8)) {
+            out.write(report.toString());
+        }
+
+        assertTrue("这些字在候选栏里选不到：" + missing + "\n" + report, missing.length() == 0);
+    }
+
+    /**
+     * 全拼逐字选：每个字用完整拼音打，一个字一个字把短语拼出来。
+     *
+     * 这是"逐字选"唯一真正可靠的用法。首字母串（lxygwqf 这种）每个位置只有
+     * 一个字母的信息量，而一个声母底下有几百个字 —— 「鹜」在 w 开头的候选里
+     * 排到一百九十多名，任何候选栏都摆不下。打全拼之后每个字只面对几十个
+     * 同音字，才谈得上"选得到"。
+     */
+    @Test
+    public void 用全拼逐字选每个字都能选到() throws IOException {
+        ImeEngine engine = newEngine();
+
+        String[] chars = {"落", "霞", "与", "孤", "鹜", "齐", "飞"};
+        String[] pinyins = {"luo", "xia", "yu", "gu", "wu", "qi", "fei"};
+        final int visible = 50;
+
+        StringBuilder report = new StringBuilder();
+        report.append("全拼逐字选「落霞与孤鹜齐飞」，每个字在候选栏里的名次\n");
+        report.append("（候选栏一次摆 ").append(visible).append(" 个）\n\n");
+
+        StringBuilder bad = new StringBuilder();
+        for (int i = 0; i < chars.length; i++) {
+            List<ImeEngine.Candidate> shown = engine.candidates(pinyins[i], visible);
+            List<ImeEngine.Candidate> all = engine.candidates(pinyins[i], 9999);
+            int rank = rankOf(shown, chars[i]);
+            int inPool = rankOf(all, chars[i]);
+            report.append(String.format("  打 %-5s 选「%s」  第 %-5s （同音候选共 %d 个）%n",
+                    pinyins[i], chars[i],
+                    rank < 0 ? "滑不到（池中第 " + (inPool + 1) + "）" : String.valueOf(rank + 1),
+                    all.size()));
+            if (rank < 0) {
+                bad.append(chars[i]).append(' ');
+            }
+            engine.commit(pinyins[i], chars[i]);
+        }
+
+        File file = new File("build/full-pinyin-report.txt");
+        file.getParentFile().mkdirs();
+        try (java.io.Writer out = new java.io.OutputStreamWriter(
+                new java.io.FileOutputStream(file), java.nio.charset.StandardCharsets.UTF_8)) {
+            out.write(report.toString());
+        }
+
+        assertTrue("这些字用全拼也选不到：" + bad + "\n" + report, bad.length() == 0);
+    }
+
     /** 把用户词库里记下的词罗列出来，断言失败时好看出到底记了什么。 */
     private static String wordList(ImeEngine engine) {
         StringBuilder sb = new StringBuilder();

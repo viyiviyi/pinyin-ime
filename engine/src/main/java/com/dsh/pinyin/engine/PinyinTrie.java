@@ -101,9 +101,9 @@ public final class PinyinTrie {
      * 各自有各自的额度，谁也别想挤掉谁。浅层（consumed 小）代表"这一段可以
      * 选哪些字"，是逐字输入的基础，给得最宽。总量由 VISIT_BUDGET 兜底。
      */
-    private static final int PARTIAL_PER_DEPTH = 220;
+    private static final int PARTIAL_PER_DEPTH = 700;
     /** 半截候选的总量上限，防止超长输入把列表撑爆。 */
-    private static final int PARTIAL_TOTAL_LIMIT = 1500;
+    private static final int PARTIAL_TOTAL_LIMIT = 5000;
     /**
      * 允许"打错一个字母"的最短音节长度。
      *

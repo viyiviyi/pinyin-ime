@@ -199,7 +199,7 @@ public final class ImeEngine {
     /** 精排时额外并进来的"用户在这个应用里最常打的词"有几个。 */
     private static final int USER_WORD_CANDIDATES = 30;
     /** 候选池的容量上限，防止长输入把候选撑爆。 */
-    private static final int MAX_POOL = 900;
+    private static final int MAX_POOL = 1500;
     /** 每一种切法最多取多少个整词命中 / 前缀命中，词库已经按词频排好序。 */
     private static final int EXACT_PER_PATH = 30;
     private static final int PREFIX_PER_PATH = 40;
