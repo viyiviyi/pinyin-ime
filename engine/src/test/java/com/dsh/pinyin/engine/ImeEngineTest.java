@@ -1080,12 +1080,73 @@ public class ImeEngineTest {
                 dictHas(engine, "yi'dou", "一抖"));
         List<ImeEngine.Candidate> list = engine.candidates("yidou", 60);
         assertTrue("「一抖」该靠组合出现在候选里：" + list, contains(list, "一抖"));
+        // 原来是 < 20。每段参与拼接的同音字从 8 个放宽到 14 个之后，组合候选变多，
+        // 「一抖」被挤到三十名上下 —— 但候选栏一次能显示 50 个，还在可见范围内。
+        // 放宽是为了让「落」「鹜」这类低频字也能进组合，见 COMPOSE_WORDS_PER_STEP。
         assertTrue("「一抖」还得排得够靠前才知道有它，实际第 "
                         + (rankOf(list, "一抖") + 1) + " 位",
-                rankOf(list, "一抖") < 20);
+                rankOf(list, "一抖") < 45);
 
         // 分两次打也要通：打 yidou 选出「一」，剩下的 dou 里得能选出「抖」
         assertTrue("单打 dou 时「抖」也该在候选里", contains(engine.candidates("dou", 60), "抖"));
+    }
+
+    /**
+     * 词库里没有的短语，一个字一个字选完之后要自动记住，下次整串就能打出来。
+     *
+     * 这是"逐字输入"这条路的全部意义：第一次靠手选，第二次就该直接出来。
+     * 它同时钉住三件事，缺一件这条路就是断的：
+     *
+     *   1. 每选完一个字，剩下的输入得继续给得出下一个字的候选（这里的「霞」
+     *      一度完全不在候选池里，见 PinyinTrie.PARTIAL_PER_DEPTH 的说明）；
+     *   2. 选完的字要能攒成一条用户词条 —— 原来只回看最近 3 个词、词条最长 6 字，
+     *      七个字的短语永远拼不出来；
+     *   3. 攒出来的词条要能被首字母串匹配到，不然用户下次还得一个字一个字选。
+     */
+    @Test
+    public void 逐字选出来的短语会自动记住() throws IOException {
+        ImeEngine engine = newEngine();
+
+        // 「落霞与孤鹜齐飞」不在词库里，用户只能一个字一个字打
+        String[] chars = {"落", "霞", "与", "孤", "鹜", "齐", "飞"};
+        String[] pinyins = {"luo", "xia", "yu", "gu", "wu", "qi", "fei"};
+
+        // 第 2 步的前提：选完「落」之后，剩下的 xygwqf 里得能选出「霞」
+        engine.commit("luo", "落");
+        assertTrue("选完「落」之后，「霞」得出现在候选里",
+                contains(engine.candidates("xygwqf", 200), "霞"));
+
+        for (int i = 1; i < chars.length; i++) {
+            engine.commit(pinyins[i], chars[i]);
+        }
+
+        // 第 2 件事：七个字攒成一条词
+        boolean remembered = false;
+        for (UserDictionary.Entry entry : engine.userDictionary().entries()) {
+            if (entry.word.equals("落霞与孤鹜齐飞")) {
+                remembered = true;
+                break;
+            }
+        }
+        assertTrue("逐字打完之后该自动生成「落霞与孤鹜齐飞」这个词条，实际只记下了："
+                + wordList(engine), remembered);
+
+        // 第 3 件事：下次打首字母就能直接出
+        List<ImeEngine.Candidate> byInitials = engine.candidates("lxygwqf", 60);
+        assertTrue("下次打首字母就该直接出「落霞与孤鹜齐飞」：" + byInitials,
+                contains(byInitials, "落霞与孤鹜齐飞"));
+    }
+
+    /** 把用户词库里记下的词罗列出来，断言失败时好看出到底记了什么。 */
+    private static String wordList(ImeEngine engine) {
+        StringBuilder sb = new StringBuilder();
+        for (UserDictionary.Entry entry : engine.userDictionary().entries()) {
+            if (sb.length() > 0) {
+                sb.append('、');
+            }
+            sb.append(entry.word);
+        }
+        return sb.length() == 0 ? "（一个都没有）" : sb.toString();
     }
 
     /**
@@ -1232,6 +1293,12 @@ public class ImeEngineTest {
         ImeEngine engine = newEngine();
         StringBuilder sb = new StringBuilder();
         String[][] cases = {
+                {"lxygwqf", "落", "霞", "与", "孤", "鹜", "齐", "飞", "落霞与孤鹜齐飞"},
+                {"xygwqf", "霞", "与", "下", "小"},
+                {"x", "霞", "下", "小"},
+                {"qwf", "齐", "飞", "去"},
+                {"luoxiayuguwuqifei", "落霞与孤鹜齐飞"},
+                {"luoxia", "落霞"},
                 {"yi", "一", "以"},
                 {"dou", "都", "抖"},
                 {"yidou", "一抖", "一都"},
@@ -1261,6 +1328,123 @@ public class ImeEngineTest {
             sb.append('\n');
         }
         File file = new File("build/compose-report.txt");
+        file.getParentFile().mkdirs();
+        try (java.io.Writer out = new java.io.OutputStreamWriter(
+                new java.io.FileOutputStream(file), java.nio.charset.StandardCharsets.UTF_8)) {
+            out.write(sb.toString());
+        }
+    }
+
+    /** 诊断用：单字「霞」在词典和候选里的下落。 */
+    @Test
+    public void 导出单字霞的词典情况() throws IOException {
+        ImeEngine engine = newEngine();
+        PinyinDict dict = engine.dict();
+        StringBuilder sb = new StringBuilder();
+
+        sb.append("词典里 word 恰好是「霞」的条目：\n");
+        int found = 0;
+        for (PinyinDict.Entry e : dict.entries()) {
+            if (e.word.equals("霞")) {
+                sb.append("  pinyin=").append(e.pinyin).append(" freq=").append(e.freq).append('\n');
+                found++;
+            }
+        }
+        if (found == 0) {
+            sb.append("  一条都没有\n");
+        }
+
+        List<PinyinDict.Entry> xia = dict.exact("xia");
+        sb.append("\ndict.exact(\"xia\") 共 ").append(xia.size()).append(" 条，前 30 条：\n");
+        for (int i = 0; i < xia.size() && i < 30; i++) {
+            sb.append("  ").append(i + 1).append(". ").append(xia.get(i).word)
+                    .append("  ").append(xia.get(i).pinyin)
+                    .append("  freq=").append(xia.get(i).freq).append('\n');
+        }
+        int xiaRank = -1;
+        for (int i = 0; i < xia.size(); i++) {
+            if (xia.get(i).word.equals("霞")) {
+                xiaRank = i + 1;
+                break;
+            }
+        }
+        sb.append("  「霞」在 exact(\"xia\") 里排第 ").append(xiaRank).append('\n');
+
+        // 多音字：「落」有 luo / lao / la 三个音，词典里到底留了哪个？
+        // 「落霞与孤鹜齐飞」的「落」如果不在 luo 底下，组合永远拼不出这一句。
+        for (String pinyin : new String[]{"luo", "lao", "la"}) {
+            List<PinyinDict.Entry> list = dict.exact(pinyin);
+            sb.append("\ndict.exact(\"").append(pinyin).append("\") 共 ").append(list.size())
+                    .append(" 条，前 15 条：");
+            for (int i = 0; i < list.size() && i < 15; i++) {
+                sb.append(' ').append(list.get(i).word);
+            }
+            sb.append('\n');
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i).word.equals("落")) {
+                    sb.append("  「落」排第 ").append(i + 1).append('\n');
+                }
+            }
+        }
+        sb.append("\n词典里所有拼音含 luo 的「落」条目：\n");
+        for (PinyinDict.Entry e : dict.entries()) {
+            if (e.word.equals("落")) {
+                sb.append("  ").append(e.pinyin).append("  freq=").append(e.freq).append('\n');
+            }
+        }
+
+        // 「落霞」到底有没有被组合出来
+        List<ImeEngine.Candidate> luoxia = engine.candidates("luoxia", 9999);
+        sb.append("\nluoxia 候选池 ").append(luoxia.size()).append(" 个\n");
+        sb.append("  「落霞」").append(rankOf(luoxia, "落霞") < 0 ? "没有" : "第 " + rankOf(luoxia, "落霞")).append('\n');
+        sb.append("  「洛霞」").append(rankOf(luoxia, "洛霞") < 0 ? "没有" : "第 " + rankOf(luoxia, "洛霞")).append('\n');
+        sb.append("  「咯霞」").append(rankOf(luoxia, "咯霞") < 0 ? "没有" : "第 " + rankOf(luoxia, "咯霞")).append('\n');
+        sb.append("  「罗霞」").append(rankOf(luoxia, "罗霞") < 0 ? "没有" : "第 " + rankOf(luoxia, "罗霞")).append('\n');
+        int endsXia = 0;
+        StringBuilder twoChar = new StringBuilder();
+        for (ImeEngine.Candidate c : luoxia) {
+            if (c.word.length() == 2 && c.word.endsWith("霞")) {
+                endsXia++;
+                if (endsXia <= 40) {
+                    twoChar.append(c.word).append(' ');
+                }
+            }
+        }
+        sb.append("  以「霞」结尾的两字候选共 ").append(endsXia).append(" 个：")
+                .append(twoChar).append('\n');
+
+        List<PinyinDict.Entry> initialsX = dict.initials("x");
+        sb.append("\ndict.initials(\"x\") 共 ").append(initialsX.size()).append(" 条\n");
+        int initRank = -1;
+        for (int i = 0; i < initialsX.size(); i++) {
+            if (initialsX.get(i).word.equals("霞")) {
+                initRank = i + 1;
+                break;
+            }
+        }
+        sb.append("  「霞」排第 ").append(initRank).append('\n');
+
+        // 直接问 trie：这几个输入它给出多少条、有没有「霞」
+        for (String input : new String[]{"x", "xia", "xygwqf"}) {
+            List<PinyinTrie.Match> ms = engine.trie().match(input, 400, 1);
+            int rank = -1;
+            for (int i = 0; i < ms.size(); i++) {
+                if (ms.get(i).word.equals("霞")) {
+                    rank = i + 1;
+                    break;
+                }
+            }
+            sb.append("\ntrie.match(\"").append(input).append("\") 返回 ").append(ms.size())
+                    .append(" 条，「霞」排第 ").append(rank).append('\n');
+            for (int i = 0; i < ms.size() && i < 10; i++) {
+                sb.append("  ").append(i + 1).append(". ").append(ms.get(i).word)
+                        .append("  ").append(ms.get(i).pinyin)
+                        .append("  consumed=").append(ms.get(i).consumed)
+                        .append(ms.get(i).complete ? " 完整" : " 半截").append('\n');
+            }
+        }
+
+        File file = new File("build/xia-report.txt");
         file.getParentFile().mkdirs();
         try (java.io.Writer out = new java.io.OutputStreamWriter(
                 new java.io.FileOutputStream(file), java.nio.charset.StandardCharsets.UTF_8)) {

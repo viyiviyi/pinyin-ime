@@ -86,25 +86,24 @@ public final class PinyinTrie {
     /** 一次匹配最多访问多少个树节点，防止长输入把搜索撑爆。 */
     private static final int VISIT_BUDGET = 40_000;
     /**
-     * 半截候选最多收多少个（收集阶段的闸门）。
+     * 每个音节深度最多留这么多个半截候选。
      *
-     * 这个值必须给得很宽松，因为树是深度优先走的：先撞上的几个分支就能把名额
-     * 占满。实测过两次 —— 打 ww 时先走到 wa、wai，「我」（在 wo 底下）轮不到；
-     * 打 zhongguo 时先走到 zha、zhe、zhi，「中」（在 zhong 底下）也轮不到。
-     * 所以收集阶段基本不拦，靠后面的排序把真正该露头的挑出来。
-     * 遍历总量另有 VISIT_BUDGET 兜底，不会失控。
-     */
-    private static final int PARTIAL_COLLECT_LIMIT = 5000;
-    /** 半截候选最终返回多少个。收得多，给出去的少，免得把列表全占了。 */
-    /**
-     * 半截候选最多留这么多个。
+     * 这里原来是**一个全局上限**：收集完之后按"吃掉输入的长度"从大到小排序，
+     * 一刀切到 200 个。那个做法有个致命的副作用 —— 输入越长，能吃掉两三个
+     * 字母的长词就越多，它们把名额占满，只吃一个字母的单字被整体挤出去。
      *
-     * 这个数直接决定"打得长的时候单字还在不在候选里"。原来只有 40，输入 nihao 时
-     * 名额会被 consumed=4 的「你喝」「你还」这类词占满，超高频的「你」反而挤不进去
-     * —— 词库越大越明显（换 CC-CEDICT 之后就撞上了）。可用户逐字输入时选的就是
-     * 这些单字，不能丢。
+     * 实测：打 xygwqf，返回的 200 条全是「下一个」「选一个」「需要」这种
+     * consumed=2、3 的长词，**x 开头的单字一个都没有**，「霞」彻底消失。
+     * 可用户逐字输入时选的就是这些单字 —— 每个位置都必须有候选，不然
+     * "一个字一个字地选"这条路根本走不通。
+     *
+     * 所以改成**按深度分别给配额**：吃掉 1 个字母的、2 个字母的、3 个字母的……
+     * 各自有各自的额度，谁也别想挤掉谁。浅层（consumed 小）代表"这一段可以
+     * 选哪些字"，是逐字输入的基础，给得最宽。总量由 VISIT_BUDGET 兜底。
      */
-    private static final int PARTIAL_MATCH_LIMIT = 200;
+    private static final int PARTIAL_PER_DEPTH = 220;
+    /** 半截候选的总量上限，防止超长输入把列表撑爆。 */
+    private static final int PARTIAL_TOTAL_LIMIT = 1500;
     /**
      * 允许"打错一个字母"的最短音节长度。
      *
@@ -250,15 +249,17 @@ public final class PinyinTrie {
         // 那就得让完整的和半截的各自有额度。
         List<Match> complete = new ArrayList<>();
         List<Match> partial = new ArrayList<>();
-        int partialCollect = Math.min(Math.max(1, limit), PARTIAL_COLLECT_LIMIT);
+        // 半截候选按"吃掉几个字母"分层记账，每层各有各的额度 —— 详见
+        // PARTIAL_PER_DEPTH 的说明。数组下标就是吃掉的长度。
+        int[] depthCount = new int[cleaned.length() + 1];
         walk(root, cleaned, 0, 0, 0, 0, budget, visited, visitBudget,
-                complete, partial, limit, partialCollect);
+                complete, partial, limit, depthCount);
 
         complete.sort(BY_QUALITY_THEN_FREQ);
         partial.sort(BY_CONSUMED_THEN_QUALITY);
         out.addAll(complete);
-        out.addAll(partial.size() > PARTIAL_MATCH_LIMIT
-                ? partial.subList(0, PARTIAL_MATCH_LIMIT) : partial);
+        out.addAll(partial.size() > PARTIAL_TOTAL_LIMIT
+                ? partial.subList(0, PARTIAL_TOTAL_LIMIT) : partial);
         return out;
     }
 
@@ -270,7 +271,7 @@ public final class PinyinTrie {
     private void walk(Node node, String input, int pos, int syllables, int abbrev, int errors,
                       int maxErrors, Set<Long> visited, int[] visitBudget,
                       List<Match> complete, List<Match> partial,
-                      int completeLimit, int partialLimit) {
+                      int completeLimit, int[] depthCount) {
         if (--visitBudget[0] <= 0) {
             return;
         }
@@ -301,13 +302,18 @@ public final class PinyinTrie {
         // 用户打 ww 的时候，第一个 w 本身就是一个完整的输入单位（它对应
         // 「我」「为」这些字），这些候选必须出现，否则用户既选不到，
         // 也没法拿它去建自造词条。
-        if (node.words != null && partial.size() < partialLimit) {
+        //
+        // 额度是按 pos（这个节点吃掉了几个字母）分的，不是全局共用一个 ——
+        // 否则吃得多的长词会把吃得少的单字挤光，见 PARTIAL_PER_DEPTH。
+        if (node.words != null && pos < depthCount.length
+                && depthCount[pos] < PARTIAL_PER_DEPTH) {
             for (Payload payload : node.words) {
-                if (partial.size() >= partialLimit) {
+                if (depthCount[pos] >= PARTIAL_PER_DEPTH) {
                     break;
                 }
                 partial.add(new Match(payload.word, payload.pinyin, payload.freq,
                         qualityOf(syllables, abbrev, errors), errors, pos, false));
+                depthCount[pos]++;
             }
         }
 
@@ -329,13 +335,13 @@ public final class PinyinTrie {
             if (input.startsWith(syllable, pos)) {
                 walk(child, input, pos + len, syllables + 1, abbrev, errors,
                         maxErrors, visited, visitBudget, complete, partial,
-                        completeLimit, partialLimit);
+                        completeLimit, depthCount);
             }
             // 首字母：只消费一个字符。单字母音节走上面那条就够了，再走这条会重复
             if (len > 1 && syllable.charAt(0) == c) {
                 walk(child, input, pos + 1, syllables + 1, abbrev + 1, errors,
                         maxErrors, visited, visitBudget, complete, partial,
-                        completeLimit, partialLimit);
+                        completeLimit, depthCount);
             }
         }
 
@@ -353,21 +359,21 @@ public final class PinyinTrie {
             if (len >= MIN_SUBSTITUTION_LEN && oneSubstitutionApart(syllable, input, pos)) {
                 walk(child, input, pos + len, syllables + 1, abbrev, errors + 1,
                         maxErrors, visited, visitBudget, complete, partial,
-                        completeLimit, partialLimit);
+                        completeLimit, depthCount);
             }
             // 少打了一个字母：音节比输入片段长一位（konge 里的 e 其实是 ge）
             if (len > 1 && pos + len - 1 <= remaining
                     && syllableOneDeletionFrom(syllable, input, pos, len - 1)) {
                 walk(child, input, pos + len - 1, syllables + 1, abbrev, errors + 1,
                         maxErrors, visited, visitBudget, complete, partial,
-                        completeLimit, partialLimit);
+                        completeLimit, depthCount);
             }
             // 多打了一个字母：输入片段比音节长一位
             if (len >= MIN_SUBSTITUTION_LEN && pos + len + 1 <= remaining
                     && inputOneDeletionFrom(input, pos, len + 1, syllable)) {
                 walk(child, input, pos + len + 1, syllables + 1, abbrev, errors + 1,
                         maxErrors, visited, visitBudget, complete, partial,
-                        completeLimit, partialLimit);
+                        completeLimit, depthCount);
             }
         }
     }

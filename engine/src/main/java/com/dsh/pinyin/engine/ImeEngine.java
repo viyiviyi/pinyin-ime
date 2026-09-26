@@ -15,6 +15,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * 输入法引擎的门面。Android 那边只跟这个类打交道。
@@ -58,10 +59,22 @@ public final class ImeEngine {
          * "hao" 要留在输入框里接着拼。这个字段就是给那一步用的。
          */
         public final int consumed;
+        /**
+         * 是不是把几段拼起来凑出来的候选，而不是词典里真有的词。
+         *
+         * 界面可以据此把它和真词区分开；排序上它也单独占一档，排在真词后面。
+         */
+        public final boolean composed;
 
         Candidate(String word, String pinyin, float score,
                   boolean fromCorrection, boolean appPreferred, boolean complete,
                   boolean fuzzy, int consumed) {
+            this(word, pinyin, score, fromCorrection, appPreferred, complete, fuzzy, consumed, false);
+        }
+
+        Candidate(String word, String pinyin, float score,
+                  boolean fromCorrection, boolean appPreferred, boolean complete,
+                  boolean fuzzy, int consumed, boolean composed) {
             this.word = word;
             this.pinyin = pinyin;
             this.score = score;
@@ -70,6 +83,7 @@ public final class ImeEngine {
             this.complete = complete;
             this.fuzzy = fuzzy;
             this.consumed = consumed;
+            this.composed = composed;
         }
 
         @Override
@@ -220,20 +234,26 @@ public final class ImeEngine {
     /**
      * 每一段音节最多取几个同音词去拼。
      *
-     * 取小是有意的。同音字动辄三四十个，全用上的话「一抖」会被「一都」「以都」
-     * 「已都」这些同频段的拼接埋到几十名开外 —— 而拼接本来就没有可靠的排序依据，
-     * 摊得越开，想找的那个越找不着。宁可只拼前几个，让它们都在近处。
+     * 原来只取 8 个，本意是"别把想找的那个埋到几十名开外"。但它有个硬伤：
+     * 「落霞与孤鹜齐飞」里的「落」和「鹜」都是各自音节里的低频字，取前 8 个
+     * 根本轮不到 —— 而用户逐字拼一个词库外的短语时，恰恰需要那些低频字。
+     * 放宽到 14，让常用字和次常用字都能进组合；真正该压住的是拼接噪声，
+     * 那件事由 COMPOSE_PENALTY 的罚分负责，不该靠"少给候选"来解决。
      */
-    private static final int COMPOSE_WORDS_PER_STEP = 8;
+    private static final int COMPOSE_WORDS_PER_STEP = 14;
     /** 每一个音节位置最多留几条链，超了就按分砍。 */
     private static final int COMPOSE_BEAM = 400;
     /**
      * 组合出来的候选最多往候选池里放这么多条。
      *
-     * 给得不能大：组合候选都是"完整 + 没猜"，排在同音容错候选**前面**，
-     * 放太多会把「konge → 空格」这类靠容错救回来的真词挤出可见范围。
+     * 原来只有 30，用户要的那些组合常常排在三十名开外 —— 打 luoxia 时词频更高的
+     * 「咯下」「路下」把名额占满，「落霞」压根进不了池子。
+     *
+     * 但也不能放开了给：组合候选虽然排在真词后面（见排序里那五档），可它们数量
+     * 多起来照样会把"没打完的长词"挤出可见范围 —— 实测给到 150 时，打 nihao
+     * 时一整屏都是拼出来的东西。40 是这两头之间的折中。
      */
-    private static final int COMPOSE_LIMIT = 30;
+    private static final int COMPOSE_LIMIT = 40;
     /**
      * 拼接的罚分，按"用了几个词"扣。
      *
@@ -564,11 +584,17 @@ public final class ImeEngine {
             }
         }
 
-        // 组合：整串输入没有任何"精确又完整"的命中，那就用几个词接起来凑满它。
-        // 必须放在"一条都没匹配上"那个兜底之前 —— 组合出来的东西就是精确命中。
-        if (!hasExactComplete(pool)) {
-            addComposed(pool, paths, normalized);
-        }
+        // 组合：把几个词接起来凑满整串输入。
+        //
+        // 这里原来有一道"只有一条精确完整匹配都没有时才组合"的闸门，本意是别让
+        // 拼出来的东西搅乱真词的排序。但它有个说不过去的副作用：只要词典里存在
+        // **任何一个**精确词，整条路就被掐掉。打 luoxia 时词典里有「落下」，于是
+        // 「落霞」这个组合根本不进池子 —— 而用户想逐字拼出「落霞与孤鹜齐飞」时，
+        // 每个位置上的组合都必须有候选，这是"任何拼音都能出字"的下限。
+        //
+        // 所以改成一律参与。噪声由排序去管：真词本来就在池子里且词频更高，
+        // 组合候选拿的是扣过罚分的等效词频（见 Chain.effectiveLog），排在后面。
+        addComposed(pool, paths, normalized);
 
         // 一条都没匹配上，说明拼音还没打完（"niha" 这种），
         // 就把所有能从它凑出音节的词按词频兜出来
@@ -650,15 +676,16 @@ public final class ImeEngine {
                     + (float) Math.log(match.quality);
             scored.add(new Candidate(match.word, match.pinyin, total,
                     corrBoost > 0f, appBoost > 0.5f, match.complete, match.fuzzy,
-                    match.consumed));
+                    match.consumed, match.composed));
         }
 
         scored.sort((a, b) -> {
-            // 分四层，可信度从上到下依次降低：
+            // 分五层，可信度从上到下依次降低：
             //   1. 拼音已经打完 + 精确匹配（打 nihao 出「你好」）
             //   2. 拼音已经打完 + 靠容错猜的（打 konge 出「空格」）
-            //   3. 拼音还没打完 + 精确匹配（同一次输入里的「你」）
-            //   4. 拼音还没打完 + 靠容错猜的
+            //   3. 拼音已经打完 + 但这个词是**拼**出来的（打 luoxia 出「落霞」）
+            //   4. 拼音还没打完 + 精确匹配（同一次输入里的「你」）
+            //   5. 拼音还没打完 + 靠容错猜的
             //
             // 先看打没打完，再看是不是猜的 —— 这个顺序不能反。
             // 反过来的话，打 yinhan（少个 g）时，半截的「因」会压过猜出来的
@@ -667,8 +694,22 @@ public final class ImeEngine {
             // 组内再看精确压容错：猜出来的东西不该盖过确定的匹配。少了这条，
             // 打 a 的时候「法」（fa 少打了个 f）会靠高词频把「啊」挤到几十名开外。
             // 容错结果本身照旧保留，只是排在后面，往下滑还能找到。
+            //
+            // 组合单独拎出来放在容错之后：它也是"打完了"，但词典里根本没这个词，
+            // 只是几段拼起来恰好凑满。让拼出来的东西和真词平起平坐，打 luoxia 时
+            // 「咯下」「路下」会盖过「落下」—— 实测就是这么把十几个测试打挂的。
+            // 组合单独拎出来，排在"真词"（精确的和容错的）之后：它也是"打完了"，
+            // 但词典里根本没这个词，只是几段拼起来恰好凑满。让拼出来的东西和真词
+            // 平起平坐，打 konge 时「空哦」「空阿」会盖过容错救回来的「空格」，
+            // 打 luoxia 时「咯下」「路下」会盖过「落下」—— 实测就是这么把十几个
+            // 测试打挂的。注意这一条必须排在 fuzzy 之前判断：组合的 fuzzy 是 false，
+            // 按 fuzzy 先比的话它会跑到容错候选前面去。
             if (a.complete != b.complete) {
                 return a.complete ? -1 : 1;
+            }
+            int byComposed = Boolean.compare(a.composed, b.composed);
+            if (byComposed != 0) {
+                return byComposed;
             }
             int byFuzzy = Boolean.compare(a.fuzzy, b.fuzzy);
             if (byFuzzy != 0) {
@@ -954,6 +995,15 @@ public final class ImeEngine {
         boolean complete;
         boolean fuzzy;
         int consumed;
+        /**
+         * 是不是"把几段拼起来"凑出来的候选，而不是词典里真有这个词。
+         *
+         * 它必须单独占一档：组合候选虽然也把整串输入消化完了（complete = true），
+         * 但它是**拼**出来的，可信度低于词典里真实存在的词。不分开的话，
+         * 打 luoxia 时「咯下」「路下」这些拼出来的东西会盖过「落下」这样的真词
+         * —— 实测就是这么把十几个测试打挂的。
+         */
+        boolean composed;
 
         Match(String word, String pinyin, int freq, float quality,
               boolean complete, boolean fuzzy, int consumed) {
@@ -974,16 +1024,6 @@ public final class ImeEngine {
     }
 
     // ------------------------------------------------------------ 组合 ----
-
-    /** 池子里有没有"精确地把整串输入打完"的候选。 */
-    private static boolean hasExactComplete(Map<String, Match> pool) {
-        for (Match match : pool.values()) {
-            if (match.complete && !match.fuzzy) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     /**
      * 把一条切法里的音节**串成若干个词**，拼满整串输入。
@@ -1006,15 +1046,69 @@ public final class ImeEngine {
         List<Chain> chains = new ArrayList<>(best.values());
         chains.sort((a, b) -> Float.compare(b.effectiveLog, a.effectiveLog));
 
-        // 再按"最后一个词"轮着取一遍。
+        // 先按"用了几段"分层，层内再按尾字轮转，最后各层轮流取。
         //
-        // 拼接本来就没有可靠的排序依据：纯粹把各部分的词频加起来，最高频的那个音
-        // （yidou 里的「都」）会把前面几十个位置全占满。可「一都」是不是比「一抖」
-        // 更该排在前面，词典数据根本答不上来。既然排不准，那就不让任何一个音霸榜 ——
-        // 按尾字轮着取，每个音都露一面。实测「一抖」因此从第 18 位提到第 6 位。
+        // 分层这一步是必须的。拼接的分数就是把各部分的词频加起来再扣罚分，而罚分
+        // 按段数扣 —— 可段数一多，多出来的那个高频词往往比罚分还值钱。打 luoxia：
+        // 「路哦下」（lu + o + xia 三段，词频和约 29，扣掉 30 的罚分还剩 -1.4）
+        // 会排在「落霞」（两段，-3.7）**前面**，前四十个名额全被这种三段垃圾占满，
+        // 用户真正想要的二段组合反而进不了池子。
         //
-        // 排第一的那条仍然是分最高的那条（它是第一个分组的队首），只是后面不再
-        // 按分一条道走到黑。
+        // 各层的先后不再比大小：段数少不代表更该排在前面（打七个字的短语时，
+        // 恰恰是段数多的那个才是正解），所以让每种段数轮流露一面。
+        Map<Integer, List<Chain>> byParts = new TreeMap<>();
+        for (Chain chain : chains) {
+            byParts.computeIfAbsent(chain.parts, key -> new ArrayList<>()).add(chain);
+        }
+        List<List<Chain>> layers = new ArrayList<>(byParts.size());
+        for (List<Chain> layer : byParts.values()) {
+            layers.add(spreadByLastPart(layer));
+        }
+        List<Chain> spread = new ArrayList<>(chains.size());
+        for (int rank = 0; ; rank++) {
+            boolean any = false;
+            for (List<Chain> layer : layers) {
+                if (rank < layer.size()) {
+                    spread.add(layer.get(rank));
+                    any = true;
+                }
+            }
+            if (!any) {
+                break;
+            }
+        }
+
+        int added = 0;
+        for (Chain chain : spread) {
+            if (added >= COMPOSE_LIMIT) {
+                break;
+            }
+            if (pool.containsKey(chain.word)) {
+                continue; // 词典里已经有这个词了 —— 真词说了算，别拿拼出来的顶掉它
+            }
+            if (pool.size() >= MAX_POOL) {
+                break;
+            }
+            Match composedMatch = new Match(chain.word, chain.pinyin, 1, COMPOSE_QUALITY,
+                    true, false, input.length(), chain.effectiveLog);
+            composedMatch.composed = true;
+            pool.put(chain.word, composedMatch);
+            added++;
+        }
+    }
+
+    /**
+     * 按"最后一个词"轮着取一遍。
+     *
+     * 拼接本来就没有可靠的排序依据：纯粹把各部分的词频加起来，最高频的那个音
+     * （yidou 里的「都」）会把前面几十个位置全占满。可「一都」是不是比「一抖」
+     * 更该排在前面，词典数据根本答不上来。既然排不准，那就不让任何一个音霸榜 ——
+     * 按尾字轮着取，每个音都露一面。实测「一抖」因此从第 18 位提到第 6 位。
+     *
+     * 排第一的那条仍然是分最高的那条（它是第一个分组的队首），只是后面不再
+     * 按分一条道走到黑。
+     */
+    private static List<Chain> spreadByLastPart(List<Chain> chains) {
         Map<String, ArrayDeque<Chain>> byLastPart = new LinkedHashMap<>();
         for (Chain chain : chains) {
             byLastPart.computeIfAbsent(chain.lastPart, key -> new ArrayDeque<>())
@@ -1032,22 +1126,7 @@ public final class ImeEngine {
                 }
             }
         }
-
-        int added = 0;
-        for (Chain chain : spread) {
-            if (added >= COMPOSE_LIMIT) {
-                break;
-            }
-            if (pool.containsKey(chain.word)) {
-                continue; // 词典里已经有这个词了 —— 真词说了算，别拿拼出来的顶掉它
-            }
-            if (pool.size() >= MAX_POOL) {
-                break;
-            }
-            pool.put(chain.word, new Match(chain.word, chain.pinyin, 1, COMPOSE_QUALITY,
-                    true, false, input.length(), chain.effectiveLog));
-            added++;
-        }
+        return spread;
     }
 
     /** 一条切法上的动态规划：把音节序列切成若干个词，凑满整串。 */
@@ -1372,10 +1451,17 @@ public final class ImeEngine {
         ranker.learn(ctx, positive, negatives.toArray(new int[0][]), lr);
     }
 
-    /** 自动造词时最多往回看几个词。 */
-    private static final int MAX_COMPOUND_WORDS = 3;
-    /** 自动造出来的词条最长几个字。 */
-    private static final int MAX_USER_WORD_CHARS = 6;
+    /**
+     * 自动造词时最多往回看几个词。
+     *
+     * 原来是 3，结果是「落霞与孤鹜齐飞」这种七个字的短语永远建不出来 ——
+     * 用户一个字一个字把它选完，回头一看只记下了最后三个字。用户的原话是
+     * "选完一次后自动生成新词或短语"，而自动建词正是逐字输入唯一的意义：
+     * 第一次靠手选，第二次就该直接出来。所以放到 8，够覆盖常见诗句和短语。
+     */
+    private static final int MAX_COMPOUND_WORDS = 8;
+    /** 自动造出来的词条最长几个字。跟着上面一起放，不然回看得再远也拼不出来。 */
+    private static final int MAX_USER_WORD_CHARS = 12;
     /** 两次上屏间隔超过这个时间就不算"连着打"，不再拼词。 */
     private static final long COMPOUND_WINDOW_MS = 8000L;
 

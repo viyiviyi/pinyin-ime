@@ -78,8 +78,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 摆得多是有原因的：候选分两拨 —— 把拼音打完的（打 nihao 时的「你好」）
      * 和只吃了一截的（同一次输入里的「你」）。后者排在后面，但必须能在列表里
      * 找得到，否则想逐字打的人会发现"候选里压根没单字"。
+     *
+     * 50 不够。实测打 xygwqf（「落霞与孤鹜齐飞」的中间一段）时，「霞」在全池
+     * 排第 105 —— 一个首字母对应四百多个同音字是常态，中低频字就得排到这个
+     * 位置。用户想一个字一个字拼出词库里没有的短语，第一步就得能选到这些字，
+     * 所以候选给到 200 条、栏里摆 150 个，横向滑动去找。
      */
-    private static final int CANDIDATES_SHOWN = 50;
+    private static final int CANDIDATES_SHOWN = 150;
+    /** 向引擎要多少条候选。要得比摆出来的多，留出滑动的余量。 */
+    private static final int CANDIDATES_REQUESTED = 200;
 
     /**
      * 联想一次摆几个。
@@ -611,7 +618,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         buildToolButtons();
         layoutCandidateBar();
         // 单音节输入（打 shi 找「是」这种）同音字很多，多给一些，界面横向滚动
-        List<ImeEngine.Candidate> list = engine.candidates(composing, 80);
+        List<ImeEngine.Candidate> list = engine.candidates(composing, CANDIDATES_REQUESTED);
         currentCandidates = list;
         int shown = Math.min(list.size(), CANDIDATES_SHOWN);
         for (int i = 0; i < shown; i++) {
