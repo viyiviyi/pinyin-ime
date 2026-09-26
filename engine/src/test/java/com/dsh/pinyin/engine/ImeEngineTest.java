@@ -1296,6 +1296,77 @@ public class ImeEngineTest {
     }
 
     /**
+     * 开头这一段只能是"一个音节"，吃掉的字母数必须对得上一个真实读法。
+     *
+     * 用户的原话："光标在 xyg 后面的意思是不合理，xyg 根本不是一个拼音，
+     * 这里的 x 只能是一个拼音的首字母。" 拆成两条来钉：
+     *
+     * - `xyg` 不是音节，也不是任何音节的前缀 —— **没有音节以 xy 开头** ——
+     *   所以 `xygwqf` 开头这一段的长度只能是 1；
+     * - 首字母串里出现的**单字**候选一律只吃一个字母：一个字对应的只能是它的声母，
+     *   不可能一口气吃掉三个字母。
+     *
+     * 确实吃掉 3 个字母的候选一定是三个字的简拼（x + y + g，比如「下一个」
+     * xia'yi'ge）—— 那不是识别错了，那是**整个词**的长度。它不该被拿去回答
+     * "我正在补哪一个字"，所以编辑光标改按音节算（`PinyinSyllables.firstSegmentLength`）。
+     */
+    @Test
+    public void 首字母串里单字只吃一个字母() throws IOException {
+        ImeEngine engine = newEngine();
+
+        assertEquals("xy 既不是音节、也不是任何音节的前缀", 1,
+                PinyinSyllables.firstSegmentLength("xygwqf"));
+
+        for (String input : new String[]{"xygwqf", "lxygwqf", "ygwqf"}) {
+            int single = 0;
+            for (ImeEngine.Candidate candidate : engine.candidates(input, 300)) {
+                if (candidate.word.length() != 1) {
+                    continue;
+                }
+                single++;
+                assertEquals("「" + candidate.word + "」在 " + input + " 里只能吃掉一个字母"
+                                + "（一个字对应的只能是它的声母），实际吃了 " + candidate.consumed
+                                + "：" + candidate.pinyin,
+                        1, candidate.consumed);
+            }
+            assertTrue("首字母串 " + input + " 里该有单字候选", single > 0);
+        }
+
+        // 反过来：吃掉的字母必须能由候选自己的读音解释 —— 要么整音节对上，
+        // 要么是那一段的声母。容错命中除外（它本来就差一个字母）。
+        for (ImeEngine.Candidate candidate : engine.candidates("xygwqf", 300)) {
+            if (candidate.consumed < 2 || candidate.fuzzy) {
+                continue;
+            }
+            String eaten = "xygwqf".substring(0, candidate.consumed);
+            assertTrue("「" + candidate.word + "」吃掉 " + eaten + "，可它的读音是 "
+                            + candidate.pinyin + "，对不上",
+                    initialsSpell(candidate.pinyin, eaten));
+        }
+    }
+
+    /** 候选的读音前几段（整音节或声母）是不是正好拼出被吃掉的那段输入。 */
+    private static boolean initialsSpell(String pinyin, String eaten) {
+        if (pinyin == null) {
+            return false;
+        }
+        int at = 0;
+        for (String syllable : pinyin.split("'")) {
+            if (at == eaten.length()) {
+                return true;
+            }
+            if (eaten.startsWith(syllable, at)) {
+                at += syllable.length();
+            } else if (syllable.charAt(0) == eaten.charAt(at)) {
+                at++;
+            } else {
+                return false;
+            }
+        }
+        return at == eaten.length();
+    }
+
+    /**
      * 组合是兜底，不能把真正的词挤下去。
      *
      * 拼接的分数就是把各部分的词频加起来再扣罚分，很容易盖过真词 ——

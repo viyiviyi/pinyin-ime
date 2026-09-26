@@ -365,21 +365,22 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 选完一个字之后，编辑点必须停在"这个词和下一段之间的接缝"上。
+     * 选完一个字之后，编辑点重新落到"下一个字的首音节"后面。
      *
      * 用户报的现场：`lxygwqf` → 滑一下候选 → 补 `uo` 成 `luoxygwqf` → 选「落」。
-     * 剩下的 `xygwqf` 是对的（那一处 1.0.36 修好了），但光标停在了 g 后面。
-     * 原因：选完之后编辑点被清成"没在编辑"（-1），紧接着候选栏的滚动回调又把它
-     * 重新算成"当前第一个候选吃掉几个字母" —— 那个数随候选变（实测同一个 xygwqf，
-     * 干净时第一名「下」吃 1 个、让用户先选过「霞」之后会变成 2 个，用户机器上
-     * 那个吃 3 个，正是"停在 g 后面"），跟用户刚才编辑到哪儿毫无关系。
+     * 剩下的 `xygwqf` 是对的（1.0.36 修的），但光标停在了 `xyg` 后面 ——
+     * 而 `xyg` 根本不是一个音节的读法，用户的原话是"这里的 x 只能是一个拼音的
+     * 首字母"。原因：光标取的是"第一个候选吃掉几个字母"，那是**整个词**的长度
+     * （三字简拼 x-y-g），跟"我在补哪个字"是两件事。
      *
-     * 现在选完就把编辑点挪到接缝上（`luo|xygwqf` 选掉 luo 之后 = `|xygwqf`）。
-     * 滚动回调再进来时 enterEditModeAtCurrentSegment() 会因为 editCursor >= 0
-     * 直接返回，位置不会被重算 —— 这条断言就是防它退回去的。
+     * 现在光标只按音节边界摆：`xygwqf` 的下一段是 `x`（「霞」的声母），光标停在
+     * `x` 后面，接着敲 `ia` 就补成 `xia`。
+     *
+     * 候选栏的滚动回调（ViewTreeObserver 在下一帧派发）这时要是来一次，也不能
+     * 把光标重算到别处 —— 这条断言就是防它退回去的。
      */
     @Test
-    public void 选完字之后光标停在接缝上() throws Exception {
+    public void 选完字之后光标停在下一个音节后面() throws Exception {
         PinyinInputMethod service = startService();
         attachInputConnection(service, new BaseInputConnection(new View(app()), true));
 
@@ -388,9 +389,8 @@ public class PinyinImeAndroidTest {
         走一遍落字流程(service, sb);
 
         assertEquals("「落」吃掉 luo，剩下 xygwqf", "xygwqf", service.composingForTest());
-        assertEquals("编辑点该落在「落」和剩下拼音的接缝上",
-                0, service.editCursorForTest());
-        assertEquals("|xygwqf", service.composingViewTextForTest());
+        assertEquals("x 只能是一个声母，光标停在 x 后面", 1, service.editCursorForTest());
+        assertEquals("x|ygwqf", service.composingViewTextForTest());
         assertEquals("新一屏候选要退回开头", 0, service.candidateScrollXForTest());
 
         // 候选栏的滚动回调（ViewTreeObserver 在下一帧派发）这时要是来一次，
@@ -398,20 +398,27 @@ public class PinyinImeAndroidTest {
         service.enterEditModeForTest();
         sb.append("再派发一次滚动回调之后 editCursor=").append(service.editCursorForTest())
                 .append(" 显示=").append(service.composingViewTextForTest()).append('\n');
-        assertEquals("滚动回调不能把编辑点重算到别处", 0, service.editCursorForTest());
-        assertEquals("|xygwqf", service.composingViewTextForTest());
+        assertEquals("滚动回调不能把编辑点重算到别处", 1, service.editCursorForTest());
+        assertEquals("x|ygwqf", service.composingViewTextForTest());
+
+        // 顺着这个光标接着敲 ia，就补成 xia，「霞」随之出现
+        service.onLetter('i');
+        service.onLetter('a');
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("xiaygwqf", service.composingForTest());
+        assertTrue("补成 xia 之后候选里该有「霞」：" + service.visibleCandidatesForTest(),
+                service.visibleCandidatesForTest().contains("霞"));
 
         // 让用户先在首字母串上选一次「霞」，引擎会把这条用户词记下来，
-        // xygwqf 的第一名就换人了 —— 编辑点照样得停在接缝上，不能随候选变
-        sb.append("\n== 用户选过「霞」之后，第一名换人 ==\n");
+        // xygwqf 的第一名就换人了 —— 编辑点照样只按音节算，不能随候选变
         typeAndPick(service, "xygwqf", "霞");
         走一遍落字流程(service, sb);
         service.enterEditModeForTest();
         sb.append("再派发一次滚动回调之后 editCursor=").append(service.editCursorForTest())
                 .append(" 显示=").append(service.composingViewTextForTest()).append('\n');
         assertEquals("xygwqf", service.composingForTest());
-        assertEquals("候选换了，编辑点还是得停在接缝上", 0, service.editCursorForTest());
-        assertEquals("|xygwqf", service.composingViewTextForTest());
+        assertEquals("候选换了，编辑点还是得按音节算", 1, service.editCursorForTest());
+        assertEquals("x|ygwqf", service.composingViewTextForTest());
 
         java.nio.file.Path out = java.nio.file.Paths.get("build", "edit-state.txt");
         java.nio.file.Files.createDirectories(out.getParent());
@@ -471,6 +478,61 @@ public class PinyinImeAndroidTest {
                 .append(" scrollX=").append(service.candidateScrollXForTest()).append('\n');
         sb.append("接下来这批候选(词:吃掉几个字母)=")
                 .append(consumed.subList(0, Math.min(8, consumed.size()))).append('\n');
+    }
+
+    /**
+     * 光标停在"开头这一个音节"后面，而不是"第一个候选吃掉几个字母"后面。
+     *
+     * 用户的原话："光标在 xyg 后面的意思是不合理，xyg 根本不是一个拼音，
+     * 这里的 x 只能是一个拼音的首字母。"
+     *
+     * 按音节算的话：`x` 只能是一个声母（1），`luo` 是完整音节（3），
+     * `zho` 是 zhong 的前缀（3）。打 `xygwqf` 时排第一的可能是一条三字简拼
+     * （x-y-g），那个长度是**整个词**的，跟"我在补哪个字"是两件事。
+     */
+    @Test
+    public void 补全拼音时光标停在第一个音节后面() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+
+        // xygwqf 里的 x 只能是「霞」的声母，光标该停在 x 后面
+        clearComposing(service);
+        for (char c : "xygwqf".toCharArray()) {
+            service.onLetter(c);
+        }
+        service.enterEditModeForTest();
+        assertEquals("xyg 不是一个音节的读法，光标只能停在 x 后面",
+                1, service.editCursorForTest());
+        assertEquals("x|ygwqf", service.composingViewTextForTest());
+
+        // 接着敲 ia 就补成 xia —— 这才是"一个字一个字地补"
+        service.onLetter('i');
+        service.onLetter('a');
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("xiaygwqf", service.composingForTest());
+        assertEquals("xia|ygwqf", service.composingViewTextForTest());
+        List<String> candidates = service.visibleCandidatesForTest();
+        int rank = candidates.indexOf("霞");
+        assertTrue("补成 xia 之后「霞」该在候选栏里（第 " + (rank + 1) + " 位），实际前 5 个："
+                        + candidates.subList(0, Math.min(5, candidates.size())),
+                rank >= 0);
+
+        // 完整的音节按完整音节算
+        clearComposing(service);
+        for (char c : "luoxygwqf".toCharArray()) {
+            service.onLetter(c);
+        }
+        service.enterEditModeForTest();
+        assertEquals("luo 是一个完整音节", 3, service.editCursorForTest());
+        assertEquals("luo|xygwqf", service.composingViewTextForTest());
+
+        // 打了半个音节也算它自己的长度
+        clearComposing(service);
+        for (char c : "zhongguo".toCharArray()) {
+            service.onLetter(c);
+        }
+        service.enterEditModeForTest();
+        assertEquals("zho 是 zhong 的开头，光标该在 5 后面", 5, service.editCursorForTest());
     }
 
     @Test

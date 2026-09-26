@@ -140,4 +140,37 @@ public class PinyinSegmenterTest {
         // 表里不该混进空串
         assertFalse(PinyinSyllables.ALL.contains(""));
     }
+
+    /**
+     * 开头这一段的长度按音节算 —— 就地补全拼音时光标该停在哪儿，只有这一个依据。
+     *
+     * 用户报的原话："光标在 xyg 后面的意思是不合理，xyg 根本不是一个拼音，
+     * 这里的 x 只能是一个拼音的首字母。"
+     */
+    @Test
+    public void 开头这一段的长度按音节算() {
+        assertEquals("空输入没有段", 0, PinyinSyllables.firstSegmentLength(""));
+        assertEquals("l 只能是一个声母", 1, PinyinSyllables.firstSegmentLength("lxygwqf"));
+        assertEquals("xy 不是音节、也不是任何音节的前缀",
+                1, PinyinSyllables.firstSegmentLength("xygwqf"));
+        assertEquals("luo 本身就是音节", 3, PinyinSyllables.firstSegmentLength("luoxygwqf"));
+        assertEquals("ni 是音节", 2, PinyinSyllables.firstSegmentLength("nihao"));
+        assertEquals("zhong 是音节，后面接的 g 不属于它",
+                5, PinyinSyllables.firstSegmentLength("zhongguo"));
+        assertEquals("zho 还是半个音节，但确实是 zhong 的开头",
+                3, PinyinSyllables.firstSegmentLength("zho"));
+        assertEquals("zh 是一个声母", 2, PinyinSyllables.firstSegmentLength("zh"));
+        assertEquals("xian 是完整音节", 4, PinyinSyllables.firstSegmentLength("xian"));
+        assertEquals("ü 打成 v 也算", 2, PinyinSyllables.firstSegmentLength("lv"));
+        assertEquals("首字母不是任何音节的开头时，至少承认一个字符",
+                1, PinyinSyllables.firstSegmentLength("v"));
+    }
+
+    @Test
+    public void 没有音节以xy开头() {
+        for (String syllable : PinyinSyllables.ALL) {
+            assertFalse("音节表里不该有以 xy 开头的音节：" + syllable,
+                    syllable.startsWith("xy"));
+        }
+    }
 }

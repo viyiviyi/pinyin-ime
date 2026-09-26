@@ -46,6 +46,9 @@ public final class PinyinSyllables {
     /** 合法音节集合（不可变）。 */
     public static final Set<String> ALL;
 
+    /** 全部合法音节的所有前缀（含音节本身）：用来判断"打到第几位还在一个音节里"。 */
+    private static final Set<String> PREFIXES;
+
     /**
      * 声母，按长度降序排列。
      * y / w 严格说不是声母，但简拼的首字母就是按它们取的，所以一并算进来。
@@ -66,6 +69,14 @@ public final class PinyinSyllables {
         set.add("nve");
         set.remove("");
         ALL = Collections.unmodifiableSet(set);
+
+        Set<String> prefixes = new HashSet<>();
+        for (String syllable : ALL) {
+            for (int i = 1; i <= syllable.length(); i++) {
+                prefixes.add(syllable.substring(0, i));
+            }
+        }
+        PREFIXES = Collections.unmodifiableSet(prefixes);
     }
 
     private PinyinSyllables() {
@@ -74,6 +85,34 @@ public final class PinyinSyllables {
     /** 是否是合法音节。 */
     public static boolean isValid(String syllable) {
         return syllable != null && ALL.contains(syllable);
+    }
+
+    /**
+     * 输入开头这一段"能念出来"的长度：最长的、同时是输入前缀和某个合法音节前缀的字符数。
+     *
+     * 这是拼音识别的基本单位。`lxygwqf` 里的 `l` 只能是一个音节的声母，长度 1；
+     * `luo` 本身就是一个音节，长度 3；`zho` 还不是完整音节，但它是 `zhong` 的前缀，
+     * 长度 3。
+     *
+     * 反过来，`xy` 既不是音节、也不是任何音节的前缀 —— **没有音节以 xy 开头** ——
+     * 所以 `xygwqf` 开头这一段的长度只能是 1，`x` 只能是「霞」这类字的声母。
+     * 光标就该停在 `x` 后面，接着敲 `ia` 补成 `xia`。任何"吃掉 xyg 三个字母"的说法
+     * 都不是一个音节的读法（那只能是 x、y、g 三个字的简拼）。
+     *
+     * @return 输入为空时返回 0；首字母不是任何音节的开头时（比如敲了 `v`）返回 1
+     */
+    public static int firstSegmentLength(String input) {
+        if (input == null || input.isEmpty()) {
+            return 0;
+        }
+        int end = 0;
+        for (int i = 1; i <= input.length(); i++) {
+            if (!PREFIXES.contains(input.substring(0, i))) {
+                break;
+            }
+            end = i;
+        }
+        return end > 0 ? end : 1;
     }
 
     /**

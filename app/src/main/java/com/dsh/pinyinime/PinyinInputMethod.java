@@ -31,6 +31,7 @@ import android.widget.TextView;
 import com.dsh.pinyin.engine.AppSlots;
 import com.dsh.pinyin.engine.ImeEngine;
 import com.dsh.pinyin.engine.ModelSerializer;
+import com.dsh.pinyin.engine.PinyinSyllables;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -181,16 +182,19 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 用户打 `lxygwqf` 想拼「落霞与孤鹜齐飞」，而「落」在 l 开头的几百个字里
      * 排第 55 —— 一个首字母的信息量根本不够定位中低频字。与其让用户去几百个
      * 候选里翻，不如让他就地补全：**开始横向滑候选**（说明他在挑字）时，把光标
-     * 移到当前这一段（第一个候选吃掉的那几个字母）后面，再敲的字母就插在这里。
-     * 于是 `lxygwqf` + 敲 `uo` 变成 `luoxygwqf`，「落」从第 55 名升到第 15 名。
+     * 移到**开头这一个音节**后面，再敲的字母就插在这里。于是 `lxygwqf` + 敲 `uo`
+     * 变成 `luoxygwqf`，「落」从第 55 名升到第 15 名。
+     *
+     * 这个"一段"的长度按音节算（PinyinSyllables.firstSegmentLength），**不取候选
+     * 吃掉几个字母**：候选吃掉的是一整个词的长度，打 `xygwqf` 时排第一的可能是一条
+     * 三字简拼（x-y-g），于是光标被摆到 `xyg` 后面 —— 可 `xyg` 根本不是一个音节的
+     * 读法，用户要补的只是 `x`（「霞」的声母），敲 `ia` 就该得到 `xia`。
      *
      * 选完一个字之后光标**不回到 -1**，而是跟着被吃掉的那一段往前挪，停在
      * 剩下拼音的接缝上：在 `luo|xygwqf` 上选掉「落」（吃掉 luo），编辑点就落到
      * `xygwqf` 的开头。回到 -1 是不行的 —— 下一次候选栏的滚动回调会把它重新
-     * 算成"当前第一个候选吃掉几个字母"，那个数随候选变（「下」是 1、有的词是 2
-     * 或 3），跟用户编辑到哪儿毫无关系，光标就会跳到用户没选过的位置。
-     * 停在接缝上时 enterEditModeAtCurrentSegment() 会因为 editCursor >= 0 直接
-     * 返回，位置就稳住了。
+     * 算一遍，光标就会跳到用户没选过的位置。停在接缝上时
+     * enterEditModeAtCurrentSegment() 会因为 editCursor >= 0 直接返回，位置就稳住了。
      */
     private int editCursor = -1;
     /** 下一次刷新候选栏时，无条件把候选栏的横向滚动退回开头。 */
@@ -638,17 +642,34 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 进入"补全当前这一段"的编辑模式：光标停在第一个候选吃掉的那几个字母后面。
+     * 进入"补全当前这一段"的编辑模式：光标停在**开头这一个音节**的后面。
      *
-     * 取第一个候选的 consumed 是因为那正是"目前能确认的这一段" —— 打 lxygwqf 时
-     * 第一个候选是「了」（吃掉 l），光标就落在 l 后面，再敲 uo 就成了 luo。
+     * 这一段有多长由 {@link PinyinSyllables#firstSegmentLength} 算：`lxygwqf` 的
+     * `l` 是一个声母（1），`luoxygwqf` 的 `luo` 是一个完整音节（3），`zho` 是
+     * `zhong` 的前缀（3）。
+     *
+     * 以前这里取的是"第一个候选吃掉几个字母"，那是**整个词**的长度 —— 打
+     * `xygwqf` 时排第一的可能是一条三字简拼（x-y-g，比如「下一个」），光标就被
+     * 摆到了 `xyg` 后面。可用户要补的是当前这一个字：`x` 只能是「霞」的声母，
+     * 光标该在 `x` 后面，敲 `ia` 补成 `xia`。候选吃多少字母和"我在补哪个字"
+     * 本来就是两件事，不该混在一起。
      */
     private void enterEditModeAtCurrentSegment() {
-        if (editCursor >= 0 || currentCandidates.isEmpty() || composing.isEmpty()) {
+        if (editCursor >= 0 || composing.isEmpty()) {
             return;
         }
-        editCursor = Math.min(Math.max(currentCandidates.get(0).consumed, 0), composing.length());
+        editCursor = segmentEnd();
         refreshComposing();
+    }
+
+    /**
+     * 开头这一个音节到哪儿结束 —— 编辑光标就该停在那儿。
+     *
+     * 判定在 {@link PinyinSyllables#firstSegmentLength}：`l` 是声母（1）、
+     * `luo` 是完整音节（3）、`zho` 是 zhong 的前缀（3）、`xy` 什么都不是（1）。
+     */
+    private int segmentEnd() {
+        return Math.min(PinyinSyllables.firstSegmentLength(composing), composing.length());
     }
 
     private void refreshCandidates() {
@@ -1760,11 +1781,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
         // 剩下没被吃掉的字母要留在输入框里接着拼，而不是跟着一起清空
         composing = normalized.substring(consumed);
-        // 编辑点跟着被吃掉的那一段往左挪：用户是在第 editCursor 个字母那儿编辑的，
-        // 前面这段字母已经上屏了，编辑点自然要往前挪 consumed 个字母。挪到剩下的
-        // 拼音最前面就是 0 —— 那正是"上一个词"和"下一段"之间的接缝。
+        // 编辑点重新落到"下一个字的首音节"后面：在 luo|xygwqf 上选掉「落」
+        // （吃掉 luo）之后剩下 xygwqf，光标停在 x 后面，接着敲 ia 就补成 xia（霞）。
+        // 逐字往下打一整句就是这么走通的。
+        //
+        // 注意不能复位成 -1：那样候选栏下一次滚动回调就会把它重新算一遍，光标
+        // 会跳到用户没选过的位置上。停在音节边界上（>= 0）时
+        // enterEditModeAtCurrentSegment() 会直接返回，位置就稳住了。
         if (editCursor >= 0) {
-            editCursor = Math.max(0, Math.min(editCursor, normalized.length()) - consumed);
+            editCursor = segmentEnd();
         }
         // 接下来这一屏是全新的候选，横向滚动退回开头
         snapCandidateBar = true;
