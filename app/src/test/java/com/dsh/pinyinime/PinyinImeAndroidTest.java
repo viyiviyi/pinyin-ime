@@ -364,6 +364,115 @@ public class PinyinImeAndroidTest {
                 + (rankAfter + 1), rankAfter >= 0 && rankAfter < rankBefore);
     }
 
+    /**
+     * 选完一个字之后，编辑点必须停在"这个词和下一段之间的接缝"上。
+     *
+     * 用户报的现场：`lxygwqf` → 滑一下候选 → 补 `uo` 成 `luoxygwqf` → 选「落」。
+     * 剩下的 `xygwqf` 是对的（那一处 1.0.36 修好了），但光标停在了 g 后面。
+     * 原因：选完之后编辑点被清成"没在编辑"（-1），紧接着候选栏的滚动回调又把它
+     * 重新算成"当前第一个候选吃掉几个字母" —— 那个数随候选变（实测同一个 xygwqf，
+     * 干净时第一名「下」吃 1 个、让用户先选过「霞」之后会变成 2 个，用户机器上
+     * 那个吃 3 个，正是"停在 g 后面"），跟用户刚才编辑到哪儿毫无关系。
+     *
+     * 现在选完就把编辑点挪到接缝上（`luo|xygwqf` 选掉 luo 之后 = `|xygwqf`）。
+     * 滚动回调再进来时 enterEditModeAtCurrentSegment() 会因为 editCursor >= 0
+     * 直接返回，位置不会被重算 —— 这条断言就是防它退回去的。
+     */
+    @Test
+    public void 选完字之后光标停在接缝上() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("== 干净词库 ==\n");
+        走一遍落字流程(service, sb);
+
+        assertEquals("「落」吃掉 luo，剩下 xygwqf", "xygwqf", service.composingForTest());
+        assertEquals("编辑点该落在「落」和剩下拼音的接缝上",
+                0, service.editCursorForTest());
+        assertEquals("|xygwqf", service.composingViewTextForTest());
+        assertEquals("新一屏候选要退回开头", 0, service.candidateScrollXForTest());
+
+        // 候选栏的滚动回调（ViewTreeObserver 在下一帧派发）这时要是来一次，
+        // 不能把光标重新拽到"第一个候选吃掉几个字母"的位置上
+        service.enterEditModeForTest();
+        sb.append("再派发一次滚动回调之后 editCursor=").append(service.editCursorForTest())
+                .append(" 显示=").append(service.composingViewTextForTest()).append('\n');
+        assertEquals("滚动回调不能把编辑点重算到别处", 0, service.editCursorForTest());
+        assertEquals("|xygwqf", service.composingViewTextForTest());
+
+        // 让用户先在首字母串上选一次「霞」，引擎会把这条用户词记下来，
+        // xygwqf 的第一名就换人了 —— 编辑点照样得停在接缝上，不能随候选变
+        sb.append("\n== 用户选过「霞」之后，第一名换人 ==\n");
+        typeAndPick(service, "xygwqf", "霞");
+        走一遍落字流程(service, sb);
+        service.enterEditModeForTest();
+        sb.append("再派发一次滚动回调之后 editCursor=").append(service.editCursorForTest())
+                .append(" 显示=").append(service.composingViewTextForTest()).append('\n');
+        assertEquals("xygwqf", service.composingForTest());
+        assertEquals("候选换了，编辑点还是得停在接缝上", 0, service.editCursorForTest());
+        assertEquals("|xygwqf", service.composingViewTextForTest());
+
+        java.nio.file.Path out = java.nio.file.Paths.get("build", "edit-state.txt");
+        java.nio.file.Files.createDirectories(out.getParent());
+        java.nio.file.Files.write(out, sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /** 没进编辑模式就选词，不该无端冒出一个光标来。 */
+    @Test
+    public void 没进编辑模式选完字不冒出光标() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+
+        clearComposing(service);
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        List<String> candidates = service.currentCandidatesForTest();
+        int index = candidates.indexOf("你");
+        assertTrue("候选里应该有「你」，实际：" + candidates.subList(0, 5), index >= 0);
+        service.selectCandidateForTest(index);
+        shadowOf(Looper.getMainLooper()).idle();
+
+        assertEquals("hao", service.composingForTest());
+        assertEquals("没进过编辑模式，就不该有光标", -1, service.editCursorForTest());
+        assertEquals("hao", service.composingViewTextForTest());
+    }
+
+    /**
+     * 走一遍用户报的那串操作：`lxygwqf` → 滑一下 → 补 `uo` → 选「落」。
+     * 顺手把每一拍的现场记进报告里，出问题的时候有据可查。
+     */
+    private static void 走一遍落字流程(PinyinInputMethod service, StringBuilder sb) {
+        clearComposing(service);
+        for (char c : "lxygwqf".toCharArray()) {
+            service.onLetter(c);
+        }
+        service.enterEditModeForTest();          // 等价于用户横向滑了一下候选栏
+        service.onLetter('u');
+        service.onLetter('o');
+        shadowOf(Looper.getMainLooper()).idle();
+
+        List<String> candidates = service.currentCandidatesForTest();
+        int index = candidates.indexOf("落");
+        assertTrue("补全之后候选里应该有「落」", index >= 0);
+        sb.append("补成 ").append(service.composingForTest())
+                .append("（显示 ").append(service.composingViewTextForTest()).append("）")
+                .append("，「落」第 ").append(index + 1).append(" 位，吃掉 ")
+                .append(service.candidateConsumedForTest().get(index)).append(" 个字母\n");
+
+        service.selectCandidateForTest(index);
+        shadowOf(Looper.getMainLooper()).idle();
+
+        List<String> consumed = service.candidateConsumedForTest();
+        sb.append("选完之后 composing=").append(service.composingForTest())
+                .append(" editCursor=").append(service.editCursorForTest())
+                .append(" 显示=").append(service.composingViewTextForTest())
+                .append(" scrollX=").append(service.candidateScrollXForTest()).append('\n');
+        sb.append("接下来这批候选(词:吃掉几个字母)=")
+                .append(consumed.subList(0, Math.min(8, consumed.size()))).append('\n');
+    }
+
     @Test
     public void 拼音打完再按键会接着算候选() throws Exception {
         PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();

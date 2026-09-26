@@ -184,9 +184,17 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 移到当前这一段（第一个候选吃掉的那几个字母）后面，再敲的字母就插在这里。
      * 于是 `lxygwqf` + 敲 `uo` 变成 `luoxygwqf`，「落」从第 55 名升到第 15 名。
      *
-     * 选完一个字之后光标复位，因为他要处理的已经是下一段了。
+     * 选完一个字之后光标**不回到 -1**，而是跟着被吃掉的那一段往前挪，停在
+     * 剩下拼音的接缝上：在 `luo|xygwqf` 上选掉「落」（吃掉 luo），编辑点就落到
+     * `xygwqf` 的开头。回到 -1 是不行的 —— 下一次候选栏的滚动回调会把它重新
+     * 算成"当前第一个候选吃掉几个字母"，那个数随候选变（「下」是 1、有的词是 2
+     * 或 3），跟用户编辑到哪儿毫无关系，光标就会跳到用户没选过的位置。
+     * 停在接缝上时 enterEditModeAtCurrentSegment() 会因为 editCursor >= 0 直接
+     * 返回，位置就稳住了。
      */
     private int editCursor = -1;
+    /** 下一次刷新候选栏时，无条件把候选栏的横向滚动退回开头。 */
+    private boolean snapCandidateBar;
     private boolean english;
     private List<ImeEngine.Candidate> currentCandidates = Collections.emptyList();
     /** 联想开关。默认开着 —— 一个中文输入法上屏之后不接着猜下一个词是说不过去的。 */
@@ -653,7 +661,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         //
         // 但**正在补全拼音的时候不能退**：用户是滑到一半发现"这段拼音不对"才进
         // 编辑模式的，每敲一个字母就把他弹回开头，等于每敲一下都要重新滑一遍。
-        if (candidateScroll != null && editCursor < 0) {
+        // 选完一个词是例外：那时给的是一批新候选，不管编辑点停在哪儿都要退回去，
+        // 所以 commitCandidate() 会单独把这个标志立起来。
+        boolean snap = editCursor < 0 || snapCandidateBar;
+        snapCandidateBar = false;
+        if (candidateScroll != null && snap) {
             candidateScroll.scrollTo(0, 0);
         }
         // 面板打开的时候，候选栏让给"回键盘"那个图标
@@ -1748,8 +1760,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
         // 剩下没被吃掉的字母要留在输入框里接着拼，而不是跟着一起清空
         composing = normalized.substring(consumed);
-        // 这一个字已经选完了，接下来要处理的是下一段 —— 光标复位
-        editCursor = -1;
+        // 编辑点跟着被吃掉的那一段往左挪：用户是在第 editCursor 个字母那儿编辑的，
+        // 前面这段字母已经上屏了，编辑点自然要往前挪 consumed 个字母。挪到剩下的
+        // 拼音最前面就是 0 —— 那正是"上一个词"和"下一段"之间的接缝。
+        if (editCursor >= 0) {
+            editCursor = Math.max(0, Math.min(editCursor, normalized.length()) - consumed);
+        }
+        // 接下来这一屏是全新的候选，横向滚动退回开头
+        snapCandidateBar = true;
         refreshComposing();
         refreshCandidates();
         syncPrecedingText();
@@ -2166,6 +2184,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         java.util.List<String> out = new java.util.ArrayList<>();
         for (ImeEngine.Candidate candidate : currentCandidates) {
             out.add(candidate.word);
+        }
+        return out;
+    }
+
+    /** 当前候选词各自吃掉几个字母，形如「落:3」。 */
+    List<String> candidateConsumedForTest() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (ImeEngine.Candidate candidate : currentCandidates) {
+            out.add(candidate.word + ":" + candidate.consumed);
         }
         return out;
     }
