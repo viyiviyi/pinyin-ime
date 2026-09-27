@@ -237,14 +237,15 @@ public class KeyboardView extends View {
                     // 让出来的宽度全给退格 —— 退格要长按连发，而且点偏的代价是删错字，
                     // 是最该宽的那一个。
                     new KeySpec("⇧", 1.0f, CODE_SHIFT),
-                    // 上滑这一排是「＋－‘“：；、」，七个符号对七个键。
-                    // 引号用的是中文那对（‘ “），英文模式下转成 ' " ——
-                    // 和「，」「。」一个路子，中文模式下键面和输出都是中文标点。
+                    // 上滑这一排是「＋－＇＂：；、」，七个符号对七个键。
+                    // 引号用的是**全角形**（＇＂），不是中文排版那对弯引号（‘ “）——
+                    // 弯引号只在符号页的「中文」分类里，字母排上这一层要的是"和别的键
+                    // 一样：中文全角、英文半角"，混进一对特例就又要单独记一条规则。
                     new KeySpec("z", "＋", 'z').withDown("＋"),
                     // － 的全角形中文里不用，下滑给破折号
                     new KeySpec("x", "－", 'x').withDown("——"),
-                    new KeySpec("c", "‘", 'c').withDown("‘"),
-                    new KeySpec("v", "“", 'v').withDown("“"),
+                    new KeySpec("c", "＇", 'c').withDown("＇"),
+                    new KeySpec("v", "＂", 'v').withDown("＂"),
                     new KeySpec("b", "：", 'b').withDown("："),
                     new KeySpec("n", "；", 'n').withDown("；"),
                     // 顿号没有半角对应，也就没有"另一个宽度"可给，所以它没有下滑
@@ -1015,9 +1016,9 @@ public class KeyboardView extends View {
      * 它们在中文模式下曾经还是半角。
      */
     private static final String FULL_PUNCT =
-            "，。？！：；（）【】《》“”‘’～［］＠＃＄％＆＊＋－＝＼";
+            "，。？！：；（）【】《》“”‘’～［］＠＃＄％＆＊＋－＝＼＇＂";
     private static final String HALF_PUNCT =
-            ",.?!:;()[]<>\"\"''~[]@#$%&*+-=\\";
+            ",.?!:;()[]<>\"\"''~[]@#$%&*+-=\\'\"";
 
     /** 把全角标点换成半角；表里没有的字符原样保留。 */
     private static String toHalfWidth(String text) {
@@ -1040,6 +1041,16 @@ public class KeyboardView extends View {
      */
     static String toHalfWidthForTest(String text) {
         return toHalfWidth(text);
+    }
+
+    /** 全角表原文，给"两张表必须一一对应"那条测试用。 */
+    static String fullPunctForTest() {
+        return FULL_PUNCT;
+    }
+
+    /** 半角表原文。 */
+    static String halfPunctForTest() {
+        return HALF_PUNCT;
     }
 
     /**

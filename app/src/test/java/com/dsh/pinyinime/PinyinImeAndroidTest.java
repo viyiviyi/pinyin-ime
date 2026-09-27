@@ -1049,16 +1049,42 @@ public class PinyinImeAndroidTest {
     public void 引号也有对应的另一个宽度() {
         KeyboardView view = newKeyboard();
 
-        assertEquals("单引号上滑该是中文的左单引号", "‘", view.shownSwipeForTest("c"));
+        assertEquals("单引号上滑该是全角", "＇", view.shownSwipeForTest("c"));
         assertEquals("单引号下滑该是半角", "'", view.shownSwipeDownForTest("c"));
-        assertEquals("双引号上滑该是中文的左双引号", "“", view.shownSwipeForTest("v"));
+        assertEquals("双引号上滑该是全角", "＂", view.shownSwipeForTest("v"));
         assertEquals("双引号下滑该是半角", "\"", view.shownSwipeDownForTest("v"));
 
         view.setEnglish(true);
         assertEquals("英文下单引号上滑该是半角", "'", view.shownSwipeForTest("c"));
-        assertEquals("英文下单引号下滑该是全角", "‘", view.shownSwipeDownForTest("c"));
+        assertEquals("英文下单引号下滑该是全角", "＇", view.shownSwipeDownForTest("c"));
         assertEquals("英文下双引号上滑该是半角", "\"", view.shownSwipeForTest("v"));
-        assertEquals("英文下双引号下滑该是全角", "“", view.shownSwipeDownForTest("v"));
+        assertEquals("英文下双引号下滑该是全角", "＂", view.shownSwipeDownForTest("v"));
+    }
+
+    /**
+     * 全半角两张表必须一一对应。
+     *
+     * 转换是按下标对起来的（`HALF_PUNCT.charAt(FULL_PUNCT.indexOf(c))`），所以
+     * 少写一个字符不是"漏了那个字符"这么轻 —— 后面全部错位，一整片符号会转成
+     * 别的字符。而且错位之后单看某一个字符的测试往往是绿的（除非正好挑中错开的
+     * 那一个），只有整表对一遍才看得出来。
+     */
+    @Test
+    public void 全半角两张表一一对应() {
+        String full = KeyboardView.fullPunctForTest();
+        String half = KeyboardView.halfPunctForTest();
+        assertEquals("两张表必须一样长，实际全角 " + full.length() + " / 半角 " + half.length(),
+                full.length(), half.length());
+
+        for (int i = 0; i < full.length(); i++) {
+            char f = full.charAt(i);
+            char h = half.charAt(i);
+            assertEquals("全角表里不该有重复的「" + f + "」，重复了 indexOf 只会认第一个",
+                    i, full.indexOf(f));
+            assertEquals("「" + f + "」该转成「" + h + "」",
+                    String.valueOf(h), KeyboardView.toHalfWidthForTest(String.valueOf(f)));
+            assertTrue("半角那一列不该出现非 ASCII 字符：「" + h + "」", h < 0x7F);
+        }
     }
 
     /** 全是数字就当成数字那一排（它们的全半角不参与切换）。 */
