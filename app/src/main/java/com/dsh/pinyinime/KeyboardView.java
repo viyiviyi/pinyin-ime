@@ -100,6 +100,11 @@ public class KeyboardView extends View {
     /** 网格页右边那一列（加减等号、回键盘）。 */
     private static final int AREA_SIDE = 3;
 
+    /** 引号键出的中文引号是分左右的，每次换了边要记着。见 {@link #quoteOutputOf}。 */
+    private static final int QUOTE_NONE = 0;
+    private static final int QUOTE_SINGLE = 1;
+    private static final int QUOTE_DOUBLE = 2;
+
     /** 一行按键：标签 + 上滑字符 + 宽度权重 + 动作码。 */
     private static final class KeySpec {
         final String label;
@@ -118,6 +123,14 @@ public class KeyboardView extends View {
         /** 上滑触发的是动作而不是字符时，动作码写在这里；0 表示上滑就是出字符。 */
         final int swipeCode;
         /**
+         * 这个键是个引号键，值是 {@link #QUOTE_SINGLE} 或 {@link #QUOTE_DOUBLE}。
+         *
+         * 引号特殊在**中文引号分左右**（「‘」和「’」是两个字符，不是同一个字符的
+         * 两种宽度），一个下滑手势要给出一左一右交替，所以它的输出不是标签里那个
+         * 死字符，得看上一次出的是哪一边。见 {@link #quoteOutputOf}。
+         */
+        final int quoteKind;
+        /**
          * 英文模式下换用的主字符；null 表示只做"全角转半角"。
          *
          * 需要它的原因：中文的「。」转半角就是「.」，而底排本来就有一个「.」键
@@ -131,7 +144,7 @@ public class KeyboardView extends View {
         final String englishLabel;
 
         KeySpec(String label, String swipeLabel, String downLabel, float weight, int code,
-                int swipeCode, String englishLabel) {
+                int swipeCode, String englishLabel, int quoteKind) {
             this.label = label;
             this.swipeLabel = swipeLabel;
             this.downLabel = downLabel;
@@ -139,6 +152,12 @@ public class KeyboardView extends View {
             this.code = code;
             this.swipeCode = swipeCode;
             this.englishLabel = englishLabel;
+            this.quoteKind = quoteKind;
+        }
+
+        KeySpec(String label, String swipeLabel, String downLabel, float weight, int code,
+                int swipeCode, String englishLabel) {
+            this(label, swipeLabel, downLabel, weight, code, swipeCode, englishLabel, QUOTE_NONE);
         }
 
         KeySpec(String label, String swipeLabel, float weight, int code, int swipeCode,
@@ -174,7 +193,14 @@ public class KeyboardView extends View {
          * 满屏的键位表会变得没法读 —— 哪些键有下滑也看不出来。
          */
         KeySpec withDown(String down) {
-            return new KeySpec(label, swipeLabel, down, weight, code, swipeCode, englishLabel);
+            return new KeySpec(label, swipeLabel, down, weight, code, swipeCode, englishLabel,
+                    quoteKind);
+        }
+
+        /** 照抄一份，标记成引号键（值为 {@link #QUOTE_SINGLE} 或 {@link #QUOTE_DOUBLE}）。 */
+        KeySpec withQuote(int kind) {
+            return new KeySpec(label, swipeLabel, downLabel, weight, code, swipeCode,
+                    englishLabel, kind);
         }
 
         /**
@@ -185,7 +211,7 @@ public class KeyboardView extends View {
          */
         KeySpec withWeight(float newWeight) {
             return new KeySpec(label, swipeLabel, downLabel, newWeight, code, swipeCode,
-                    englishLabel);
+                    englishLabel, quoteKind);
         }
     }
 
@@ -196,9 +222,14 @@ public class KeyboardView extends View {
      * 往下拉出 {@code downLabel}（提示画在**右下角**）。两者互不打扰 —— 位置本身
      * 就说明了该往哪边滑。
      *
-     * 下滑那一层的分工是这样的：**上滑字符有半角/全角之分的，下滑就出另一个宽度**
-     * （中文下半角、英文下全角）；没有宽度之分的（破折号、￥、省略号、^），下滑出
-     * 的是中文排版里那个对应字符。
+     * 两层之间是"同一个字符的两种宽度"：中文模式下上滑全角、下滑半角，英文反过来。
+     *
+     * **但有一批字符只有半角**：`@ # $ % & * + - = \`。它们是打密码、写代码、
+     * 填命令行要用的，中文模式下换成全角，密码就输了也进不去 —— 而全角半角在手机上
+     * 长得太像，用户看不出问题出在哪。所以这些字符两个模式都是半角，也没有下滑。
+     *
+     * 引号是另一个特例，但不是"少一层"而是"换一边"：中文引号分左右，
+     * 两个手势给的是 {@code ‘ ’} / {@code “ ”} 一左一右交替，见 {@link #quoteOutputOf}。
      */
     private static final KeySpec[][] LETTERS_LAYOUT = {
             {
@@ -216,19 +247,18 @@ public class KeyboardView extends View {
                     // a 和 l 加宽 1.3 倍。它们在小指最外侧，又挨着屏幕边缘，
                     // 标准宽度下最容易点偏 —— 而点偏的代价是整整一个字母。
                     //
-                    // 上滑这一排是「～＠＃＄％＆＊（）」，正好九个符号对九个键；
-                    // 下滑各给另一个宽度，只有 $ % 例外（见各自的注释）。
+                    // 上滑这一排是「～@#$%&*（）」，正好九个符号对九个键。
+                    // 除了 ～ （ ） 是中文标点，其余都是半角 ASCII —— 见类头那段说明。
                     new KeySpec("a", "～", 1.3f, 'a').withDown("～"),
-                    new KeySpec("s", "＠", 's').withDown("＠"),
-                    new KeySpec("d", "＃", 'd').withDown("＃"),
-                    // $ 和 % 的全角形（＄％）中文里根本不用，下滑给的是真正会打的
-                    // 那两个：人民币号和省略号。它们不是"另一个宽度"，所以键角上要
-                    // 写出来 —— 光看右上角的 ＄ 猜不到下滑是￥。
-                    new KeySpec("f", "＄", 'f').withDown("￥"),
-                    new KeySpec("g", "％", 'g').withDown("……"),
-                    new KeySpec("h", "＆", 'h').withDown("＆"),
-                    // * 同理：＊ 的全角形没用，下滑给 ^（上标）
-                    new KeySpec("j", "＊", 'j').withDown("^"),
+                    new KeySpec("s", "@", 's'),
+                    new KeySpec("d", "#", 'd'),
+                    // $ 和 % 两个键的下滑给的不是"另一个宽度"，而是中文里真正会打的
+                    // 那两个字符：人民币号和省略号。它们猜不出来，所以键角上要写出来。
+                    new KeySpec("f", "$", 'f').withDown("￥"),
+                    new KeySpec("g", "%", 'g').withDown("……"),
+                    new KeySpec("h", "&", 'h'),
+                    // * 同理，下滑给 ^（上标）
+                    new KeySpec("j", "*", 'j').withDown("^"),
                     new KeySpec("k", "（", 'k').withDown("（"),
                     new KeySpec("l", "）", 1.3f, 'l').withDown("）"),
             },
@@ -237,15 +267,17 @@ public class KeyboardView extends View {
                     // 让出来的宽度全给退格 —— 退格要长按连发，而且点偏的代价是删错字，
                     // 是最该宽的那一个。
                     new KeySpec("⇧", 1.0f, CODE_SHIFT),
-                    // 上滑这一排是「＋－＇＂：；、」，七个符号对七个键。
-                    // 引号用的是**全角形**（＇＂），不是中文排版那对弯引号（‘ “）——
-                    // 弯引号只在符号页的「中文」分类里，字母排上这一层要的是"和别的键
-                    // 一样：中文全角、英文半角"，混进一对特例就又要单独记一条规则。
-                    new KeySpec("z", "＋", 'z').withDown("＋"),
-                    // － 的全角形中文里不用，下滑给破折号
-                    new KeySpec("x", "－", 'x').withDown("——"),
-                    new KeySpec("c", "＇", 'c').withDown("＇"),
-                    new KeySpec("v", "＂", 'v').withDown("＂"),
+                    // 上滑这一排是「+-'"：；、」，七个符号对七个键
+                    new KeySpec("z", "+", 'z'),
+                    // - 的全角形中文里不用，下滑给破折号
+                    new KeySpec("x", "-", 'x').withDown("——"),
+                    // 引号：中文那对分左右，两个手势交替给「‘ ’」/「“ ”」；
+                    // 半角那一个在另一个方向。标签里写的是左引号，只为让"两张表、
+                    // 有没有另一个宽度"那几条扫描测试能按普通键处理它。
+                    new KeySpec("c", "‘", 'c').withDown("‘")
+                            .withQuote(QUOTE_SINGLE),
+                    new KeySpec("v", "“", 'v').withDown("“")
+                            .withQuote(QUOTE_DOUBLE),
                     new KeySpec("b", "：", 'b').withDown("："),
                     new KeySpec("n", "；", 'n').withDown("；"),
                     // 顿号没有半角对应，也就没有"另一个宽度"可给，所以它没有下滑
@@ -264,11 +296,11 @@ public class KeyboardView extends View {
                     new KeySpec("中/英", 1f, CODE_LANGUAGE),
                     // 逗号上滑开数字键盘
                     new KeySpec("，", "123", 1f, 0, CODE_PAGE_NUMBERS),
-                    // 下划线键，上滑是等号
-                    new KeySpec("_", "＝", 1f, 0).withDown("＝"),
+                    // 下划线键，上滑是等号（半角，和别的 ASCII 符号一样）
+                    new KeySpec("_", "=", 1f, 0),
                     new KeySpec("空格", 1f, CODE_SPACE),
-                    // 斜杠键，上滑是反斜杠
-                    new KeySpec("/", "＼", 1f, 0).withDown("＼"),
+                    // 斜杠键，上滑是反斜杠（同上）
+                    new KeySpec("/", "\\", 1f, 0),
                     // 点号键，上滑是感叹号。以前这里写的是半角「!」，
                     // 于是中文模式下整个键盘上找不到一个「！」
                     new KeySpec(".", "！", 1f, 0).withDown("！"),
@@ -1007,18 +1039,19 @@ public class KeyboardView extends View {
     /**
      * 全角标点，和下面那行一一对应。
      *
-     * 只收有明确半角对应的。顿号、省略号、破折号没进来 —— 它们是中文特有的，
-     * 硬凑一个近似字符（「、」变「\」之类）比不改还怪。
+     * **只收中文标点，不收"全角 ASCII 符号"。** `＠＃＄％＆＊＋－＝＼＇＂` 这些
+     * 字符进过一次表，又拿出去了：它们是打密码、写代码、填命令行要用的，中文模式下
+     * 换成全角，密码就输了也进不去 —— 而全角半角在手机上长得太像，用户看不出问题
+     * 出在哪。所以 `@ # $ % & * + - = \` 两个模式都出半角，键面上也不给全角形。
+     *
+     * 顿号、省略号、破折号没进来 —— 它们是中文特有的，硬凑一个近似字符
+     * （「、」变「\」之类）比不改还怪。
      *
      * 这张表是**上下两层滑动共用的**：上滑字符在中文模式下显示全角形、英文模式下
-     * 转半角；下滑字符反过来，中文转半角、英文用全角形。所以表里漏一个字符，
-     * 那一对就有一边是错的 —— 「引号、@ # & + = \」这几个就是漏了之后补进来的：
-     * 它们在中文模式下曾经还是半角。
+     * 转半角；下滑字符反过来。所以表里漏一个字符，那一对就有一边是错的。
      */
-    private static final String FULL_PUNCT =
-            "，。？！：；（）【】《》“”‘’～［］＠＃＄％＆＊＋－＝＼＇＂";
-    private static final String HALF_PUNCT =
-            ",.?!:;()[]<>\"\"''~[]@#$%&*+-=\\'\"";
+    private static final String FULL_PUNCT = "，。？！：；（）【】《》“”‘’～［］";
+    private static final String HALF_PUNCT = ",.?!:;()[]<>\"\"''~[]";
 
     /** 把全角标点换成半角；表里没有的字符原样保留。 */
     private static String toHalfWidth(String text) {
@@ -1089,6 +1122,11 @@ public class KeyboardView extends View {
 
     /** 上滑实际会打出的字符。 */
     private String swipeOutputOf(Key key) {
+        if (key.spec != null && key.spec.quoteKind != QUOTE_NONE) {
+            // 引号键：中文出下一个中文引号，英文出半角那一个
+            return english ? asciiQuote(key.spec.quoteKind)
+                    : quoteOutputOf(key.spec.quoteKind);
+        }
         return displayText(key.swipeLabel);
     }
 
@@ -1110,7 +1148,70 @@ public class KeyboardView extends View {
         if (key.downLabel == null) {
             return null;
         }
+        if (key.spec != null && key.spec.quoteKind != QUOTE_NONE) {
+            // 引号键反过来：中文出半角，英文出下一个中文引号
+            return english ? quoteOutputOf(key.spec.quoteKind)
+                    : asciiQuote(key.spec.quoteKind);
+        }
         return english ? key.downLabel : toHalfWidth(key.downLabel);
+    }
+
+    // ------------------------------------------------------------ 引号 ----
+
+    /**
+     * 中文引号是**分左右**的，而一个键只有两层，所以两层轮流给左右两边。
+     *
+     * 这不是"同一个字符的两种宽度"，是**两个字符**：`‘` 和 `’` 是两个码位，
+     * 换成半角之后都是 `'`，靠宽度分不出来。所以得记着上一次出的是哪一边，
+     * 下一次换一边 —— 用户打「他说」之后想要的必然是右引号，不该再给一个左引号。
+     *
+     * 状态**按引号种类分开**（单引号、双引号各记一份）：`‘…“…”…’` 这种嵌套是常态，
+     * 用一个开关两对引号共用一个计数，嵌套一层就错位了。
+     */
+    private boolean singleQuoteOpen = true;
+    private boolean doubleQuoteOpen = true;
+
+    private boolean quoteOpen(int kind) {
+        return kind == QUOTE_SINGLE ? singleQuoteOpen : doubleQuoteOpen;
+    }
+
+    /** 下一次这个引号键会打出的中文引号。**只看不改** —— 每画一帧都会调它。 */
+    private String quoteOutputOf(int kind) {
+        boolean open = quoteOpen(kind);
+        if (kind == QUOTE_SINGLE) {
+            return open ? "‘" : "’";
+        }
+        return open ? "“" : "”";
+    }
+
+    /** 半角那一个。它不分左右，所以不参与交替。 */
+    private static String asciiQuote(int kind) {
+        return kind == QUOTE_SINGLE ? "'" : "\"";
+    }
+
+    /**
+     * 真的打出一个中文引号了，把状态换到另一边。
+     *
+     * 必须和"画提示"分开：{@link #quoteOutputOf} 每帧都被调用，边翻边画的话
+     * 键面上的提示会自己闪，而且每帧翻一次等于没翻。
+     */
+    private void flipQuote(int kind) {
+        if (kind == QUOTE_SINGLE) {
+            singleQuoteOpen = !singleQuoteOpen;
+        } else {
+            doubleQuoteOpen = !doubleQuoteOpen;
+        }
+    }
+
+    /**
+     * 引号左右重新从头开始：下一次是左引号。
+     *
+     * 换输入框时调用。上一个输入框里打了一半的引号，和这一个没关系 ——
+     * 新输入框里的第一对引号当然该从左引号开始。
+     */
+    void resetQuotePairing() {
+        singleQuoteOpen = true;
+        doubleQuoteOpen = true;
     }
 
     /**
@@ -1388,6 +1489,7 @@ public class KeyboardView extends View {
                 if (down == null) {
                     return true;
                 }
+                int quoted = quoteFor(down, dir);
                 if (dir == SWIPE_UP && down.swipeCode != 0) {
                     // 上滑绑的是动作（比如逗号上滑开数字键盘），不是字符
                     handleSwipeAction(down.swipeCode);
@@ -1396,10 +1498,16 @@ public class KeyboardView extends View {
                     if (listener != null) {
                         listener.onSwipe(swipeOutputOf(down));
                     }
+                    if (quoted != QUOTE_NONE) {
+                        flipQuote(quoted);
+                    }
                 } else if (dir == SWIPE_DOWN && down.downLabel != null) {
                     String text = swipeDownOutputOf(down);
                     if (listener != null && text != null) {
                         listener.onSwipe(text);
+                    }
+                    if (quoted != QUOTE_NONE) {
+                        flipQuote(quoted);
                     }
                 } else if (!alreadyRepeated) {
                     // 普通按下：用手指松开时所在的那个键。
@@ -1429,6 +1537,20 @@ public class KeyboardView extends View {
 
     private Key keyAt(float x, float y) {
         return keyIn(keys, x, y);
+    }
+
+    /**
+     * 这一次滑动打出的是不是中文引号；是就返回引号种类，用来翻转左右。
+     *
+     * 引号键的两个方向一边是中文引号、一边是半角引号，而且**中文模式下的上滑和
+     * 英文模式下的下滑**才是中文那一个 —— 光看方向判断不了，得连模式一起看。
+     */
+    private int quoteFor(Key key, int dir) {
+        if (key.spec == null || key.spec.quoteKind == QUOTE_NONE) {
+            return QUOTE_NONE;
+        }
+        boolean chinese = (dir == SWIPE_UP) != english;
+        return chinese ? key.spec.quoteKind : QUOTE_NONE;
     }
 
     // ----------------------------------------------------- 网格页的触摸 ----

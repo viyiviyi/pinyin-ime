@@ -446,6 +446,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (keyboard != null) {
             // 上次可能停在数字页或符号页，换个输入框该从字母页重新开始
             keyboard.resetPage();
+            // 中文引号左右交替的计数也跟着重来：新输入框里的第一对引号该是左引号
+            keyboard.resetQuotePairing();
         }
         if (engine != null) {
             engine.setPackage(attribute == null ? "" : attribute.packageName);
@@ -1859,9 +1861,23 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             commitText(String.valueOf(c));
             return;
         }
-        // 拼音不分大小写，按下 shift 打完一个字母就复位
-        if (keyboard != null && keyboard.isShifted()) {
-            keyboard.setShifted(false);
+        // 中文模式下切到大写，字母键给的是**大写字母本身**，不是拼音。
+        //
+        // 大写和小写对拼音是同一个音节（`Ni` 和 `ni` 都拼「你」），所以早先这里
+        // 把 shift 当成"打完一个字母就复位、字母照样进拼音串"。可用户按下 ⇧ 想要
+        // 的从来不是"把拼音首字母大写"，而是要打一个英文大写字母 —— 比如型号、
+        // 缩写、验证码。现在它和大写模式这个身份对上了：⇧ 点亮（键面变成 ⇪）之后，
+        // 字母键一律当英文字母上屏，直到再按一次 ⇧。
+        if (Character.isUpperCase(c)) {
+            if (!composing.isEmpty()) {
+                // 和标点、滑动一个道理：先把正在拼的落下去，别把它吞掉
+                commitCandidate(currentCandidates.isEmpty() ? null : currentCandidates.get(0));
+            }
+            commitText(String.valueOf(c));
+            // 句子到这儿断开了，别再照着已经结束的上文联想
+            engine.forgetPreviousWord();
+            refreshCandidates();
+            return;
         }
         if (composing.isEmpty()) {
             syncPackage();

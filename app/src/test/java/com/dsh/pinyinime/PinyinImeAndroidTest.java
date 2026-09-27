@@ -714,7 +714,7 @@ public class PinyinImeAndroidTest {
 
         // 第三排：z 上滑出 +
         swipeUp(view, view.centerXForTest("z"), view.centerYForTest("z"));
-        assertEquals("swipe:＋", events.get(2));
+        assertEquals("swipe:+", events.get(2));
     }
 
     @Test
@@ -850,8 +850,8 @@ public class PinyinImeAndroidTest {
     public void 底排右边的符号键上滑() {
         KeyboardView view = newKeyboard();
 
-        assertEquals("下划线上滑该出等号（全角）", "＝", view.swipeLabelForTest("_"));
-        assertEquals("斜杠上滑该出反斜杠（全角）", "＼", view.swipeLabelForTest("/"));
+        assertEquals("下划线上滑该出等号", "=", view.swipeLabelForTest("_"));
+        assertEquals("斜杠上滑该出反斜杠", "\\", view.swipeLabelForTest("/"));
         assertEquals("点号上滑该出感叹号（全角，中文模式下必须有）",
                 "！", view.swipeLabelForTest("."));
         assertEquals("句号上滑该出问号", "？", view.swipeLabelForTest("。"));
@@ -910,11 +910,11 @@ public class PinyinImeAndroidTest {
         assertEquals("g 下滑该是省略号", "……", view.shownSwipeDownForTest("g"));
         assertEquals("j 下滑该是 ^", "^", view.shownSwipeDownForTest("j"));
 
-        // 上滑那一层在中文模式下也是全角，见 中文模式下上滑字符都是全角
-        assertEquals("x 上滑是全角减号", "－", view.shownSwipeForTest("x"));
-        assertEquals("f 上滑是全角美元号", "＄", view.shownSwipeForTest("f"));
-        assertEquals("g 上滑是全角百分号", "％", view.shownSwipeForTest("g"));
-        assertEquals("j 上滑是全角星号", "＊", view.shownSwipeForTest("j"));
+        // 上滑那几个是半角 ASCII（打密码要用的，见 打密码要用的 ASCII 符号两个模式都是半角）
+        assertEquals("-", view.shownSwipeForTest("x"));
+        assertEquals("$", view.shownSwipeForTest("f"));
+        assertEquals("%", view.shownSwipeForTest("g"));
+        assertEquals("*", view.shownSwipeForTest("j"));
 
         // 没有半角对应的字符，英文模式下也是原样
         view.setEnglish(true);
@@ -955,33 +955,144 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 中文模式下，键面上的符号一律是全角 —— 数字除外。
+     * 中文模式下切到大写，字母键给的是**大写字母本身**，不是拼音。
      *
-     * 这一条不是针对某个字符写的，是**扫一遍全部键位**。上次就是在这儿漏的：
-     * 引号、`@` `#` `&` `+` `=` `\` 的上滑还是半角，中文模式下滑出来跟英文模式
-     * 一模一样，那这一层就等于没有。
-     *
-     * 数字不算：中文里打数字本来就是半角，全角数字只在排版对齐时才用。
+     * 大写小写对拼音是同一个音节（`Ni` 和 `ni` 都拼「你」），所以早先 shift 在中文
+     * 模式下等于没接上：按一下变 ⇪，打一个字母又复位，字母照样进拼音串。可用户按下
+     * ⇧ 要的从来不是"把拼音首字母大写"，是要打一个英文大写字母（型号、缩写、验证码）。
      */
     @Test
-    public void 中文模式下上滑字符都是全角() {
+    public void 中文模式下切到大写打的是大写字母() throws Exception {
+        PinyinInputMethod service = startService();
+        layoutKeyboardArea(service);
+        List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+
+        KeyboardView keyboard = service.keyboardForTest();
+        tap(keyboard, keyboard.centerXForTest("⇧"), keyboard.centerYForTest("⇧"));
+        assertTrue("按一下 ⇧ 该进大写模式", keyboard.isShifted());
+        assertEquals("键面该变成 ⇪", "⇪", keyboard.shownLabelForTest("⇧"));
+
+        tap(keyboard, keyboard.centerXForTest("q"), keyboard.centerYForTest("q"));
+        tap(keyboard, keyboard.centerXForTest("w"), keyboard.centerYForTest("w"));
+
+        assertEquals("大写模式下字母该直接上屏，不进拼音串",
+                java.util.Arrays.asList("Q", "W"), committed);
+        assertEquals("拼音串里不该多出东西", "", service.composingForTest());
+        assertTrue("大写模式该保持到再按一次 ⇧，不是打完一个字母就复位",
+                keyboard.isShifted());
+
+        tap(keyboard, keyboard.centerXForTest("⇧"), keyboard.centerYForTest("⇧"));
+        assertFalse("再按一次该回到小写", keyboard.isShifted());
+        tap(keyboard, keyboard.centerXForTest("n"), keyboard.centerYForTest("n"));
+        assertEquals("回到小写之后字母又进拼音串", "n", service.composingForTest());
+    }
+
+    /** 大写模式下打字母，正在拼的拼音要先落下去，别被吞掉。 */
+    @Test
+    public void 大写模式下打字母会把正在拼的拼音落下去() throws Exception {
+        PinyinInputMethod service = startService();
+        layoutKeyboardArea(service);
+        List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+
+        service.onLetter('n');
+        service.onLetter('i');
+        List<String> candidates = service.currentCandidatesForTest();
+        assertFalse("ni 该有候选", candidates.isEmpty());
+
+        KeyboardView keyboard = service.keyboardForTest();
+        tap(keyboard, keyboard.centerXForTest("⇧"), keyboard.centerYForTest("⇧"));
+        tap(keyboard, keyboard.centerXForTest("a"), keyboard.centerYForTest("a"));
+
+        assertEquals("该先把候选落下去，再上屏大写字母",
+                java.util.Arrays.asList(candidates.get(0), "A"), committed);
+        assertEquals("拼音串该清空", "", service.composingForTest());
+    }
+
+    /**
+     * 一个上滑字符要么是纯 ASCII，要么就得进过全角表 —— 没有中间状态。
+     *
+     * 这一条是**扫一遍全部键位**，盯的是"加了全角字符却忘了进 FULL_PUNCT"：真漏了
+     * 的话，中文模式下会原样吐那个字符，英文模式下也吐它（toHalfWidth 认不出来），
+     * 两种模式一模一样 —— 也就是这一层等于没有。
+     *
+     * 盯的区间是 **U+FF01–U+FF5E「全角 ASCII 形」**：`＠＃＄％＆＊＋－＝＼` 正好是
+     * 这一片。它们出现在键位上只有两种可能，都不该发生 —— 要么忘了进表（英文模式下
+     * 会把全角原样打出去），要么它本来就不该在这（打密码要用的符号只能是半角，
+     * 见下一条）。
+     *
+     * 至于"哪些字符该进表"，那是产品要求、不是推出来的：`！？：；（）` 和 `＠＃＋`
+     * 同属这一片，但前一组是中文标点，中文模式下就该是全角。这个名单只能人定。
+     */
+    @Test
+    public void 上滑字符要么是半角要么进过全角表() {
         KeyboardView view = newKeyboard();
 
-        int checked = 0;
+        int mapped = 0;
+        int plain = 0;
         for (String key : LETTER_PAGE_KEYS) {
-            String up = view.shownSwipeForTest(key);
-            if (up == null || isDigits(up)) {
+            String up = view.swipeLabelForTest(key);
+            if (up == null) {
                 continue;
             }
-            checked++;
+            boolean inTable = !up.equals(KeyboardView.toHalfWidthForTest(up));
             for (int i = 0; i < up.length(); i++) {
                 char c = up.charAt(i);
-                assertTrue("中文模式下「" + key + "」的上滑字符「" + up + "」里还有半角标点「"
-                                + c + "」—— 全角那一半要么补进 FULL_PUNCT，要么根本不该在这",
-                        c > 0x7F);
+                if (inTable) {
+                    mapped++;
+                    assertTrue("「" + key + "」的上滑「" + up + "」进了全角表，但里面还有 ASCII 字符",
+                            c > 0x7F);
+                } else {
+                    plain++;
+                    assertFalse("「" + key + "」的上滑「" + up + "」是个全角 ASCII 形（U+FF01–U+FF5E）"
+                                    + "却没进全角表 —— 要么把它补进 FULL_PUNCT，要么它就不该"
+                                    + "是全角（打密码要用的符号只能是半角）",
+                            c >= 0xFF01 && c <= 0xFF5E);
+                }
             }
         }
-        assertTrue("该扫到十几个符号键，实际只扫到 " + checked, checked >= 15);
+        assertTrue("该扫到一批全角标点，实际 " + mapped, mapped >= 8);
+        assertTrue("该扫到一批半角符号，实际 " + plain, plain >= 8);
+    }
+
+    /**
+     * 打密码、写代码要用的那批 ASCII 符号，**两个模式都得是半角**。
+     *
+     * 这批字符在中文模式下换成全角，密码就输了也进不去 —— 而全角半角在手机上长得
+     * 太像，用户根本看不出问题出在哪。所以它们不许有全角形，也没有"另一个宽度"的下滑。
+     *
+     * 这份名单是**产品要求**，不是推出来的：`！？：；（）` 同样有全角形，但那几个是
+     * 中文标点，中文模式下就该是全角。哪些属于哪一类只能人定，所以这里就明着列出来。
+     */
+    @Test
+    public void 打密码要用的ASCII符号两个模式都是半角() {
+        KeyboardView view = newKeyboard();
+
+        // $ % * - 只是"下滑另给了中文符号"，上滑同样是半角
+        for (String key : new String[]{"s", "d", "f", "g", "h", "j", "z", "x", "_", "/"}) {
+            String chinese = view.shownSwipeForTest(key);
+            assertNotNull("「" + key + "」该有上滑", chinese);
+            for (int i = 0; i < chinese.length(); i++) {
+                assertTrue("中文模式下「" + key + "」的上滑「" + chinese + "」该是半角 ASCII",
+                        chinese.charAt(i) < 0x7F);
+            }
+            view.setEnglish(true);
+            assertEquals("「" + key + "」两个模式该打同一个字符", chinese, view.shownSwipeForTest(key));
+            view.setEnglish(false);
+        }
     }
 
     /**
@@ -1014,7 +1125,7 @@ public class PinyinImeAndroidTest {
         }
         // 扫了个空也算通过的话，这条测试就等于没写（名字写错了、键位表改了，
         // 都会让它一个键都扫不到）
-        assertTrue("该扫到十来个有半角对应的上滑字符，实际只扫到 " + checked, checked >= 12);
+        assertTrue("该扫到八九个有半角对应的上滑字符，实际只扫到 " + checked, checked >= 8);
     }
 
     /**
@@ -1036,29 +1147,85 @@ public class PinyinImeAndroidTest {
                     view.downHintNeededForTest(key));
         }
 
-        // 这几个下滑只是上滑的另一个宽度，右下角留空
+        // 这几个的下滑只是上滑的另一个宽度（或者压根没有下滑），右下角留空
         for (String key : new String[]{"a", "s", "d", "h", "k", "l", "z", "c", "v", "b", "n",
                 ".", "。", "_", "/"}) {
-            assertFalse("「" + key + "」的下滑只是上滑的另一个宽度，右下角不该再写一遍",
+            assertFalse("「" + key + "」的下滑猜得出来，右下角不该再写一遍",
                     view.downHintNeededForTest(key));
         }
     }
 
-    /** 引号：上滑是中文那对，下滑给半角；英文模式反过来。 */
+    /**
+     * 中文引号分左右，一个手势出一边，下一次换另一边。
+     *
+     * 这不是"同一个字符的两种宽度"——`‘` 和 `’` 是两个码位，转成半角都是 `'`，
+     * 靠宽度分不出来。打「他说」之后想要的必然是右引号，不该再给一个左引号。
+     *
+     * 两对引号的状态是**分开**的：`‘…“…”…’` 这种嵌套是常态，共用一个开关的话
+     * 嵌一层就错位。
+     */
     @Test
-    public void 引号也有对应的另一个宽度() {
+    public void 中文引号左右交替() {
         KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
 
-        assertEquals("单引号上滑该是全角", "＇", view.shownSwipeForTest("c"));
-        assertEquals("单引号下滑该是半角", "'", view.shownSwipeDownForTest("c"));
-        assertEquals("双引号上滑该是全角", "＂", view.shownSwipeForTest("v"));
-        assertEquals("双引号下滑该是半角", "\"", view.shownSwipeDownForTest("v"));
+        for (int i = 0; i < 3; i++) {
+            swipeUp(view, view.centerXForTest("c"), view.centerYForTest("c"));
+        }
+        assertEquals("单引号该一左一右地出，实际：" + events,
+                java.util.Arrays.asList("swipe:‘", "swipe:’", "swipe:‘"), events);
 
+        events.clear();
+        swipeUp(view, view.centerXForTest("v"), view.centerYForTest("v"));
+        swipeUp(view, view.centerXForTest("v"), view.centerYForTest("v"));
+        assertEquals("双引号自己记一份，和单引号不串，实际：" + events,
+                java.util.Arrays.asList("swipe:“", "swipe:”"), events);
+
+        // 键面上的提示也跟着走：下一个是哪一个就画哪一个
+        assertEquals("下一个该是左双引号", "“", view.shownSwipeForTest("v"));
+        assertEquals("单引号那一边不受影响", "’", view.shownSwipeForTest("c"));
+
+        // 中文模式的下滑是半角那一个，它不分左右、也不该把计数翻掉
+        events.clear();
+        swipeDown(view, view.centerXForTest("c"), view.centerYForTest("c"));
+        assertEquals("中文下滑该是半角撇号", "swipe:'", events.get(0));
+        assertEquals("半角引号不该动交替的计数", "’", view.shownSwipeForTest("c"));
+    }
+
+    /** 英文模式反过来：上滑是半角，下滑才是中文引号（同样一左一右）。 */
+    @Test
+    public void 英文模式下引号上滑半角_下滑才是中文引号() {
+        KeyboardView view = newKeyboard();
         view.setEnglish(true);
-        assertEquals("英文下单引号上滑该是半角", "'", view.shownSwipeForTest("c"));
-        assertEquals("英文下单引号下滑该是全角", "＇", view.shownSwipeDownForTest("c"));
-        assertEquals("英文下双引号上滑该是半角", "\"", view.shownSwipeForTest("v"));
-        assertEquals("英文下双引号下滑该是全角", "＂", view.shownSwipeDownForTest("v"));
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        swipeUp(view, view.centerXForTest("v"), view.centerYForTest("v"));
+        assertEquals("英文上滑该是半角双引号", "swipe:\"", events.get(0));
+
+        swipeDown(view, view.centerXForTest("v"), view.centerYForTest("v"));
+        swipeDown(view, view.centerXForTest("v"), view.centerYForTest("v"));
+        assertEquals("下滑该一左一右地出中文引号，实际：" + events,
+                java.util.Arrays.asList("swipe:\"", "swipe:“", "swipe:”"), events);
+    }
+
+    /** 换输入框之后引号从左边重新开始。 */
+    @Test
+    public void 换输入框之后引号从左边重新开始() throws Exception {
+        PinyinInputMethod service = startService();
+        layoutKeyboardArea(service);
+
+        KeyboardView keyboard = service.keyboardForTest();
+        List<String> events = new ArrayList<>();
+        keyboard.setListener(new RecordingListener(events));
+
+        swipeUp(keyboard, keyboard.centerXForTest("c"), keyboard.centerYForTest("c"));
+        assertEquals("swipe:‘", events.get(0));
+
+        service.onStartInput(null, false);
+        assertEquals("新输入框里的第一对引号该从左引号开始",
+                "‘", keyboard.shownSwipeForTest("c"));
     }
 
     /**
