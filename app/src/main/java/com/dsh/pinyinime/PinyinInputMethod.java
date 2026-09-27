@@ -135,6 +135,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      */
     private static final int FLOAT_SCRIM = 0x73000000;
 
+    /**
+     * 顶上那一条的高度。
+     *
+     * 候选栏、工具排、面板标题共用这一条：从左到右依次是"拼音串 / 面板标题、
+     * 候选区、工具排、状态"。面板打开时这条只剩"面板标题 + 返回键盘"，
+     * 高度**不跟着变** —— 所以它和候选条永远是同一个高度，切换面板时那一行不跳。
+     */
+    private static final int BAR_HEIGHT_DP = 46;
+
     /** 键盘区当前摆的是哪一块。 */
     private static final int PANEL_KEYBOARD = 0;
     private static final int PANEL_SETTINGS = 1;
@@ -178,6 +187,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private LinearLayout keyboardArea;
     private KeyboardView keyboard;
     private TextView composingView;
+    /**
+     * 面板打开时顶栏左边那个标题。
+     *
+     * 它取代了原来长在面板内部的那一行标题（设置 / 剪贴板各顶一行，占掉 34dp 还不
+     * 跟顶栏对齐）。现在标题跟着"返回键盘"走，一起待在候选栏那一条上。
+     */
+    private TextView panelTitleView;
     private LinearLayout candidateBar;
     private HorizontalScrollView candidateScroll;
     /** 候选栏右边那一排工具按钮。它不跟着候选一起滚动，位置是固定的。 */
@@ -308,6 +324,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         composingView.setSingleLine(true);
         composingView.setVisibility(View.GONE);
 
+        // 面板标题。它和拼音串共用顶栏最左边那一格 —— 面板打开时拼音串收起来、
+        // 标题露出来（见 refreshComposing），两个不会同时占着这一格。
+        panelTitleView = new TextView(this);
+        panelTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        panelTitleView.setTextColor(theme.barText);
+        panelTitleView.setPadding(dp(12), 0, dp(6), 0);
+        panelTitleView.setSingleLine(true);
+        panelTitleView.setGravity(Gravity.CENTER_VERTICAL);
+        panelTitleView.setVisibility(View.GONE);
+
         statusView = new TextView(this);
         statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         statusView.setTextColor(theme.barSubText);
@@ -342,6 +368,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         toolBar.setBackgroundColor(theme.barBackground);
         buildToolButtons();
 
+        topBar.addView(panelTitleView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         topBar.addView(composingView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         topBar.addView(scroll, new LinearLayout.LayoutParams(
@@ -352,7 +380,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         rootView.addView(topBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(BAR_HEIGHT_DP)));
 
         keyboardArea = new LinearLayout(this);
         keyboardArea.setOrientation(LinearLayout.VERTICAL);
@@ -373,6 +401,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         shiftKeyView = modifierKey("Shift", MOD_SHIFT);
         clipboardKeyView = modifierKey("剪贴板", -1);
         clipboardKeyView.setOnClickListener(v -> {
+            // 再点一次就关掉：剪贴板键是这一页唯一的开关，用户想收起来时
+            // 伸手够到的还是同一个键 —— 让他先去顶栏找一个"返回键盘"，是白跑一趟
+            if (activePanel == PANEL_CLIPBOARD) {
+                showPanel(PANEL_KEYBOARD);
+                return;
+            }
             // 点开之前先收一次，用户刚复制的东西不会漏掉
             captureClipboard();
             showPanel(PANEL_CLIPBOARD);
@@ -688,11 +722,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         if (composing.isEmpty()) {
             editCursor = -1;
-            composingView.setVisibility(View.GONE);
         } else {
-            composingView.setVisibility(View.VISIBLE);
             composingView.setText(markedComposing());
         }
+        // 面板打开时这一格让给面板标题（见 panelTitleText）：面板开着的时候候选栏
+        // 整个收起来了，拼音也选不了字；而顶栏右边此刻挂着"复制 / 粘贴 / 返回键盘"，
+        // 剪贴板面板那三个按钮已经把这一条占得紧，再塞一个拼音串进去就会把按钮压没。
+        // 拼音串本身不会丢，一回到键盘就原样露出来。
+        composingView.setVisibility(
+                activePanel == PANEL_KEYBOARD && !composing.isEmpty()
+                        ? View.VISIBLE : View.GONE);
     }
 
     /**
@@ -780,19 +819,47 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 面板打开时，候选栏那一排换成"回键盘"一个图标，摆在右边。
+     * 面板打开时，候选栏那一排换成"面板标题 + 回键盘"。
      *
-     * 它取代了原来面板标题右边那个"返回键盘"文字按钮 —— 那儿每个面板都要重复
-     * 摆一次，还白占一行。
+     * 标题在最左边、回键盘在最右边，两条都待在候选条那一条上（{@link #BAR_HEIGHT_DP}），
+     * 所以从键盘切到面板、再切回来，顶上那一行的高度和位置都不动。
+     *
+     * 这取代了原来面板自己顶一行标题的做法：那时候标题长在面板里（34dp 一行），
+     * 和顶栏那条各自为政，上下还对不齐。
      */
     private void showBackToKeyboard() {
         if (candidateScroll != null) {
             candidateScroll.setVisibility(View.GONE);
         }
+        refreshPanelTitle();
         if (toolBar != null) {
             toolBar.setVisibility(View.VISIBLE);
             buildToolButtons();
         }
+    }
+
+    /** 面板的名字。键盘状态没有标题，返回空串。 */
+    private static String panelTitleText(int panel) {
+        switch (panel) {
+            case PANEL_SETTINGS:
+                return "设置";
+            case PANEL_CURSOR:
+                return "光标";
+            case PANEL_CLIPBOARD:
+                return "剪贴板";
+            default:
+                return "";
+        }
+    }
+
+    /** 顶栏左边那个标题：只在面板打开时露出来，内容跟着当前是哪块面板走。 */
+    private void refreshPanelTitle() {
+        if (panelTitleView == null) {
+            return;
+        }
+        boolean onPanel = activePanel != PANEL_KEYBOARD;
+        panelTitleView.setText(onPanel ? panelTitleText(activePanel) : "");
+        panelTitleView.setVisibility(onPanel ? View.VISIBLE : View.GONE);
     }
 
     /**
@@ -849,15 +916,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         scheduleSave();
     }
 
-    /** 工具排现在摆的是不是"只有回键盘"那一种。换状态时才需要重建。 */
-    private boolean toolBarBackOnly;
+    /** 工具排现在按哪一块面板摆的。只有换面板（或换主题）时才需要重建。 */
+    private int toolBarPanel = PANEL_KEYBOARD;
 
     private void buildToolButtons() {
         buildToolButtons(false);
     }
 
     /**
-     * 造工具按钮那一排。内容跟着当前状态走：面板打开时它只剩一个"回键盘"。
+     * 造工具按钮那一排。内容跟着当前状态走：面板打开时它只剩"回键盘"，
+     * 剪贴板面板还多两个文字按钮（复制 / 粘贴）。
      *
      * @param force 换主题之类的时候得强制重建 —— 图标的颜色是画上去的，不会自己变
      */
@@ -865,16 +933,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (toolBar == null) {
             return;
         }
-        boolean backOnly = activePanel != PANEL_KEYBOARD;
-        if (!force && backOnly == toolBarBackOnly && toolBar.getChildCount() > 0) {
+        int panel = activePanel;
+        if (!force && panel == toolBarPanel && toolBar.getChildCount() > 0) {
             return;
         }
-        toolBarBackOnly = backOnly;
+        toolBarPanel = panel;
         toolBar.removeAllViews();
-        if (backOnly) {
-            // 面板打开时这一排只剩"回键盘"一个，靠右摆 —— 手指从右边划过来顺手，
-            // 也不占候选栏的位置
+        if (panel != PANEL_KEYBOARD) {
+            // 面板打开时这一排只剩"回键盘"（剪贴板还多两个），靠右摆 ——
+            // 手指从右边划过来顺手，也不占左边标题的位置
             toolBar.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+            if (panel == PANEL_CLIPBOARD) {
+                // 在剪贴板面板里翻到一条想先复制走的、或者想直接粘一条出来，
+                // 不用先退回光标面板去够那两个键
+                addPanelBarButton("复制", v -> contextMenu(android.R.id.copy));
+                addPanelBarButton("粘贴", v -> contextMenu(android.R.id.paste));
+            }
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                     dp(58), ViewGroup.LayoutParams.MATCH_PARENT);
             params.setMargins(dp(3), dp(5), dp(3), dp(5));
@@ -976,6 +1050,27 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return view;
     }
 
+    /**
+     * 顶栏上那种**文字**按钮（剪贴板面板的复制 / 粘贴）。
+     *
+     * 宽度由文字自己撑开，不画图标：这一条上本来就已经有一个图标按钮（返回键盘），
+     * 再来两个图标就是三个大小差不多的图形挤在一起，反而要停下来分辨。文字一眼就认得。
+     */
+    private void addPanelBarButton(String label, View.OnClickListener onClick) {
+        TextView view = new TextView(this);
+        view.setText(label);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        view.setTextColor(theme.barSubText);
+        view.setGravity(Gravity.CENTER);
+        view.setContentDescription(label);
+        view.setPadding(dp(10), 0, dp(10), 0);
+        view.setOnClickListener(onClick);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        params.setMargins(dp(3), dp(5), dp(3), dp(5));
+        toolBar.addView(view, params);
+    }
+
     private View makeCandidateView(ImeEngine.Candidate candidate) {
         TextView view = new TextView(this);
         // 纠错学来的词前面加个记号，用户能看出"这是我教它的"
@@ -1004,11 +1099,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 高度和键盘差得多，摆着不显示也会被算进测量，白占地方。
      */
     private void showPanel(int panel) {
+        activePanel = panel;
+        // 顶栏左边那一格是"面板标题 / 拼音串"共用的，换页时两个一起刷：
+        // 标题只在面板打开时露出来，拼音串反过来只在键盘上露出来
+        refreshPanelTitle();
+        refreshComposing();
         if (keyboardArea == null || keyboard == null) {
-            activePanel = panel;
             return;
         }
-        activePanel = panel;
         keyboardArea.removeAllViews();
         View content;
         switch (panel) {
@@ -1045,6 +1143,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (composingView != null) {
             composingView.setTextColor(theme.barSubText);
         }
+        if (panelTitleView != null) {
+            // 标题是这一条上的"屏名"，比旁边那些灰按钮重一档
+            panelTitleView.setTextColor(theme.barText);
+        }
         if (statusView != null) {
             statusView.setTextColor(theme.barSubText);
         }
@@ -1065,6 +1167,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (activePanel != PANEL_KEYBOARD) {
             showPanel(activePanel);
         }
+        refreshPanelTitle();
         refreshCandidates();
     }
 
@@ -1204,8 +1307,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         panel.setBackgroundColor(theme.panelBackground);
         panel.setPadding(dp(14), dp(8), dp(14), dp(10));
 
-        panel.addView(panelHeader("设置"));
-
         panel.addView(panelLabel("键盘高度"));
         final TextView heightValue = new TextView(this);
         heightValue.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -1338,8 +1439,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(theme.panelBackground);
-        // 顶上多留一点：这一页没有标题，全是一眼认得出来的方向键和编辑键
-        panel.setPadding(dp(10), dp(12), dp(10), dp(10));
+        // 面板标题在顶栏上（和"返回键盘"同一排，见 panelTitleText），这一页自己
+        // 不再顶一行标题，所以上下不用为标题留位置，只留一圈边
+        panel.setPadding(dp(10), dp(8), dp(10), dp(8));
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1354,26 +1456,36 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         styleSelectKey(selectKey);
         addWithWeight(left, selectKey, 1f);
 
-        // 中：方向键摆成熟悉的十字 —— ↑ 一行，← ↓ → 一行。
+        // 中：摆成 3×3 —— 上排 Tab ↑ 删除，中排 ← ↓ →，下排 空格 回车。
         //
-        // 这两行各占**两格**高，正好填满四行。之前这里上下各垫了一个空白格，
-        // 方向键被挤在中间两格里：一是白扔了两行高度，二是方向键只有一格宽，
-        // 站在左右两列又宽又扁的文字键中间，显得又小又空。
-        // 现在方向键占两格高，中列也加宽，键本身接近 54dp × 80dp，
-        // 比周围的文字键明显大一圈，主次关系才对得上。
+        // 关键在中排：← 和 → 落在这一块**正中间那一行**。以前是"↑ 一行、← ↓ → 一行"
+        // 上下平分，← 和 → 被压在块的最下边，它们本来该占的正中那一行白白空着。
+        // 提到正中之后，上排两头和下排两头就空出来了 —— 四个角，一个角一个编辑键。
+        //
+        // 这四个键不是随便挑的：光标面板是**整块顶掉键盘**的一页，键盘没了，
+        // 空格、删除、回车就全都按不到了，而 Tab 也只有上面工具排上那一小格。
+        // 留在四角的都是"键盘不在时才需要"的键，方向键和它们互不挤占。
         LinearLayout center = panelColumn();
-        LinearLayout upRow = new LinearLayout(this);
-        upRow.setOrientation(LinearLayout.HORIZONTAL);
-        addWithWeight(upRow, spacerWithKeyMargin(), 1f);
-        addWithWeight(upRow, arrowKey("↑", KeyEvent.KEYCODE_DPAD_UP), 1f);
-        addWithWeight(upRow, spacerWithKeyMargin(), 1f);
-        LinearLayout downRow = new LinearLayout(this);
-        downRow.setOrientation(LinearLayout.HORIZONTAL);
-        addWithWeight(downRow, arrowKey("←", KeyEvent.KEYCODE_DPAD_LEFT), 1f);
-        addWithWeight(downRow, arrowKey("↓", KeyEvent.KEYCODE_DPAD_DOWN), 1f);
-        addWithWeight(downRow, arrowKey("→", KeyEvent.KEYCODE_DPAD_RIGHT), 1f);
-        addWithWeight(center, upRow, 2f);
-        addWithWeight(center, downRow, 2f);
+        LinearLayout arrowTop = new LinearLayout(this);
+        arrowTop.setOrientation(LinearLayout.HORIZONTAL);
+        addWithWeight(arrowTop, panelKey("Tab", v -> sendKey(KeyEvent.KEYCODE_TAB)), 1f);
+        addWithWeight(arrowTop, arrowKey("↑", KeyEvent.KEYCODE_DPAD_UP), 1f);
+        addWithWeight(arrowTop, panelKey("删除", v -> onBackspace()), 1f);
+        LinearLayout arrowMiddle = new LinearLayout(this);
+        arrowMiddle.setOrientation(LinearLayout.HORIZONTAL);
+        addWithWeight(arrowMiddle, arrowKey("←", KeyEvent.KEYCODE_DPAD_LEFT), 1f);
+        addWithWeight(arrowMiddle, arrowKey("↓", KeyEvent.KEYCODE_DPAD_DOWN), 1f);
+        addWithWeight(arrowMiddle, arrowKey("→", KeyEvent.KEYCODE_DPAD_RIGHT), 1f);
+        LinearLayout arrowBottom = new LinearLayout(this);
+        arrowBottom.setOrientation(LinearLayout.HORIZONTAL);
+        addWithWeight(arrowBottom, panelKey("空格", v -> onSpace()), 1f);
+        // 下排中间留白：空格和回车要留在两个角上，中间这一格不补东西，
+        // 但得占着同样的权重，否则它俩会被拉宽、和上面那两排对不齐
+        addWithWeight(arrowBottom, spacerWithKeyMargin(), 1f);
+        addWithWeight(arrowBottom, panelKey("回车", v -> onEnter()), 1f);
+        addWithWeight(center, arrowTop, 1f);
+        addWithWeight(center, arrowMiddle, 1f);
+        addWithWeight(center, arrowBottom, 1f);
 
         // 右：剪贴操作，也是四个一列，和左边对称
         LinearLayout right = panelColumn();
@@ -1382,18 +1494,26 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         addWithWeight(right, panelKey("复制", v -> contextMenu(android.R.id.copy)), 1f);
         addWithWeight(right, panelKey("粘贴", v -> contextMenu(android.R.id.paste)), 1f);
 
-        // 中列宽得多：方向键那两行要撑得住 22sp 的箭头，也得比旁边的文字键显眼
+        // 中列宽得多：这一列里横着要摆下三个格子（上排 Tab ↑ 删除、下排 空格 回车），
+        // 左右两列只摆一个。中列窄了，四个角上的字就会挤成两行。
         addWithWeight(row, left, 1f);
         addWithWeight(row, center, 2.4f);
         addWithWeight(row, right, 1f);
+        // 三排，每排一格。高度取 180 是因为它**能被 3 整除**：176 试过，LinearLayout
+        // 按权重分整数像素会分成 58 / 59 / 59，末排比头排高 1dp，九宫格的九格就不一样大了
+        // （键本身还有 8dp 外边距，分到 60dp 的一格实际是 52dp 高，够手指点）。
+        // 整页高度也顺带压住：这一页是**顶掉键盘**的，再高一点就比键盘还占地方。
         row.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(176)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(180)));
         panel.addView(row);
 
         return panel;
     }
 
-    /** 方向键：键本身比文字键高得多，箭头字号也得跟上，不然键里全是大片空白。 */
+    /**
+     * 方向键：九宫格里九个格子一样大，箭头靠字号把自己和四角那些文字键区分开 ——
+     * 28sp 对 15sp，一眼就能看出哪几个是主操作。
+     */
     private TextView arrowKey(String label, int keyCode) {
         TextView view = panelKey(label, v -> sendArrow(keyCode));
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
@@ -1422,8 +1542,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(theme.panelBackground);
         panel.setPadding(dp(14), dp(8), dp(14), dp(10));
-
-        panel.addView(panelHeader("剪贴板"));
 
         if (clipboardHistory.isEmpty()) {
             TextView empty = new TextView(this);
@@ -1470,22 +1588,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     // ------------------------------------------------------ 面板小零件 ----
 
-    /**
-     * 面板标题。
-     *
-     * 这里没有"返回键盘"按钮 —— 它换成图标挪到候选栏那一排去了。放在面板标题
-     * 右边的话，每个面板都得重复摆一次，还占着一整行的高度。
-     */
-    private View panelHeader(String text) {
-        TextView title = new TextView(this);
-        title.setText(text);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        title.setTextColor(theme.panelText);
-        title.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(34)));
-        return title;
-    }
-
     private TextView panelLabel(String text) {
         TextView view = new TextView(this);
         view.setText(text);
@@ -1502,11 +1604,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 方向键那行两边的占位格，带着和方向键一样的外边距。
+     * 面板里用来占位的空白格，带着和键一样的外边距。
      *
-     * 权重分配是在扣掉子 View 外边距之后做的：upRow 里只有 ↑ 自己带 8dp 外边距，
-     * 它分到的宽度就比 downRow 里三个各带 8dp 的箭头宽一截（量出来 59dp 对 54dp），
-     * ↑ 和 ↓ 的边缘对不齐。给占位格补上同样的外边距，两边扣掉的一样多，宽度才一致。
+     * 权重分配是在**扣掉子 View 外边距之后**做的，所以占位格要是光秃秃的，它就会
+     * 比同排带 8dp 外边距的键宽出一截，整排格子对不齐。补上一样的外边距，
+     * 两边扣掉的一样多，宽度才一致。
+     *
+     * （这个坑最早是在方向键块里踩到的：一排只有 ↑、另一排有 ← ↓ →，
+     * 量出来 ↑ 59dp、↓ 54dp，上下两个箭头边缘对不齐。）
      */
     private View spacerWithKeyMargin() {
         View view = new View(this);
@@ -2108,6 +2213,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 ? "" : composingView.getText().toString();
     }
 
+    /** 顶栏左边那个面板标题此刻的文字。没开面板时是空串。 */
+    String panelTitleForTest() {
+        return panelTitleView == null || panelTitleView.getText() == null
+                ? "" : panelTitleView.getText().toString();
+    }
+
     /** 候选栏里此刻显示的词（不含没候选时那排工具按钮）。 */
     List<String> visibleCandidatesForTest() {
         java.util.List<String> out = new java.util.ArrayList<>();
@@ -2141,6 +2252,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 工具按钮那一排。测试要检查它的布局。 */
     View toolBarForTest() {
         return toolBar;
+    }
+
+    /**
+     * 顶上那一条（从左到右：面板标题 / 拼音串、候选区、工具排、状态）。
+     *
+     * 面板标题和"返回键盘"都长在这一条上，所以要卡"标题归位了没有""高度没跳"
+     * 这些事，量的对象是它，不是键盘区。
+     */
+    View topBarForTest() {
+        return topBar;
     }
 
     /** 自绘的键盘本体。 */
@@ -2367,6 +2488,49 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             }
             if (child instanceof ViewGroup) {
                 collectSizes((ViewGroup) child, out);
+            }
+        }
+    }
+
+    /**
+     * 键盘区里每个键摆好之后的位置（单位 dp，相对于键盘区左上角），
+     * 形如 {left, top, right, bottom}。
+     *
+     * 尺寸量得出来不代表位置对：光标面板那九个格子要看的是"← → 有没有落在正中间
+     * 那一行""四个角是不是真在四个角"。这些光看宽高看不出来，得把坐标也量出来。
+     * 同样得先 measure / layout 再调。
+     */
+    java.util.Map<String, int[]> keyboardAreaBoundsForTest() {
+        java.util.Map<String, int[]> out = new java.util.LinkedHashMap<>();
+        if (keyboardArea != null) {
+            collectBounds(keyboardArea, out, 0, 0);
+        }
+        return out;
+    }
+
+    /**
+     * 递归收坐标。{@code getLeft() / getTop()} 是相对父容器的，得一层层把偏移累加
+     * 下来，否则嵌在"行 → 列 → 行"里的键量出来全是相对自己那一小格的坐标。
+     */
+    private void collectBounds(ViewGroup group, java.util.Map<String, int[]> out, int dx, int dy) {
+        float density = getResources().getDisplayMetrics().density;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            int left = dx + child.getLeft();
+            int top = dy + child.getTop();
+            if (child instanceof TextView) {
+                CharSequence text = ((TextView) child).getText();
+                if (text != null && text.length() > 0) {
+                    out.put(text.toString(), new int[]{
+                            Math.round(left / density),
+                            Math.round(top / density),
+                            Math.round((left + child.getWidth()) / density),
+                            Math.round((top + child.getHeight()) / density)});
+                }
+                continue;
+            }
+            if (child instanceof ViewGroup) {
+                collectBounds((ViewGroup) child, out, left, top);
             }
         }
     }

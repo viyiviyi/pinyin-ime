@@ -21,6 +21,7 @@ import android.view.inputmethod.InputConnection;
 import android.widget.ImageView;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import com.dsh.pinyin.engine.ImeEngine;
 import com.dsh.pinyin.engine.ModelConfig;
@@ -1403,6 +1404,72 @@ public class PinyinImeAndroidTest {
         }
     }
 
+    /**
+     * 把键盘区按 360dp 宽的标准手机量一遍、摆一遍。
+     *
+     * 量尺寸和量坐标之前都得先走这一步 —— 没量过的 View 宽高位置全是 0。
+     * Robolectric 默认是 mdpi，直接拿 1080px 当屏宽等于铺了块 1080dp 的虚拟屏，
+     * 键宽会量出三倍多（踩过），得按 360 * density 来。
+     */
+    private static void layoutKeyboardArea(PinyinInputMethod service) {
+        View area = service.keyboardAreaForTest();
+        float density = area.getResources().getDisplayMetrics().density;
+        int width = Math.round(360 * density);
+        area.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        area.layout(0, 0, width, area.getMeasuredHeight());
+    }
+
+    /**
+     * 整个窗口按 360dp 宽量一遍、摆一遍。
+     *
+     * 顶栏的高度只在根容器里才量得出来：它是由自己那份固定高度的 LayoutParams
+     * 定的，单独量它反而会因为子 View 全是 MATCH_PARENT 而量不出这个数。
+     */
+    private static void layoutRoot(PinyinInputMethod service) {
+        View root = service.rootViewForTest();
+        float density = root.getResources().getDisplayMetrics().density;
+        int width = Math.round(360 * density);
+        root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        root.layout(0, 0, width, root.getMeasuredHeight());
+    }
+
+    /** 键盘区的垂直中线（dp）。面板上下留白一样，所以中线就是键区的中线。 */
+    private static int pageCenterY(PinyinInputMethod service) {
+        View area = service.keyboardAreaForTest();
+        float density = area.getResources().getDisplayMetrics().density;
+        return Math.round(area.getMeasuredHeight() / density / 2f);
+    }
+
+    /** 量出来的矩形 {left, top, right, bottom} 的中心；同一个父容器下的才能互相比。 */
+    private static int centerX(int[] rect) {
+        assertNotNull("该能量到这个键的坐标", rect);
+        return (rect[0] + rect[2]) / 2;
+    }
+
+    private static int centerY(int[] rect) {
+        assertNotNull("该能量到这个键的坐标", rect);
+        return (rect[1] + rect[3]) / 2;
+    }
+
+    /** 某个 View 在它父容器里的垂直中心。 */
+    private static int centerY(View view) {
+        return view.getTop() + view.getHeight() / 2;
+    }
+
+    /** 在顶栏里按文字找一个直接子 View（面板标题就摆在那儿）。 */
+    private static View findTextInBar(View topBar, String text) {
+        ViewGroup group = (ViewGroup) topBar;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof TextView && text.contentEquals(((TextView) child).getText())) {
+                return child;
+            }
+        }
+        return null;
+    }
+
     // ---------------------------------------------------- 候选栏工具按钮 ----
 
     @Test
@@ -1655,15 +1722,22 @@ public class PinyinImeAndroidTest {
                 "今天天很好", editor.getText().toString());
     }
 
+    /**
+     * 光标面板的标题也在顶栏上，面板自己不再顶一行。
+     *
+     * 这一页原来是唯一没有标题的（键盘区全是一眼认得出来的方向键和编辑键，
+     * 标题只是白占一行）。现在标题统一挪到顶栏左边那一格、和"返回键盘"同一排，
+     * 于是三块面板都有名字，而且都不再各自占一行。
+     */
     @Test
-    public void 光标面板没有标题() throws Exception {
+    public void 光标面板的标题长在顶栏上() throws Exception {
         PinyinInputMethod service = startService();
         service.clickToolForTest("光标");
         assertEquals("cursor", service.activePanelForTest());
 
+        assertEquals("标题该是这一页的名字", "光标", service.panelTitleForTest());
         List<String> labels = service.keyboardAreaLabelsForTest();
-        assertFalse("方向键和编辑键一眼就认得出来，不用再顶个标题：" + labels,
-                labels.contains("光标控制"));
+        assertFalse("标题不该再在面板里占一行，实际：" + labels, labels.contains("光标"));
     }
 
     @Test
@@ -1716,9 +1790,11 @@ public class PinyinImeAndroidTest {
         assertEquals("cursor", service.activePanelForTest());
 
         List<String> labels = service.keyboardAreaLabelsForTest();
-        // 左边一组编辑键、中间方向键、右边一组剪贴操作
+        // 左边一组编辑键、中间是方向键九宫格（四角各一个键盘顶掉之后的编辑键）、
+        // 右边一组剪贴操作
         for (String expected : new String[]{"Home", "End", "Del", "选择",
-                "↑", "←", "↓", "→", "全选", "剪切", "复制", "粘贴"}) {
+                "Tab", "↑", "删除", "←", "↓", "→", "空格", "回车",
+                "全选", "剪切", "复制", "粘贴"}) {
             assertTrue("光标面板里该有「" + expected + "」，实际：" + labels,
                     labels.contains(expected));
         }
@@ -1727,36 +1803,35 @@ public class PinyinImeAndroidTest {
     /**
      * 光标面板的键大小。
      *
-     * 这一页最容易被摆坏：方向键那两行如果垫了空白格、或者中列给窄了，
+     * 这一页最容易被摆坏：方向键那块要是垫了空白格、或者中列给窄了，
      * 方向键就会又小又扁地夹在两边宽键中间 —— 光看渲染图不一定看得出来，
      * 得把量出来的 dp 卡住。
+     *
+     * 方向键的高度口径跟着布局一起变了：以前是"↑ 一行、← ↓ → 一行"，两行各占
+     * **两格**高（70dp 以上）；现在那块是 3×3，九个格子一样大，四个角上各摆了一个
+     * 编辑键，方向键也就只占一格了。所以这里改成卡"一格够不够手指点"（48dp 是
+     * Android 的最小可点尺寸），再加一条"四个角的格子和方向键一样大"。
      */
     @Test
     public void 光标面板的键大小合理() throws Exception {
         PinyinInputMethod service = startService();
         service.clickToolForTest("光标");
+        layoutKeyboardArea(service);
 
         View area = service.keyboardAreaForTest();
         float density = area.getResources().getDisplayMetrics().density;
-        // 按 360dp 宽的标准手机来量。Robolectric 默认是 mdpi，直接写 1080 的话
-        // 等于铺了一块 1080dp 宽的虚拟屏，键宽会量出三倍多（踩过）
-        int width = Math.round(360 * density);
-        area.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        area.layout(0, 0, width, area.getMeasuredHeight());
-
         int panelHeightDp = Math.round(area.getMeasuredHeight() / density);
         java.util.Map<String, int[]> sizes = service.keyboardAreaSizesForTest();
 
-        // 方向键是这一页的主操作：又高又大，手指够得着
+        // 方向键是这一页的主操作：够大，手指够得着
         for (String arrow : new String[]{"↑", "←", "↓", "→"}) {
             int[] size = sizes.get(arrow);
             assertNotNull("该有「" + arrow + "」，实际：" + sizes.keySet(), size);
             assertTrue("方向键「" + arrow + "」该有 50dp 宽，实际 " + size[0] + "dp",
                     size[0] >= 50);
-            // 一格只有 36dp 上下，能到 70dp 就说明它确实占了两格高，没被空白格挤着
-            assertTrue("方向键「" + arrow + "」该占两格高（70dp 以上），实际 " + size[1] + "dp",
-                    size[1] >= 70);
+            assertTrue("方向键「" + arrow + "」该有 52dp 高（一格，Android 最小可点尺寸是 48dp），"
+                            + "实际 " + size[1] + "dp",
+                    size[1] >= 52);
         }
 
         // ↑ 该和 ↓ 一样宽，不然上下两个箭头的边缘对不齐（踩过：↑ 分到 59dp、↓ 54dp）
@@ -1764,6 +1839,25 @@ public class PinyinImeAndroidTest {
         int downWidth = sizes.get("↓")[0];
         assertTrue("↑ 该和 ↓ 一样宽，实际 ↑ " + upWidth + "dp / ↓ " + downWidth + "dp",
                 Math.abs(upWidth - downWidth) <= 1);
+
+        // 四个角上的编辑键和方向键同处一个九宫格，格子就该一样大 ——
+        // 它们的作用是"键盘被这一页顶掉之后还能空格 / 删除 / 回车 / Tab"，
+        // 摆小了就等于这几个键点不准。
+        //
+        // 容差 1dp：一排三格的宽度是 LinearLayout 按权重分整数像素算出来的，
+        // 余数必然落在后面那一两格上（量出来 53 / 54 / 54）。1dp 是整数分配的余数，
+        // 不是"某几个格子被摆窄了"—— 那一次踩的坑是 59 对 54，差在有没有算外边距。
+        int arrowHeight = sizes.get("↑")[1];
+        for (String corner : new String[]{"Tab", "删除", "空格", "回车"}) {
+            int[] size = sizes.get(corner);
+            assertNotNull("四个角该有「" + corner + "」，实际：" + sizes.keySet(), size);
+            assertTrue("四角的「" + corner + "」该和方向键一样高，实际 " + size[1]
+                            + "dp / 方向键 " + arrowHeight + "dp",
+                    Math.abs(size[1] - arrowHeight) <= 1);
+            assertTrue("四角的「" + corner + "」该和方向键一样宽，实际 " + size[0]
+                            + "dp / 方向键 " + upWidth + "dp",
+                    Math.abs(size[0] - upWidth) <= 1);
+        }
 
         // 文字键：够高能点，也别宽得把中间挤没
         for (String label : new String[]{
@@ -1778,6 +1872,165 @@ public class PinyinImeAndroidTest {
 
         // 整页比字母键盘还高就太占地方了
         assertTrue("光标面板别超过 200dp，实际 " + panelHeightDp + "dp", panelHeightDp <= 200);
+    }
+
+    /**
+     * 光标面板正中间那一行是 ← →。
+     *
+     * 这一条量的是**位置**不是尺寸：九个格子的宽高都对，整块照样可能贴上边或者沉在下边。
+     * 判据取整页的垂直中线 —— 面板上下留白一样，中线就是键区的中线。
+     */
+    @Test
+    public void 光标面板的左右键落在正中间那一行() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clickToolForTest("光标");
+        layoutKeyboardArea(service);
+
+        int pageCenterY = pageCenterY(service);
+        java.util.Map<String, int[]> bounds = service.keyboardAreaBoundsForTest();
+
+        for (String arrow : new String[]{"←", "↓", "→"}) {
+            int[] rect = bounds.get(arrow);
+            assertNotNull("该有「" + arrow + "」，实际：" + bounds.keySet(), rect);
+            assertEquals("「" + arrow + "」该落在正中间那一行，实际 " + java.util.Arrays.toString(rect),
+                    pageCenterY, centerY(rect));
+        }
+
+        // ↑ 留在中排上头：它要是也挤进中间那一行，上排两头就没地方摆角键了
+        assertTrue("↑ 该在中排上面，实际 ↑ 中心 " + centerY(bounds.get("↑"))
+                        + " / 中排中心 " + pageCenterY,
+                centerY(bounds.get("↑")) < pageCenterY);
+    }
+
+    /**
+     * 四个角：左上 Tab、右上删除、左下空格、右下回车。
+     *
+     * 这四个键不是随手挑的：光标面板是**整块顶掉键盘**的一页，键盘一没，空格、删除、
+     * 回车就全按不到了，Tab 也只剩上面工具排上那一小格。它们摆进九宫格空出来的四个角，
+     * 既补上键盘的缺，又不跟方向键抢正中间那一行。
+     */
+    @Test
+    public void 光标面板的四个角摆着键盘顶掉之后的四个键() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clickToolForTest("光标");
+        layoutKeyboardArea(service);
+
+        java.util.Map<String, int[]> bounds = service.keyboardAreaBoundsForTest();
+        for (String corner : new String[]{"Tab", "删除", "空格", "回车"}) {
+            assertNotNull("四个角该有「" + corner + "」，实际：" + bounds.keySet(), bounds.get(corner));
+        }
+
+        int upY = centerY(bounds.get("↑"));
+        int downY = centerY(bounds.get("↓"));
+        // 上排两角和 ↑ 同一排，下排两角在 ↓ 下面那一排
+        for (String top : new String[]{"Tab", "删除"}) {
+            assertEquals("「" + top + "」该和 ↑ 同一排", upY, centerY(bounds.get(top)));
+        }
+        for (String bottom : new String[]{"空格", "回车"}) {
+            assertTrue("「" + bottom + "」该在 ↓ 下面那一排，实际 " + centerY(bounds.get(bottom))
+                            + " / ↓ " + downY,
+                    centerY(bounds.get(bottom)) > downY);
+        }
+        // 左角在中间那一列的左边，右角在右边
+        assertTrue("Tab 该在 ↑ 左边", centerX(bounds.get("Tab")) < centerX(bounds.get("↑")));
+        assertTrue("删除该在 ↑ 右边", centerX(bounds.get("删除")) > centerX(bounds.get("↑")));
+        assertTrue("空格该在 ↓ 左边", centerX(bounds.get("空格")) < centerX(bounds.get("↓")));
+        assertTrue("回车该在 ↓ 右边", centerX(bounds.get("回车")) > centerX(bounds.get("↓")));
+    }
+
+    /**
+     * 四个角的删除键删的是**拼音串**，不是输入框里已经上屏的字。
+     *
+     * 这一下必须走输入法自己的退格。正在拼拼音的时候，退格该退掉刚敲的那个字母；
+     * 图省事发一个 KEYCODE_DEL 给编辑器的话，删掉的是输入框里上屏的字，拼音串一个字
+     * 不少 —— 用户看到的是"按了删除，拼音没动，前面那句话却少了个字"。
+     */
+    @Test
+    public void 光标面板四角的删除键退的是拼音串() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertEquals("先敲出一串拼音", "nihao", service.composingForTest());
+
+        // 有拼音的时候工具排让给候选了（GONE），按钮对象还在，直接点它
+        service.clickToolForTest("光标");
+        assertEquals("cursor", service.activePanelForTest());
+
+        service.clickInKeyboardAreaForTest("删除");
+
+        assertEquals("这一下该退掉拼音串末尾那个字母", "niha", service.composingForTest());
+    }
+
+    /** 另外三个角：Tab 和回车发按键，空格在没拼音时就是一个空格。 */
+    @Test
+    public void 光标面板四角的Tab和空格回车都发得出去() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> codes = new ArrayList<>();
+        final List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                    codes.add(event.getKeyCode());
+                }
+                return true;
+            }
+
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+
+        service.clickToolForTest("光标");
+        service.clickInKeyboardAreaForTest("Tab");
+        service.clickInKeyboardAreaForTest("回车");
+        service.clickInKeyboardAreaForTest("空格");
+
+        assertEquals("Tab 和回车该发按键事件，实际：" + codes,
+                java.util.Arrays.asList(android.view.KeyEvent.KEYCODE_TAB,
+                        android.view.KeyEvent.KEYCODE_ENTER),
+                codes);
+        assertEquals("没在拼拼音时空格就是一个空格，实际：" + committed,
+                java.util.Arrays.asList(" "), committed);
+    }
+
+    /**
+     * 面板标题长在顶栏左边、和"返回键盘"同一排，而且不把那一行撑高。
+     *
+     * 以前标题是面板自己顶的一行（34dp），和顶栏那条各自为政：从键盘切到面板，顶上
+     * 等于凭空多出一行，位置还和候选条对不齐。现在两条合一，判据就是"顶栏高度不变"
+     * 加上"标题整个在返回键左边、两者的垂直中心对得上"。
+     */
+    @Test
+    public void 面板标题和返回键挤在同一排且标题在左边() throws Exception {
+        PinyinInputMethod service = startService();
+        View topBar = service.topBarForTest();
+        layoutRoot(service);
+        int barHeight = topBar.getHeight();
+        assertTrue("顶栏该有高度，实际 " + barHeight, barHeight > 0);
+
+        service.clickToolForTest("设置");
+        layoutRoot(service);
+
+        assertEquals("标题就长在这一条里，不该另起一行把顶栏撑高", barHeight, topBar.getHeight());
+
+        View title = findTextInBar(topBar, "设置");
+        assertNotNull("顶栏左边该有面板标题", title);
+        ViewGroup toolBar = (ViewGroup) service.toolBarForTest();
+        View back = toolBar.getChildAt(0);
+        assertEquals("设置面板上返回键盘该是这一排唯一一个",
+                "返回键盘", String.valueOf(back.getContentDescription()));
+
+        assertTrue("标题该整个待在返回键左边：标题右边缘 " + (title.getLeft() + title.getWidth())
+                        + " / 返回键左边缘 " + (toolBar.getLeft() + back.getLeft()),
+                title.getLeft() + title.getWidth()
+                        <= toolBar.getLeft() + back.getLeft());
+        assertEquals("两个该在同一排（垂直中心对齐）",
+                toolBar.getTop() + centerY(back), centerY(title));
     }
 
     @Test
@@ -2032,9 +2285,79 @@ public class PinyinImeAndroidTest {
         clipboardKey.performClick();
 
         assertEquals("clipboard", service.activePanelForTest());
-        List<String> labels = service.keyboardAreaLabelsForTest();
-        assertTrue("剪贴板面板该有标题，实际：" + labels, labels.contains("剪贴板"));
+        // 标题以前长在面板里（自己顶一行 34dp），现在跟着"返回键盘"一起待在顶栏那一条上
+        assertEquals("标题该在顶栏上", "剪贴板", service.panelTitleForTest());
+        assertFalse("面板里不该再自己顶一行标题，实际：" + service.keyboardAreaLabelsForTest(),
+                service.keyboardAreaLabelsForTest().contains("剪贴板"));
         assertTrue("返回键在候选栏上", service.backToKeyboardShownForTest());
+    }
+
+    /**
+     * 剪贴板面板的顶栏多两个文字按钮，而且紧挨着返回键盘。
+     *
+     * 翻到一条想先复制走的、或者想直接粘一条出来，不用先退回光标面板去够那两个键。
+     * 只要**剪贴板这一页**有它们：设置面板的顶栏该只有返回键一个。
+     */
+    @Test
+    public void 剪贴板面板顶栏多出复制和粘贴() throws Exception {
+        PinyinInputMethod service = startService();
+        service.findInModifierBarForTest("clipboard").performClick();
+        assertEquals("clipboard", service.activePanelForTest());
+
+        assertEquals("这一排该是复制、粘贴、返回键盘：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("复制", "粘贴", "返回键盘"),
+                service.visibleToolsForTest());
+
+        service.clickToolForTest("返回键盘");
+        service.clickToolForTest("设置");
+        assertEquals("别的面板不该多这两个：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("返回键盘"), service.visibleToolsForTest());
+    }
+
+    /** 顶栏那两个复制 / 粘贴作用在输入框上，和光标面板里那两个是一回事。 */
+    @Test
+    public void 剪贴板顶栏的复制粘贴作用在输入框上() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> actions = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean performContextMenuAction(int id) {
+                actions.add(id);
+                return true;
+            }
+        });
+
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.clickToolForTest("复制");
+        service.clickToolForTest("粘贴");
+
+        assertEquals("该依次发出输入框的复制和粘贴，实际：" + actions,
+                java.util.Arrays.asList(android.R.id.copy, android.R.id.paste), actions);
+    }
+
+    /**
+     * 剪贴板键是这一页的开关：开着的时候再点一次就收起来。
+     *
+     * 想收起来时，用户伸手够到的还是同一个键。让他先去顶栏那头找一个"返回键盘"，
+     * 是白跑一趟 —— 而且剪贴板这一页的顶栏本来就比别的页面挤。
+     */
+    @Test
+    public void 再点一次剪贴板键会关掉剪贴板() throws Exception {
+        PinyinInputMethod service = startService();
+        View clipboardKey = service.findInModifierBarForTest("clipboard");
+        assertNotNull("底部条上该有剪贴板键", clipboardKey);
+
+        clipboardKey.performClick();
+        assertEquals("clipboard", service.activePanelForTest());
+        assertEquals("剪贴板", service.panelTitleForTest());
+
+        clipboardKey.performClick();
+        assertEquals("再点一次该收起来", "keyboard", service.activePanelForTest());
+        assertEquals("标题跟着收起来", "", service.panelTitleForTest());
+        assertFalse("返回键也收起来", service.backToKeyboardShownForTest());
+
+        clipboardKey.performClick();
+        assertEquals("还能再打开", "clipboard", service.activePanelForTest());
     }
 
     @Test
