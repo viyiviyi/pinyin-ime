@@ -714,7 +714,7 @@ public class PinyinImeAndroidTest {
 
         // 第三排：z 上滑出 +
         swipeUp(view, view.centerXForTest("z"), view.centerYForTest("z"));
-        assertEquals("swipe:+", events.get(2));
+        assertEquals("swipe:＋", events.get(2));
     }
 
     @Test
@@ -850,8 +850,8 @@ public class PinyinImeAndroidTest {
     public void 底排右边的符号键上滑() {
         KeyboardView view = newKeyboard();
 
-        assertEquals("下划线上滑该出等号", "=", view.swipeLabelForTest("_"));
-        assertEquals("斜杠上滑该出反斜杠", "\\", view.swipeLabelForTest("/"));
+        assertEquals("下划线上滑该出等号（全角）", "＝", view.swipeLabelForTest("_"));
+        assertEquals("斜杠上滑该出反斜杠（全角）", "＼", view.swipeLabelForTest("/"));
         assertEquals("点号上滑该出感叹号（全角，中文模式下必须有）",
                 "！", view.swipeLabelForTest("."));
         assertEquals("句号上滑该出问号", "？", view.swipeLabelForTest("。"));
@@ -910,11 +910,11 @@ public class PinyinImeAndroidTest {
         assertEquals("g 下滑该是省略号", "……", view.shownSwipeDownForTest("g"));
         assertEquals("j 下滑该是 ^", "^", view.shownSwipeDownForTest("j"));
 
-        // 上滑那四个原样留着 —— 要的是"加一层"，不是"换掉"
-        assertEquals("x 上滑还是 -", "-", view.shownSwipeForTest("x"));
-        assertEquals("f 上滑还是 $", "$", view.shownSwipeForTest("f"));
-        assertEquals("g 上滑还是 %", "%", view.shownSwipeForTest("g"));
-        assertEquals("j 上滑还是 *", "*", view.shownSwipeForTest("j"));
+        // 上滑那一层在中文模式下也是全角，见 中文模式下上滑字符都是全角
+        assertEquals("x 上滑是全角减号", "－", view.shownSwipeForTest("x"));
+        assertEquals("f 上滑是全角美元号", "＄", view.shownSwipeForTest("f"));
+        assertEquals("g 上滑是全角百分号", "％", view.shownSwipeForTest("g"));
+        assertEquals("j 上滑是全角星号", "＊", view.shownSwipeForTest("j"));
 
         // 没有半角对应的字符，英文模式下也是原样
         view.setEnglish(true);
@@ -953,6 +953,136 @@ public class PinyinImeAndroidTest {
         view.setEnglish(true);
         assertEquals("英文点号上滑该是半角", "!", view.shownSwipeForTest("."));
     }
+
+    /**
+     * 中文模式下，键面上的符号一律是全角 —— 数字除外。
+     *
+     * 这一条不是针对某个字符写的，是**扫一遍全部键位**。上次就是在这儿漏的：
+     * 引号、`@` `#` `&` `+` `=` `\` 的上滑还是半角，中文模式下滑出来跟英文模式
+     * 一模一样，那这一层就等于没有。
+     *
+     * 数字不算：中文里打数字本来就是半角，全角数字只在排版对齐时才用。
+     */
+    @Test
+    public void 中文模式下上滑字符都是全角() {
+        KeyboardView view = newKeyboard();
+
+        int checked = 0;
+        for (String key : LETTER_PAGE_KEYS) {
+            String up = view.shownSwipeForTest(key);
+            if (up == null || isDigits(up)) {
+                continue;
+            }
+            checked++;
+            for (int i = 0; i < up.length(); i++) {
+                char c = up.charAt(i);
+                assertTrue("中文模式下「" + key + "」的上滑字符「" + up + "」里还有半角标点「"
+                                + c + "」—— 全角那一半要么补进 FULL_PUNCT，要么根本不该在这",
+                        c > 0x7F);
+            }
+        }
+        assertTrue("该扫到十几个符号键，实际只扫到 " + checked, checked >= 15);
+    }
+
+    /**
+     * 上滑字符有半角对应的，就必须配一个下滑 —— "处理干净"的判据。
+     *
+     * 上滑在中文模式下是全角，那半角那一半只能从下滑拿。引号当初就是漏在这儿：
+     * 上滑配的是半角「'」「"」，既没有全角的上滑，也没配下滑，"另一个宽度"整个丢了。
+     *
+     * 判据是推出来的（"这个字符转了半角之后还是不是它自己"），不是逐个键手写的名单 ——
+     * 手写的名单，加一个键就得记得回去补一行，而漏掉恰恰是这次要防的事。
+     */
+    @Test
+    public void 有半角对应的上滑字符都配了下滑() {
+        KeyboardView view = newKeyboard();
+
+        int checked = 0;
+        for (String key : LETTER_PAGE_KEYS) {
+            String up = view.swipeLabelForTest(key);
+            if (up == null || isDigits(up)) {
+                continue;
+            }
+            if (up.equals(KeyboardView.toHalfWidthForTest(up))) {
+                // 「、」这种中文特有的：没有"另一个宽度"可给，不要求下滑
+                continue;
+            }
+            checked++;
+            assertTrue("「" + key + "」的上滑是「" + up + "」，转了半角是「"
+                            + KeyboardView.toHalfWidthForTest(up) + "」，但没配下滑",
+                    view.hasSwipeDownForTest(key));
+        }
+        // 扫了个空也算通过的话，这条测试就等于没写（名字写错了、键位表改了，
+        // 都会让它一个键都扫不到）
+        assertTrue("该扫到十来个有半角对应的上滑字符，实际只扫到 " + checked, checked >= 12);
+    }
+
+    /**
+     * 下滑提示只画在"猜不出来"的那几个键上。
+     *
+     * 右下角写的是下滑会出什么。可要是下滑出的就是上滑那个字符的另一个宽度，
+     * 用户瞄一眼右上角就知道了 —— 每个键都挂两个提示，键面会很吵，其中一半信息
+     * 是白写的。真正需要写出来的只有那几个"下滑换了另一个字符"的键。
+     */
+    @Test
+    public void 只有换了字符的下滑才在右下角写提示() {
+        KeyboardView view = newKeyboard();
+
+        // 这几个下滑出的不是上滑的另一个宽度，必须写出来
+        for (String key : new String[]{"o", "p", "x", "f", "g", "j"}) {
+            assertTrue("「" + key + "」的下滑提示该写出来（下滑是「"
+                            + view.shownSwipeDownForTest(key) + "」，上滑是「"
+                            + view.shownSwipeForTest(key) + "」）",
+                    view.downHintNeededForTest(key));
+        }
+
+        // 这几个下滑只是上滑的另一个宽度，右下角留空
+        for (String key : new String[]{"a", "s", "d", "h", "k", "l", "z", "c", "v", "b", "n",
+                ".", "。", "_", "/"}) {
+            assertFalse("「" + key + "」的下滑只是上滑的另一个宽度，右下角不该再写一遍",
+                    view.downHintNeededForTest(key));
+        }
+    }
+
+    /** 引号：上滑是中文那对，下滑给半角；英文模式反过来。 */
+    @Test
+    public void 引号也有对应的另一个宽度() {
+        KeyboardView view = newKeyboard();
+
+        assertEquals("单引号上滑该是中文的左单引号", "‘", view.shownSwipeForTest("c"));
+        assertEquals("单引号下滑该是半角", "'", view.shownSwipeDownForTest("c"));
+        assertEquals("双引号上滑该是中文的左双引号", "“", view.shownSwipeForTest("v"));
+        assertEquals("双引号下滑该是半角", "\"", view.shownSwipeDownForTest("v"));
+
+        view.setEnglish(true);
+        assertEquals("英文下单引号上滑该是半角", "'", view.shownSwipeForTest("c"));
+        assertEquals("英文下单引号下滑该是全角", "‘", view.shownSwipeDownForTest("c"));
+        assertEquals("英文下双引号上滑该是半角", "\"", view.shownSwipeForTest("v"));
+        assertEquals("英文下双引号下滑该是全角", "“", view.shownSwipeDownForTest("v"));
+    }
+
+    /** 全是数字就当成数字那一排（它们的全半角不参与切换）。 */
+    private static boolean isDigits(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) < '0' || text.charAt(i) > '9') {
+                return false;
+            }
+        }
+        return !text.isEmpty();
+    }
+
+    /**
+     * 字母页上所有能挂滑动的键。
+     *
+     * 摆在这里而不是从 KeyboardView 读，是为了让上面那几条"扫一遍"的测试
+     * **必须手写一遍这张名单** —— 加了新键而忘了补进来，测试本身就会提醒。
+     */
+    private static final String[] LETTER_PAGE_KEYS = {
+            "q", "w", "e", "r", "t", "y", "u", "i", "o", "p",
+            "a", "s", "d", "f", "g", "h", "j", "k", "l",
+            "z", "x", "c", "v", "b", "n", "m",
+            ".", "。", "_", "/",
+    };
 
     @Test
     public void 手势往下滑会出下滑字符() {
@@ -1045,13 +1175,19 @@ public class PinyinImeAndroidTest {
         assertTrue("q 右上角该有上滑提示", hintPixels(view, bitmap, "q", true) > 0);
         assertEquals("q 没有下滑，右下角该是空的", 0, hintPixels(view, bitmap, "q", false));
 
-        // x 两层都有：- 在右上、—— 在右下
+        // x 两层都有：－ 在右上、—— 在右下
         assertTrue("x 右上角该有上滑提示", hintPixels(view, bitmap, "x", true) > 0);
         assertTrue("x 右下角该有下滑提示", hintPixels(view, bitmap, "x", false) > 0);
 
         // o 是 9 在右上、[ 在右下
         assertTrue("o 右上角该有上滑提示", hintPixels(view, bitmap, "o", true) > 0);
         assertTrue("o 右下角该有下滑提示", hintPixels(view, bitmap, "o", false) > 0);
+
+        // k 有下滑，但下滑只是上滑的另一个宽度（（ 对 (），右下角该留空 ——
+        // 每个键都挂两个提示，键面会很吵，而这一半信息是白写的
+        assertTrue("k 右上角该有上滑提示", hintPixels(view, bitmap, "k", true) > 0);
+        assertEquals("k 的右下角该是空的（下滑猜得出来）",
+                0, hintPixels(view, bitmap, "k", false));
     }
 
     /**

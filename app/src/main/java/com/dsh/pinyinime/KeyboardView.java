@@ -216,17 +216,19 @@ public class KeyboardView extends View {
                     // a 和 l 加宽 1.3 倍。它们在小指最外侧，又挨着屏幕边缘，
                     // 标准宽度下最容易点偏 —— 而点偏的代价是整整一个字母。
                     //
-                    // 上滑这一排是「～@#$%&*（）」，正好九个符号对九个键。
-                    // 括号用了全角，英文模式下会自动转成半角（见 toHalfWidth）。
-                    new KeySpec("a", "～", 1.3f, 'a').withDown("～"), new KeySpec("s", "@", 's'),
-                    new KeySpec("d", "#", 'd'),
-                    // $ 和 % 没有值得用的全角形，下滑给的是中文用得上的那两个：
-                    // 人民币号和省略号
-                    new KeySpec("f", "$", 'f').withDown("￥"),
-                    new KeySpec("g", "%", 'g').withDown("……"),
-                    new KeySpec("h", "&", 'h'),
-                    // * 下滑是 ^（上标符号）
-                    new KeySpec("j", "*", 'j').withDown("^"),
+                    // 上滑这一排是「～＠＃＄％＆＊（）」，正好九个符号对九个键；
+                    // 下滑各给另一个宽度，只有 $ % 例外（见各自的注释）。
+                    new KeySpec("a", "～", 1.3f, 'a').withDown("～"),
+                    new KeySpec("s", "＠", 's').withDown("＠"),
+                    new KeySpec("d", "＃", 'd').withDown("＃"),
+                    // $ 和 % 的全角形（＄％）中文里根本不用，下滑给的是真正会打的
+                    // 那两个：人民币号和省略号。它们不是"另一个宽度"，所以键角上要
+                    // 写出来 —— 光看右上角的 ＄ 猜不到下滑是￥。
+                    new KeySpec("f", "＄", 'f').withDown("￥"),
+                    new KeySpec("g", "％", 'g').withDown("……"),
+                    new KeySpec("h", "＆", 'h').withDown("＆"),
+                    // * 同理：＊ 的全角形没用，下滑给 ^（上标）
+                    new KeySpec("j", "＊", 'j').withDown("^"),
                     new KeySpec("k", "（", 'k').withDown("（"),
                     new KeySpec("l", "）", 1.3f, 'l').withDown("）"),
             },
@@ -235,14 +237,17 @@ public class KeyboardView extends View {
                     // 让出来的宽度全给退格 —— 退格要长按连发，而且点偏的代价是删错字，
                     // 是最该宽的那一个。
                     new KeySpec("⇧", 1.0f, CODE_SHIFT),
-                    // 上滑这一排是「+-'"：；、」，七个符号对七个键
-                    new KeySpec("z", "+", 'z'),
-                    // - 下滑是破折号：中文里那个"——"在字母排上够不到，
-                    // 而它比半角连字符用得还多
-                    new KeySpec("x", "-", 'x').withDown("——"),
-                    new KeySpec("c", "'", 'c'), new KeySpec("v", "\"", 'v'),
+                    // 上滑这一排是「＋－‘“：；、」，七个符号对七个键。
+                    // 引号用的是中文那对（‘ “），英文模式下转成 ' " ——
+                    // 和「，」「。」一个路子，中文模式下键面和输出都是中文标点。
+                    new KeySpec("z", "＋", 'z').withDown("＋"),
+                    // － 的全角形中文里不用，下滑给破折号
+                    new KeySpec("x", "－", 'x').withDown("——"),
+                    new KeySpec("c", "‘", 'c').withDown("‘"),
+                    new KeySpec("v", "“", 'v').withDown("“"),
                     new KeySpec("b", "：", 'b').withDown("："),
                     new KeySpec("n", "；", 'n').withDown("；"),
+                    // 顿号没有半角对应，也就没有"另一个宽度"可给，所以它没有下滑
                     new KeySpec("m", "、", 'm'),
                     new KeySpec("⌫", 1.6f, CODE_BACKSPACE),
             },
@@ -259,12 +264,12 @@ public class KeyboardView extends View {
                     // 逗号上滑开数字键盘
                     new KeySpec("，", "123", 1f, 0, CODE_PAGE_NUMBERS),
                     // 下划线键，上滑是等号
-                    new KeySpec("_", "=", 1f, 0),
+                    new KeySpec("_", "＝", 1f, 0).withDown("＝"),
                     new KeySpec("空格", 1f, CODE_SPACE),
                     // 斜杠键，上滑是反斜杠
-                    new KeySpec("/", "\\", 1f, 0),
-                    // 点号键，上滑是感叹号（全角。以前这里写的是半角「!」，
-                    // 于是中文模式下整个键盘上找不到一个「！」）
+                    new KeySpec("/", "＼", 1f, 0).withDown("＼"),
+                    // 点号键，上滑是感叹号。以前这里写的是半角「!」，
+                    // 于是中文模式下整个键盘上找不到一个「！」
                     new KeySpec(".", "！", 1f, 0).withDown("！"),
                     // 句号键，上滑是问号。
                     // 英文模式下主字符换用反引号 —— 因为「。」转半角就是「.」，
@@ -1004,11 +1009,15 @@ public class KeyboardView extends View {
      * 只收有明确半角对应的。顿号、省略号、破折号没进来 —— 它们是中文特有的，
      * 硬凑一个近似字符（「、」变「\」之类）比不改还怪。
      *
-     * 「［］」是为了下滑那一层进来的：方括号在字母排上没有上滑，只有下滑，
-     * 而下滑在英文模式下要出全角。
+     * 这张表是**上下两层滑动共用的**：上滑字符在中文模式下显示全角形、英文模式下
+     * 转半角；下滑字符反过来，中文转半角、英文用全角形。所以表里漏一个字符，
+     * 那一对就有一边是错的 —— 「引号、@ # & + = \」这几个就是漏了之后补进来的：
+     * 它们在中文模式下曾经还是半角。
      */
-    private static final String FULL_PUNCT = "，。？！：；（）【】《》“”‘’～［］";
-    private static final String HALF_PUNCT = ",.?!:;()[]<>\"\"''~[]";
+    private static final String FULL_PUNCT =
+            "，。？！：；（）【】《》“”‘’～［］＠＃＄％＆＊＋－＝＼";
+    private static final String HALF_PUNCT =
+            ",.?!:;()[]<>\"\"''~[]@#$%&*+-=\\";
 
     /** 把全角标点换成半角；表里没有的字符原样保留。 */
     private static String toHalfWidth(String text) {
@@ -1021,6 +1030,16 @@ public class KeyboardView extends View {
             sb.append(index >= 0 ? HALF_PUNCT.charAt(index) : text.charAt(i));
         }
         return sb.toString();
+    }
+
+    /**
+     * 全角转半角，给"扫一遍全部键位"的测试用（见 有半角对应的上滑字符都配了下滑）。
+     *
+     * 那几条测试要拿它推"这个上滑字符有没有另一个宽度"，而不是照着一份手写的
+     * 名单去比对 —— 手写的名单漏一项，测试就跟着漏一项。
+     */
+    static String toHalfWidthForTest(String text) {
+        return toHalfWidth(text);
     }
 
     /**
@@ -1081,6 +1100,28 @@ public class KeyboardView extends View {
             return null;
         }
         return english ? key.downLabel : toHalfWidth(key.downLabel);
+    }
+
+    /**
+     * 这个键的下滑要不要在右下角写出来。
+     *
+     * **只有"下滑出的不是上滑那个字符的另一个宽度"时才写。** 右上角写着「（」，
+     * 往下拉出什么已经能猜到了（另一个宽度而已，而且键面上那一个也在）；而 o 键
+     * 右上角写着「9」、往下拉出的是「[」，f 键右上角是「＄」、往下拉出的是「￥」——
+     * 不写出来没人猜得到。
+     *
+     * 判据是"两个方向转成半角之后是不是同一个字符"，不是逐个键手写的标志位：
+     * 手写的话，以后往键位表里加一层就得记得同步改那个标志，漏了就会出现
+     * "提示写了但其实猜得到"或者反过来的情况。
+     */
+    private boolean downHintNeeded(Key key) {
+        if (key.downLabel == null) {
+            return false;
+        }
+        if (key.swipeLabel == null) {
+            return true;
+        }
+        return !toHalfWidth(key.downLabel).equals(toHalfWidth(key.swipeLabel));
     }
 
     // --------------------------------------------------------- 绘制 ----
@@ -1185,8 +1226,12 @@ public class KeyboardView extends View {
      * 键角上那两行提示。
      *
      * **位置就是方向**：上滑那一层画在右上角，下滑那一层画在右下角。做成一上一下
-     * 而不是都堆在右上角，是因为有的键两层都有（k 上滑「（」、下滑「(」），堆在
+     * 而不是都堆在右上角，是因为有的键两层都有（k 上滑「（」、下滑「(`」），堆在
      * 一起就得靠颜色或者先后去分，那是要停下来想一下才能读懂的。
+     *
+     * 右下角那一层**只在猜不出来的时候才画**（见 {@link #downHintNeeded}）：下滑
+     * 是上滑的另一个宽度时，右边那个角是空的 —— 每个键都挂两个提示，键面会变得
+     * 很吵，而其中有一半信息是白写的。
      *
      * 正在滑的那一边不画自己的提示：那个字已经顶到键面正中去了。
      */
@@ -1195,7 +1240,7 @@ public class KeyboardView extends View {
         if (key.swipeLabel != null && !swipingUp) {
             drawCornerHint(canvas, swipeOutputOf(key), key, textScale, true);
         }
-        if (key.downLabel != null && !swipingDown) {
+        if (downHintNeeded(key) && !swipingDown) {
             drawCornerHint(canvas, swipeDownOutputOf(key), key, textScale, false);
         }
     }
@@ -1815,6 +1860,16 @@ public class KeyboardView extends View {
             }
         }
         return null;
+    }
+
+    /** 某个键的下滑提示会不会画在右下角（见 downHintNeeded）。 */
+    boolean downHintNeededForTest(String baseLabel) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(baseLabel)) {
+                return downHintNeeded(key);
+            }
+        }
+        return false;
     }
 
     /** 某个键的中心点，测试里拿来模拟点击。 */

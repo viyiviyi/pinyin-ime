@@ -95,6 +95,12 @@ public class IconRenderTest {
 
         renderKeyboard(keyboard, "build/keyboard-letters.png");
 
+        // 英文模式也要看一眼：两层的全半角正好是反过来的（中文上全下半、英文上半下全），
+        // 提示的位置也换了一批（下滑提示只在"换了另一个字符"的键上）
+        keyboard.setEnglish(true);
+        renderKeyboard(keyboard, "build/keyboard-letters-english.png");
+        keyboard.setEnglish(false);
+
         keyboard.setPage(KeyboardView.PAGE_GRID);
         renderKeyboard(keyboard, "build/keyboard-grid-numbers.png");
 
