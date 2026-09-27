@@ -964,11 +964,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (landscape) {
             addToolButton(floatToolButton());
         }
-        addToolButton(iconToolButton(ImeIcons.CURSOR, "光标",
-                v -> showPanel(PANEL_CURSOR)));
+        // Tab 和左右箭头是一类东西：按一下就往输入框里发一个键，不用开面板。
+        // 光标是**开面板**的开关，和它们不是一类，摆在一排的最后（"收起键盘"前面）。
+        // 开面板的和不开面板的混在一起，最容易点错的就是"想挪光标却开了面板"。
+        addToolButton(toolButton("Tab", v -> sendKey(KeyEvent.KEYCODE_TAB)));
         addToolButton(toolButton("←", v -> moveCursor(-1)));
         addToolButton(toolButton("→", v -> moveCursor(1)));
-        addToolButton(toolButton("Tab", v -> sendKey(KeyEvent.KEYCODE_TAB)));
+        addToolButton(iconToolButton(ImeIcons.CURSOR, "光标",
+                v -> showPanel(PANEL_CURSOR)));
         addToolButton(iconToolButton(ImeIcons.HIDE_KEYBOARD, "收起键盘",
                 v -> requestHideSelf(0)));
     }
@@ -1499,15 +1502,58 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         addWithWeight(row, left, 1f);
         addWithWeight(row, center, 2.4f);
         addWithWeight(row, right, 1f);
-        // 三排，每排一格。高度取 180 是因为它**能被 3 整除**：176 试过，LinearLayout
-        // 按权重分整数像素会分成 58 / 59 / 59，末排比头排高 1dp，九宫格的九格就不一样大了
-        // （键本身还有 8dp 外边距，分到 60dp 的一格实际是 52dp 高，够手指点）。
-        // 整页高度也顺带压住：这一页是**顶掉键盘**的，再高一点就比键盘还占地方。
-        row.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(180)));
-        panel.addView(row);
+        // 三排按权重分掉整块高度，不写死像素：外框量成键盘那么高（见 PanelFrame），
+        // 用户把键盘拖高拖矮，这一页跟着一起变，两边不会一大一小。
+        //
+        // 每排一格。行高不写死还有个好处：键盘调矮的时候这一页不会顶破面板。
+        // 键本身另带 8dp 外边距，@360dp 宽分下来一格 60dp 左右，实际高度 52dp，
+        // 够手指点（Android 的最小可点尺寸是 48dp）。
+        panel.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        return panel;
+        return wrapToKeyboardHeight(panel);
+    }
+
+    /**
+     * 把面板套进一个"和键盘一样高"的外框。
+     *
+     * 面板是**顶掉键盘**摆进同一个位置的：高度不跟键盘走的话，从键盘切到面板，
+     * 整个输入法窗口会突然变高变矮，上下两截界面都跟着跳一下。设置面板不走这里 ——
+     * 它那一堆滑块和按钮的高度是内容说了算，硬撑到键盘高只会多出一片空白。
+     */
+    private View wrapToKeyboardHeight(View content) {
+        PanelFrame frame = new PanelFrame();
+        frame.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        return frame;
+    }
+
+    /**
+     * 面板外框：量的时候把自己撑成键盘那么高。
+     *
+     * 高度得在这里算，不能在造面板的时候算 —— 那时候布局还没跑，拿不到宽度，
+     * 而键盘的高度是"宽度 / 10 × 1.4 × 档位 × 行数"推出来的。横屏压了总高、
+     * 悬浮缩进一圈这些情况，宽度也不是屏幕宽度，只能等真正量的时候才知道。
+     */
+    private class PanelFrame extends LinearLayout {
+
+        PanelFrame() {
+            super(PinyinInputMethod.this);
+            setOrientation(LinearLayout.VERTICAL);
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int width = View.MeasureSpec.getSize(widthMeasureSpec);
+            int target = keyboard == null ? 0 : keyboard.heightForWidth(width);
+            if (target <= 0) {
+                // 宽度还没定（或者键盘还没造出来），退回按内容量，别量成 0 高
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+                return;
+            }
+            super.onMeasure(widthMeasureSpec,
+                    View.MeasureSpec.makeMeasureSpec(target, View.MeasureSpec.EXACTLY));
+        }
     }
 
     /**
@@ -1551,7 +1597,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             empty.setTag("clipboardEmpty");
             empty.setPadding(0, dp(16), 0, dp(16));
             panel.addView(empty);
-            return panel;
+            return wrapToKeyboardHeight(panel);
         }
 
         LinearLayout list = new LinearLayout(this);
@@ -1576,10 +1622,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         ScrollView scroll = new ScrollView(this);
         scroll.addView(list, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 列表吃掉外框剩下的高度，不写死"能放下几条"：外框和键盘一样高（见
+        // PanelFrame），键盘调高就多露几条，调矮也不会把面板顶破
         panel.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(150)));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        return panel;
+        return wrapToKeyboardHeight(panel);
     }
 
     private static String oneLine(String text) {
@@ -2668,5 +2716,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     float keyboardHeightForTest() {
         return keyboardHeight;
+    }
+
+    /** 按档位号改键盘高度，和设置面板里拖完松手走的是同一条路。 */
+    void setKeyboardHeightForTest(int step) {
+        keyboardHeight = KeyboardMetrics.scaleForStep(step);
+        applyKeyboardHeight();
     }
 }

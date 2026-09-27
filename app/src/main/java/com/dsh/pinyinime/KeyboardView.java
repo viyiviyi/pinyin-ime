@@ -497,6 +497,42 @@ public class KeyboardView extends View {
         return heightScale;
     }
 
+    /**
+     * 这个宽度下键盘会占多高（像素）。
+     *
+     * 面板块要贴着键盘的高度摆（{@code PinyinInputMethod.PanelFrame}），所以高度
+     * 不能只在 {@link #onMeasure} 里算完就扔。两份算法早晚会对不上，这里就是
+     * 唯一的一份 —— onMeasure 自己也走这里。
+     *
+     * 宽度传 0 或者负数（布局还没跑）时返回 0，调用方自己去兜底。
+     */
+    public int heightForWidth(int width) {
+        if (width <= 0) {
+            return 0;
+        }
+        int rows = rowCount();
+        return Math.round(rowHeightForWidth(width, rows) * rows);
+    }
+
+    /** 键盘总共几行。网格页是固定的，其余几页看当前这一页的表。 */
+    private int rowCount() {
+        return page == PAGE_GRID ? GRID_CONTENT_ROWS : activeLayout.length;
+    }
+
+    /**
+     * 单行高度。
+     *
+     * 十列排下来每个键大约这么宽，行高取它的 1.4 倍，手指点得中；横屏压了总高
+     * （{@link #setMaxHeightPx}）的时候按行数平分。
+     */
+    private float rowHeightForWidth(int width, int rows) {
+        float height = width / 10f * 1.4f * heightScale;
+        if (maxHeightPx > 0 && height * rows > maxHeightPx) {
+            height = maxHeightPx / (float) rows;
+        }
+        return height;
+    }
+
     /** 横屏时压住键盘总高（像素）；0 表示不限制。 */
     public void setMaxHeightPx(int px) {
         if (maxHeightPx == px) {
@@ -558,13 +594,9 @@ public class KeyboardView extends View {
         if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) {
             width = getResources().getDisplayMetrics().widthPixels;
         }
-        // 十列排下来每个键大约这么宽，行高取它的 1.4 倍，手指点得中
-        rowHeight = width / 10f * 1.4f * heightScale;
         // 网格页和别的页一样四行
-        int rows = page == PAGE_GRID ? GRID_CONTENT_ROWS : activeLayout.length;
-        if (maxHeightPx > 0 && rowHeight * rows > maxHeightPx) {
-            rowHeight = maxHeightPx / (float) rows;
-        }
+        int rows = rowCount();
+        rowHeight = rowHeightForWidth(width, rows);
         keyGap = rowHeight * 0.09f;
         swipeThreshold = rowHeight * 0.35f;
         int height = Math.round(rowHeight * rows);

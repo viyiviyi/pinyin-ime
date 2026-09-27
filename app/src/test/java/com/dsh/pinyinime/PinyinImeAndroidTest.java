@@ -1478,7 +1478,7 @@ public class PinyinImeAndroidTest {
 
         assertTrue("没在拼拼音时不该有候选", service.visibleCandidatesForTest().isEmpty());
         assertEquals("工具按钮该是这几个，实际：" + service.visibleToolsForTest(),
-                java.util.Arrays.asList("设置", "光标", "←", "→", "Tab", "收起键盘"),
+                java.util.Arrays.asList("设置", "Tab", "←", "→", "光标", "收起键盘"),
                 service.visibleToolsForTest());
     }
 
@@ -1536,9 +1536,15 @@ public class PinyinImeAndroidTest {
                     child.getContentDescription());
         }
 
-        // 设置、光标、收起键盘这三个换成图标；左右箭头和 Tab 本来就是符号
+        // 设置、光标、收起键盘这三个换成图标；Tab 和左右箭头本来就是符号。
+        //
+        // 顺序上"发一下键"的和"开面板"的分开摆：Tab、←、→ 挨在一起，光标挪到这一排
+        // 最后（收起键盘前面）。两类混着排，最容易点错的就是"想挪光标却开了面板"。
         assertTrue("设置该是图标", group.getChildAt(0) instanceof ImageView);
-        assertTrue("光标该是图标", group.getChildAt(1) instanceof ImageView);
+        assertTrue("Tab 该是符号按钮，摆在箭头前面", group.getChildAt(1) instanceof TextView);
+        assertTrue("← 该是符号按钮", group.getChildAt(2) instanceof TextView);
+        assertTrue("→ 该是符号按钮", group.getChildAt(3) instanceof TextView);
+        assertTrue("光标该是图标，排在箭头后面", group.getChildAt(4) instanceof ImageView);
         assertTrue("收起键盘该是图标", group.getChildAt(5) instanceof ImageView);
     }
 
@@ -1870,8 +1876,10 @@ public class PinyinImeAndroidTest {
                     size[0] <= 90);
         }
 
-        // 整页比字母键盘还高就太占地方了
-        assertTrue("光标面板别超过 200dp，实际 " + panelHeightDp + "dp", panelHeightDp <= 200);
+        // 整页高度这里只卡个大概：它跟键盘走（见 二级面板的高度和键盘一样）。这里保证
+        // 它是"一块面板"，不是"顺带把屏幕撑满了"。
+        assertTrue("光标面板该是块面板，实际 " + panelHeightDp + "dp",
+                panelHeightDp >= 120 && panelHeightDp <= 260);
     }
 
     /**
@@ -2603,7 +2611,7 @@ public class PinyinImeAndroidTest {
     public void 横屏工具栏多出悬浮按钮() throws Exception {
         PinyinInputMethod service = startService();
         assertEquals("这一排该是七个，悬浮按钮紧挨着设置：" + service.visibleToolsForTest(),
-                java.util.Arrays.asList("设置", "悬浮键盘", "光标", "←", "→", "Tab", "收起键盘"),
+                java.util.Arrays.asList("设置", "悬浮键盘", "Tab", "←", "→", "光标", "收起键盘"),
                 service.visibleToolsForTest());
     }
 
@@ -2611,8 +2619,59 @@ public class PinyinImeAndroidTest {
     public void 竖屏没有悬浮按钮() throws Exception {
         PinyinInputMethod service = startService();
         assertEquals("竖屏这一排还是六个：" + service.visibleToolsForTest(),
-                java.util.Arrays.asList("设置", "光标", "←", "→", "Tab", "收起键盘"),
+                java.util.Arrays.asList("设置", "Tab", "←", "→", "光标", "收起键盘"),
                 service.visibleToolsForTest());
+    }
+
+    /**
+     * 二级面板的高度跟键盘走。
+     *
+     * 面板是**顶掉键盘**摆进同一个位置的：高度不跟键盘走，从键盘切到面板，整个输入法
+     * 窗口就会突然变高变矮，上面那条候选栏和下面的修饰键条都跟着往上/往下跳一下。
+     *
+     * 设置面板不走这条：它那一堆滑块和按钮的高度是内容说了算，硬撑到键盘高只会多出
+     * 一大片空白。所以这里比的是"面板开着时键盘区多高"和"键盘自己多高"。
+     */
+    @Test
+    public void 二级面板的高度和键盘一样() throws Exception {
+        PinyinInputMethod service = startService();
+
+        layoutRoot(service);
+        int keyboardHeight = service.keyboardAreaForTest().getMeasuredHeight();
+        assertTrue("键盘该量得出高度，实际 " + keyboardHeight, keyboardHeight > 0);
+
+        // 光标面板：里面是九宫格，撑满外框得靠权重，不能写死像素
+        service.clickToolForTest("光标");
+        layoutRoot(service);
+        assertEquals("光标面板该和键盘一样高",
+                keyboardHeight, service.keyboardAreaForTest().getMeasuredHeight());
+
+        service.clickToolForTest("返回键盘");
+        layoutRoot(service);
+        assertEquals("回到键盘该还是原来的高度",
+                keyboardHeight, service.keyboardAreaForTest().getMeasuredHeight());
+
+        // 剪贴板面板：里面是一个列表，键盘调高就多露几条
+        service.clipboardForTest().add("一条");
+        service.findInModifierBarForTest("clipboard").performClick();
+        layoutRoot(service);
+        assertEquals("剪贴板面板该和键盘一样高",
+                keyboardHeight, service.keyboardAreaForTest().getMeasuredHeight());
+
+        // 键盘高度改了，面板得跟着走 —— 高度是"宽度推出来的"，两边要不是同一份算法，
+        // 这里就会差出几 dp 来
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.setKeyboardHeightForTest(KeyboardMetrics.stepCount() - 1);
+        service.clickToolForTest("光标");
+        layoutRoot(service);
+        int taller = service.keyboardAreaForTest().getMeasuredHeight();
+        assertTrue("键盘调高之后面板也该跟着变高，实际 " + taller + " vs " + keyboardHeight,
+                taller > keyboardHeight);
+
+        service.clickToolForTest("返回键盘");
+        layoutRoot(service);
+        assertEquals("调高之后，键盘自己有多高，面板就得有多高",
+                service.keyboardAreaForTest().getMeasuredHeight(), taller);
     }
 
     /** 悬浮键盘：整块面板缩进一圈浮起来，底部那条修饰键（Ctrl/Alt/Shift）整个不出现。 */
