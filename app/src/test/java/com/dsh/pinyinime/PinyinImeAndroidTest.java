@@ -8,6 +8,8 @@ import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Application;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.os.Looper;
@@ -36,6 +38,7 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.GraphicsMode;
 
 import java.io.InputStream;
 import java.time.Duration;
@@ -849,7 +852,8 @@ public class PinyinImeAndroidTest {
 
         assertEquals("下划线上滑该出等号", "=", view.swipeLabelForTest("_"));
         assertEquals("斜杠上滑该出反斜杠", "\\", view.swipeLabelForTest("/"));
-        assertEquals("点号上滑该出感叹号", "!", view.swipeLabelForTest("."));
+        assertEquals("点号上滑该出感叹号（全角，中文模式下必须有）",
+                "！", view.swipeLabelForTest("."));
         assertEquals("句号上滑该出问号", "？", view.swipeLabelForTest("。"));
         assertTrue("逗号上滑该绑动作（开数字键盘）", view.hasSwipeActionForTest("，"));
 
@@ -859,6 +863,224 @@ public class PinyinImeAndroidTest {
         assertEquals("空格后面是斜杠", labels.indexOf("/"), labels.indexOf("空格") + 1);
         assertEquals("斜杠后面是点号", labels.indexOf("."), labels.indexOf("/") + 1);
         assertEquals("点号后面是句号", labels.indexOf("。"), labels.indexOf(".") + 1);
+    }
+
+    // ------------------------------------------------- 下滑（第二层） ----
+
+    /**
+     * 中文模式下滑出的是**半角**。
+     *
+     * 和上滑正好相反：上滑那一层是"主字符的另一半"，键面摆着「，」「。」这些全角
+     * 标点，英文模式下才转半角；下滑这一层是"临时借另一个宽度" —— 正打着中文，
+     * 要插一个半角括号或者半角问号，从下滑拿最顺手。
+     */
+    @Test
+    public void 中文模式下滑出半角() {
+        KeyboardView view = newKeyboard();
+
+        assertEquals("k 下滑该是半角左括号", "(", view.shownSwipeDownForTest("k"));
+        assertEquals("l 下滑该是半角右括号", ")", view.shownSwipeDownForTest("l"));
+        assertEquals("a 下滑该是半角波浪号", "~", view.shownSwipeDownForTest("a"));
+        assertEquals("b 下滑该是半角冒号", ":", view.shownSwipeDownForTest("b"));
+        assertEquals("n 下滑该是半角分号", ";", view.shownSwipeDownForTest("n"));
+        assertEquals("点号下滑该是半角感叹号", "!", view.shownSwipeDownForTest("."));
+        assertEquals("句号下滑该是半角问号", "?", view.shownSwipeDownForTest("。"));
+        assertEquals("o 下滑该是半角左方括号", "[", view.shownSwipeDownForTest("o"));
+        assertEquals("p 下滑该是半角右方括号", "]", view.shownSwipeDownForTest("p"));
+
+        // 上滑那一边不动：全角还在全角那边
+        assertEquals("k 上滑还是全角左括号", "（", view.shownSwipeForTest("k"));
+        assertEquals("o 上滑还是数字 9", "9", view.shownSwipeForTest("o"));
+        assertEquals("p 上滑还是数字 0", "0", view.shownSwipeForTest("p"));
+    }
+
+    /**
+     * 上滑字符没有全角形的，下滑补的是中文排版里真正会用的那个字符。
+     *
+     * 这四个不是"全半角切换"：破折号、人民币号、省略号在中文里都是独立的字符，
+     * 硬把半角连字符、$、% 换一个宽度换不出它们来。所以下滑给的是一一对应的
+     * 那一个，而且两个模式下都一样。
+     */
+    @Test
+    public void 下滑补上中文特有的那几个符号() {
+        KeyboardView view = newKeyboard();
+
+        assertEquals("x 下滑该是破折号", "——", view.shownSwipeDownForTest("x"));
+        assertEquals("f 下滑该是人民币号", "￥", view.shownSwipeDownForTest("f"));
+        assertEquals("g 下滑该是省略号", "……", view.shownSwipeDownForTest("g"));
+        assertEquals("j 下滑该是 ^", "^", view.shownSwipeDownForTest("j"));
+
+        // 上滑那四个原样留着 —— 要的是"加一层"，不是"换掉"
+        assertEquals("x 上滑还是 -", "-", view.shownSwipeForTest("x"));
+        assertEquals("f 上滑还是 $", "$", view.shownSwipeForTest("f"));
+        assertEquals("g 上滑还是 %", "%", view.shownSwipeForTest("g"));
+        assertEquals("j 上滑还是 *", "*", view.shownSwipeForTest("j"));
+
+        // 没有半角对应的字符，英文模式下也是原样
+        view.setEnglish(true);
+        assertEquals("——", view.shownSwipeDownForTest("x"));
+        assertEquals("￥", view.shownSwipeDownForTest("f"));
+        assertEquals("……", view.shownSwipeDownForTest("g"));
+        assertEquals("^", view.shownSwipeDownForTest("j"));
+    }
+
+    @Test
+    public void 英文模式下滑出全角() {
+        KeyboardView view = newKeyboard();
+        view.setEnglish(true);
+
+        assertEquals("英文下滑该是全角左括号", "（", view.shownSwipeDownForTest("k"));
+        assertEquals("英文下滑该是全角方括号", "［", view.shownSwipeDownForTest("o"));
+        assertEquals("英文下滑该是全角问号", "？", view.shownSwipeDownForTest("。"));
+
+        // 上滑反过来：英文模式是半角
+        assertEquals("英文上滑该是半角左括号", "(", view.shownSwipeForTest("k"));
+        // o 的上滑是数字 9，不是方括号 —— 方括号只在它下滑那一层
+        assertEquals("英文下 o 的上滑还是 9", "9", view.shownSwipeForTest("o"));
+    }
+
+    /**
+     * 中文模式下必须有一个全角感叹号。
+     *
+     * 以前这里配的是半角「!」，而「!」没有全角对应可转，于是中文模式下滑出来还是
+     * 半角 —— 整个字母排上找不到一个「！」，只能去符号页翻。
+     */
+    @Test
+    public void 中文模式能打出全角感叹号() {
+        KeyboardView view = newKeyboard();
+        assertEquals("中文点号上滑该是全角感叹号", "！", view.shownSwipeForTest("."));
+
+        view.setEnglish(true);
+        assertEquals("英文点号上滑该是半角", "!", view.shownSwipeForTest("."));
+    }
+
+    @Test
+    public void 手势往下滑会出下滑字符() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        swipeDown(view, view.centerXForTest("x"), view.centerYForTest("x"));
+        assertEquals("swipe:——", events.get(0));
+
+        swipeDown(view, view.centerXForTest("o"), view.centerYForTest("o"));
+        assertEquals("swipe:[", events.get(1));
+
+        swipeDown(view, view.centerXForTest("k"), view.centerYForTest("k"));
+        assertEquals("swipe:(", events.get(2));
+    }
+
+    /** 一个键上下各挂一层；往哪边滑就走哪边，互不干扰。 */
+    @Test
+    public void 有上滑也有下滑的键两边互不干扰() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        swipeUp(view, view.centerXForTest("k"), view.centerYForTest("k"));
+        assertEquals("swipe:（", events.get(0));
+        swipeDown(view, view.centerXForTest("k"), view.centerYForTest("k"));
+        assertEquals("swipe:(", events.get(1));
+
+        // 反过来走一遍，确认不是"先判哪边就一直是哪边"
+        events.clear();
+        swipeDown(view, view.centerXForTest("k"), view.centerYForTest("k"));
+        assertEquals("swipe:(", events.get(0));
+        swipeUp(view, view.centerXForTest("k"), view.centerYForTest("k"));
+        assertEquals("swipe:（", events.get(1));
+    }
+
+    @Test
+    public void 往下滑距离不够就还是普通按键() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float x = view.centerXForTest("k");
+        float y = view.centerYForTest("k");
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, x, y + 20, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, x, y + 20, 0));
+
+        assertEquals("只往下挪一点点，该按普通字母处理", "letter:k", events.get(0));
+    }
+
+    @Test
+    public void 没有下滑的键往下拉不会触发下滑() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        for (String label : new String[]{"q", "空格", "⌫", "⇧", "↵"}) {
+            assertFalse("「" + label + "」不该有下滑", view.hasSwipeDownForTest(label));
+        }
+
+        swipeDown(view, view.centerXForTest("q"), view.centerYForTest("q"));
+        assertFalse("没有下滑动作的键不该出下滑事件，实际：" + events,
+                !events.isEmpty() && events.get(0).startsWith("swipe:"));
+    }
+
+    /**
+     * 上滑提示画在右上角、下滑提示画在右下角。
+     *
+     * 位置本身就是方向 —— 有的键上下两层都有（k 上滑「（」、下滑「(」），两层提示
+     * 都堆在右上角的话，只能靠颜色或者先后去分，那是要停下来想一下才读得懂的。
+     * 这条真的把键盘画成位图，去数那两个角上的像素：光查"有没有这个字符串"证明不了
+     * 它画在哪。
+     */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void 上下两层的提示各占一个键角() {
+        KeyboardView view = newKeyboard();
+        Bitmap bitmap = Bitmap.createBitmap(view.getWidth(), view.getHeight(),
+                Bitmap.Config.ARGB_8888);
+        view.draw(new Canvas(bitmap));
+
+        // 对照：⇧ 上下都没有提示，两个角都该是干净的
+        assertEquals("⇧ 右上角不该有提示", 0, hintPixels(view, bitmap, "⇧", true));
+        assertEquals("⇧ 右下角不该有提示", 0, hintPixels(view, bitmap, "⇧", false));
+
+        // q 只有上滑（数字 1）
+        assertTrue("q 右上角该有上滑提示", hintPixels(view, bitmap, "q", true) > 0);
+        assertEquals("q 没有下滑，右下角该是空的", 0, hintPixels(view, bitmap, "q", false));
+
+        // x 两层都有：- 在右上、—— 在右下
+        assertTrue("x 右上角该有上滑提示", hintPixels(view, bitmap, "x", true) > 0);
+        assertTrue("x 右下角该有下滑提示", hintPixels(view, bitmap, "x", false) > 0);
+
+        // o 是 9 在右上、[ 在右下
+        assertTrue("o 右上角该有上滑提示", hintPixels(view, bitmap, "o", true) > 0);
+        assertTrue("o 右下角该有下滑提示", hintPixels(view, bitmap, "o", false) > 0);
+    }
+
+    /**
+     * 数一个键某个角上有多少个提示色的像素。
+     *
+     * 只看键右侧 30%、上下各 28% 那两条窄带 —— 主字符画在键的正中，够不到这么边上，
+     * 落在这条里的深色像素只可能是角上的提示。亮度线取 0.7：提示色是 0xFF80868B，
+     * 键底（白 / 0xFFD6D9DE）和键缝都在它上面留了一截余量。
+     */
+    private static int hintPixels(KeyboardView view, Bitmap bitmap, String label, boolean top) {
+        RectF bounds = view.boundsForTest(label);
+        assertNotNull("该有「" + label + "」这个键", bounds);
+        int x0 = (int) (bounds.right - bounds.width() * 0.30f);
+        int x1 = (int) Math.ceil(bounds.right) - 1;
+        int y0 = top ? (int) bounds.top + 1 : (int) (bounds.bottom - bounds.height() * 0.28f);
+        int y1 = top ? (int) (bounds.top + bounds.height() * 0.28f) : (int) bounds.bottom - 1;
+        int count = 0;
+        for (int y = y0; y <= y1; y++) {
+            for (int x = x0; x <= x1; x++) {
+                int c = bitmap.getPixel(x, y);
+                int r = (c >> 16) & 0xFF;
+                int g = (c >> 8) & 0xFF;
+                int b = c & 0xFF;
+                if ((r + g + b) / 3 < 178) {
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 
     @Test
@@ -1374,6 +1596,14 @@ public class PinyinImeAndroidTest {
         // 往上推大半个键高 —— 这会儿手指其实已经跑出按键的上下范围了
         view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, x, y - 120, 0));
         view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, x, y - 120, 0));
+    }
+
+    /** 往下拉，出这个键的第二层字符（下滑）。 */
+    private static void swipeDown(View view, float x, float y) {
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, x, y + 120, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, x, y + 120, 0));
     }
 
     private PinyinInputMethod startService() {

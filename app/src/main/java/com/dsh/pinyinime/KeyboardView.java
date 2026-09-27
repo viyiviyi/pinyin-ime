@@ -58,6 +58,18 @@ public class KeyboardView extends View {
     private static final int CODE_ENTER = -3;
     private static final int CODE_SPACE = -4;
     private static final int CODE_LANGUAGE = -5;
+
+    /**
+     * 这一次手势判成了哪一边。
+     *
+     * 一个键上下各能挂一层字符：往上推出上滑字符（提示在右上角），往下拉出下滑
+     * 字符（提示在右下角）。一次手势只能走一边，所以定下来之后就不再改判 ——
+     * 手指抖回去不该把上滑变成下滑。
+     */
+    private static final int SWIPE_NONE = 0;
+    private static final int SWIPE_UP = 1;
+    private static final int SWIPE_DOWN = 2;
+
     /** 切到数字页 / 符号页 / 字母页。 */
     private static final int CODE_PAGE_NUMBERS = -6;
     private static final int CODE_PAGE_SYMBOLS = -7;
@@ -93,6 +105,14 @@ public class KeyboardView extends View {
         final String label;
         /** 上滑时输出的字符；null 表示这个键没有上滑动作。 */
         final String swipeLabel;
+        /**
+         * 下滑时输出的字符（**全角形**）；null 表示这个键没有下滑动作。
+         *
+         * 存全角形是为了让下滑和上滑共用同一套宽度规则：中文模式取半角、英文模式
+         * 取全角（见 {@link #swipeDownOutputOf}），和上滑正好相反。破折号、省略号、
+         * ￥ 这些没有半角对应的字符原样存着，两个模式下都一样。
+         */
+        final String downLabel;
         final float weight;
         final int code;
         /** 上滑触发的是动作而不是字符时，动作码写在这里；0 表示上滑就是出字符。 */
@@ -110,14 +130,20 @@ public class KeyboardView extends View {
          */
         final String englishLabel;
 
-        KeySpec(String label, String swipeLabel, float weight, int code, int swipeCode,
-                String englishLabel) {
+        KeySpec(String label, String swipeLabel, String downLabel, float weight, int code,
+                int swipeCode, String englishLabel) {
             this.label = label;
             this.swipeLabel = swipeLabel;
+            this.downLabel = downLabel;
             this.weight = weight;
             this.code = code;
             this.swipeCode = swipeCode;
             this.englishLabel = englishLabel;
+        }
+
+        KeySpec(String label, String swipeLabel, float weight, int code, int swipeCode,
+                String englishLabel) {
+            this(label, swipeLabel, null, weight, code, swipeCode, englishLabel);
         }
 
         KeySpec(String label, String swipeLabel, float weight, int code, int swipeCode) {
@@ -141,24 +167,50 @@ public class KeyboardView extends View {
         }
 
         /**
+         * 照抄一份，只加一个下滑字符。
+         *
+         * 下滑只有一部分键有，而且大多是"给已有的键补一层"。写成链式调用而不是往
+         * 构造函数里再加一个参数：构造函数已经六个参数了，多一个 null 摆在那儿，
+         * 满屏的键位表会变得没法读 —— 哪些键有下滑也看不出来。
+         */
+        KeySpec withDown(String down) {
+            return new KeySpec(label, swipeLabel, down, weight, code, swipeCode, englishLabel);
+        }
+
+        /**
          * 照抄一份，只换宽度权重。
          *
          * 底排的宽度得照着**上一排**的字母键反推，静态表里写不出来
          * （见 {@link #bottomRowSpecs}），只能在布局的时候现造。
          */
         KeySpec withWeight(float newWeight) {
-            return new KeySpec(label, swipeLabel, newWeight, code, swipeCode, englishLabel);
+            return new KeySpec(label, swipeLabel, downLabel, newWeight, code, swipeCode,
+                    englishLabel);
         }
     }
 
-    /** 字母页：主键盘。 */
+    /**
+     * 字母页：主键盘。
+     *
+     * 键上最多有两层"滑"：往上推出 {@code swipeLabel}（提示画在**右上角**），
+     * 往下拉出 {@code downLabel}（提示画在**右下角**）。两者互不打扰 —— 位置本身
+     * 就说明了该往哪边滑。
+     *
+     * 下滑那一层的分工是这样的：**上滑字符有半角/全角之分的，下滑就出另一个宽度**
+     * （中文下半角、英文下全角）；没有宽度之分的（破折号、￥、省略号、^），下滑出
+     * 的是中文排版里那个对应字符。
+     */
     private static final KeySpec[][] LETTERS_LAYOUT = {
             {
                     new KeySpec("q", "1", 'q'), new KeySpec("w", "2", 'w'),
                     new KeySpec("e", "3", 'e'), new KeySpec("r", "4", 'r'),
                     new KeySpec("t", "5", 't'), new KeySpec("y", "6", 'y'),
                     new KeySpec("u", "7", 'u'), new KeySpec("i", "8", 'i'),
-                    new KeySpec("o", "9", 'o'), new KeySpec("p", "0", 'p'),
+                    // o 和 p 的上滑是 9 和 0（这一排要保持数字），方括号放到下滑那一层：
+                    // 数字有整页可打，方括号只有在符号页深处才找得到，让更需要手的那个
+                    // 占着字母排
+                    new KeySpec("o", "9", 'o').withDown("［"),
+                    new KeySpec("p", "0", 'p').withDown("］"),
             },
             {
                     // a 和 l 加宽 1.3 倍。它们在小指最外侧，又挨着屏幕边缘，
@@ -166,11 +218,17 @@ public class KeyboardView extends View {
                     //
                     // 上滑这一排是「～@#$%&*（）」，正好九个符号对九个键。
                     // 括号用了全角，英文模式下会自动转成半角（见 toHalfWidth）。
-                    new KeySpec("a", "～", 1.3f, 'a'), new KeySpec("s", "@", 's'),
-                    new KeySpec("d", "#", 'd'), new KeySpec("f", "$", 'f'),
-                    new KeySpec("g", "%", 'g'), new KeySpec("h", "&", 'h'),
-                    new KeySpec("j", "*", 'j'), new KeySpec("k", "（", 'k'),
-                    new KeySpec("l", "）", 1.3f, 'l'),
+                    new KeySpec("a", "～", 1.3f, 'a').withDown("～"), new KeySpec("s", "@", 's'),
+                    new KeySpec("d", "#", 'd'),
+                    // $ 和 % 没有值得用的全角形，下滑给的是中文用得上的那两个：
+                    // 人民币号和省略号
+                    new KeySpec("f", "$", 'f').withDown("￥"),
+                    new KeySpec("g", "%", 'g').withDown("……"),
+                    new KeySpec("h", "&", 'h'),
+                    // * 下滑是 ^（上标符号）
+                    new KeySpec("j", "*", 'j').withDown("^"),
+                    new KeySpec("k", "（", 'k').withDown("（"),
+                    new KeySpec("l", "）", 1.3f, 'l').withDown("）"),
             },
             {
                     // 大小写切换收成和字母键一样宽（它按得远不如字母频繁），
@@ -178,9 +236,13 @@ public class KeyboardView extends View {
                     // 是最该宽的那一个。
                     new KeySpec("⇧", 1.0f, CODE_SHIFT),
                     // 上滑这一排是「+-'"：；、」，七个符号对七个键
-                    new KeySpec("z", "+", 'z'), new KeySpec("x", "-", 'x'),
+                    new KeySpec("z", "+", 'z'),
+                    // - 下滑是破折号：中文里那个"——"在字母排上够不到，
+                    // 而它比半角连字符用得还多
+                    new KeySpec("x", "-", 'x').withDown("——"),
                     new KeySpec("c", "'", 'c'), new KeySpec("v", "\"", 'v'),
-                    new KeySpec("b", "：", 'b'), new KeySpec("n", "；", 'n'),
+                    new KeySpec("b", "：", 'b').withDown("："),
+                    new KeySpec("n", "；", 'n').withDown("；"),
                     new KeySpec("m", "、", 'm'),
                     new KeySpec("⌫", 1.6f, CODE_BACKSPACE),
             },
@@ -201,14 +263,15 @@ public class KeyboardView extends View {
                     new KeySpec("空格", 1f, CODE_SPACE),
                     // 斜杠键，上滑是反斜杠
                     new KeySpec("/", "\\", 1f, 0),
-                    // 点号键，上滑是感叹号
-                    new KeySpec(".", "!", 1f, 0),
+                    // 点号键，上滑是感叹号（全角。以前这里写的是半角「!」，
+                    // 于是中文模式下整个键盘上找不到一个「！」）
+                    new KeySpec(".", "！", 1f, 0).withDown("！"),
                     // 句号键，上滑是问号。
                     // 英文模式下主字符换用反引号 —— 因为「。」转半角就是「.」，
                     // 而左边已经有一个「.」键了，两个键一模一样没意义。
                     // 上滑不另配：英文模式下「？」自己会转成半角的「?」，
                     // 位置和中文模式完全一致。
-                    new KeySpec("。", "？", 1f, 0, 0, "`"),
+                    new KeySpec("。", "？", 1f, 0, 0, "`").withDown("？"),
                     new KeySpec("↵", 1f, CODE_ENTER),
             },
     };
@@ -346,6 +409,8 @@ public class KeyboardView extends View {
         /** 基础文字。测试和无障碍描述用这个。 */
         final String label;
         final String swipeLabel;
+        /** 下滑输出的**全角形**字符；null 表示这个键没有下滑。 */
+        final String downLabel;
         final int code;
         /** 上滑触发的动作码；0 表示上滑就是出 swipeLabel 那个字符。 */
         final int swipeCode;
@@ -357,6 +422,7 @@ public class KeyboardView extends View {
             this.spec = spec;
             this.label = spec.label;
             this.swipeLabel = spec.swipeLabel;
+            this.downLabel = spec.downLabel;
             this.code = spec.code;
             this.swipeCode = spec.swipeCode;
             this.area = area;
@@ -367,6 +433,7 @@ public class KeyboardView extends View {
             this.spec = null;
             this.label = label;
             this.swipeLabel = null;
+            this.downLabel = null;
             this.code = code;
             this.swipeCode = 0;
             this.area = area;
@@ -436,9 +503,10 @@ public class KeyboardView extends View {
     private float rowHeight;
     private float keyGap;
 
-    /** 手指按下的位置和"已经推上去"的状态，用来判断上滑。 */
+    /** 手指按下的位置和"往哪边推出了多远"，用来判断上滑 / 下滑。 */
     private float downY;
-    private boolean swipeArmed;
+    /** 这次手势已经判成了哪一边。见 {@link #SWIPE_NONE} 那几个常量。 */
+    private int swipeDir = SWIPE_NONE;
     private float swipeThreshold;
 
     /** 长按多久之后开始连续触发。 */
@@ -931,13 +999,16 @@ public class KeyboardView extends View {
     }
 
     /**
-     * 全角标点，和下面那行一一对应。英文模式下键面和输出都换成半角。
+     * 全角标点，和下面那行一一对应。
      *
      * 只收有明确半角对应的。顿号、省略号、破折号没进来 —— 它们是中文特有的，
      * 硬凑一个近似字符（「、」变「\」之类）比不改还怪。
+     *
+     * 「［］」是为了下滑那一层进来的：方括号在字母排上没有上滑，只有下滑，
+     * 而下滑在英文模式下要出全角。
      */
-    private static final String FULL_PUNCT = "，。？！：；（）【】《》“”‘’～";
-    private static final String HALF_PUNCT = ",.?!:;()[]<>\"\"''~";
+    private static final String FULL_PUNCT = "，。？！：；（）【】《》“”‘’～［］";
+    private static final String HALF_PUNCT = ",.?!:;()[]<>\"\"''~[]";
 
     /** 把全角标点换成半角；表里没有的字符原样保留。 */
     private static String toHalfWidth(String text) {
@@ -991,6 +1062,27 @@ public class KeyboardView extends View {
         return displayText(key.swipeLabel);
     }
 
+    /**
+     * 下滑实际会打出的字符；这个键没有下滑就返回 null。
+     *
+     * 规则和上滑正好相反：**中文模式出半角、英文模式出全角**。
+     *
+     * 为什么反过来：上滑那一层是"主字符的另一半"——键面上摆着「，」「。」这些
+     * 全角标点，英文模式下它们才转半角。下滑那一层是"临时借一下另一个宽度"，
+     * 中文模式下正打着中文，要插一个半角括号 / 半角问号，从下滑拿最顺手；
+     * 英文模式下反过来，要的才是全角。
+     *
+     * 表里存的都是全角形，所以中文这边过一遍 toHalfWidth。破折号、省略号、￥、^
+     * 这些没有半角对应的字符过完还是原样 —— 它们本来就是"补一个中文里才有的符号"，
+     * 两个模式下一样。
+     */
+    private String swipeDownOutputOf(Key key) {
+        if (key.downLabel == null) {
+            return null;
+        }
+        return english ? key.downLabel : toHalfWidth(key.downLabel);
+    }
+
     // --------------------------------------------------------- 绘制 ----
 
     @Override
@@ -1030,7 +1122,10 @@ public class KeyboardView extends View {
                          boolean highlighted) {
         // 功能键（负数和零码）用另一套底色，一眼能认出来
         boolean special = key.code < 0 || key.code == 0;
-        boolean swiping = key == pressedKey && swipeArmed && key.swipeLabel != null;
+        boolean swipingUp = key == pressedKey && swipeDir == SWIPE_UP && key.swipeLabel != null;
+        boolean swipingDown = key == pressedKey && swipeDir == SWIPE_DOWN
+                && key.downLabel != null;
+        boolean swiping = swipingUp || swipingDown;
         // 英文模式下中英键整键高亮：光靠一个字变化太容易看漏
         boolean englishMode = key.code == CODE_LANGUAGE && english;
         keyPaint.setColor(swiping || highlighted || englishMode ? theme.keySwipe
@@ -1059,8 +1154,9 @@ public class KeyboardView extends View {
         }
 
         // 中英、大小写这些键面上的字是要跟着状态变的，所以每次都现算；
-        // 正在上滑时把上滑字符顶到正面来，让用户看清这一下会打出什么
-        String main = swiping ? swipeOutputOf(key) : outputOf(key);
+        // 正在滑的时候把这一边会打出的字符顶到正面来，让用户看清这一下会出什么
+        String main = swipingUp ? swipeOutputOf(key)
+                : (swipingDown ? swipeDownOutputOf(key) : outputOf(key));
         float size = textScale;
         if (main.length() > 2) {
             size = textScale * 0.75f;
@@ -1073,39 +1169,58 @@ public class KeyboardView extends View {
         // 字号必须先定下来，再取度量算基线。
         //
         // 反过来的话（先算 baseline 再设字号），拿到的其实是**上一个键**留下的
-        // 度量 —— 上滑提示的字号小一号，于是谁的前面跟着一个带提示的键，谁的
+        // 度量 —— 提示的字号小一号，于是谁的前面跟着一个带提示的键，谁的
         // 垂直位置就偏一点，一整排主字符看过去参差不齐。主字符的居中不该受
-        // 上滑提示的影响。
+        // 提示的影响。
         textPaint.setTextSize(size);
         Paint.FontMetrics metrics = textPaint.getFontMetrics();
         float baseline = key.bounds.centerY() - (metrics.ascent + metrics.descent) / 2f;
         canvas.drawText(main, key.bounds.centerX(), baseline, textPaint);
 
-        drawSwipeHint(canvas, key, textScale, swiping);
+        drawSwipeHints(canvas, key, textScale, swipingUp, swipingDown);
         textPaint.setColor(theme.keyText);
     }
 
     /**
-     * 右上角那个上滑提示。
+     * 键角上那两行提示。
+     *
+     * **位置就是方向**：上滑那一层画在右上角，下滑那一层画在右下角。做成一上一下
+     * 而不是都堆在右上角，是因为有的键两层都有（k 上滑「（」、下滑「(」），堆在
+     * 一起就得靠颜色或者先后去分，那是要停下来想一下才能读懂的。
+     *
+     * 正在滑的那一边不画自己的提示：那个字已经顶到键面正中去了。
+     */
+    private void drawSwipeHints(Canvas canvas, Key key, float textScale,
+                                boolean swipingUp, boolean swipingDown) {
+        if (key.swipeLabel != null && !swipingUp) {
+            drawCornerHint(canvas, swipeOutputOf(key), key, textScale, true);
+        }
+        if (key.downLabel != null && !swipingDown) {
+            drawCornerHint(canvas, swipeDownOutputOf(key), key, textScale, false);
+        }
+    }
+
+    /**
+     * 画一个键角提示。
      *
      * 位置按**它自己的字号**算，不用写死的经验值 —— 否则字号一改，一整排提示的
      * 上下位置就跟着飘。
      */
-    private void drawSwipeHint(Canvas canvas, Key key, float textScale, boolean swiping) {
-        if (key.swipeLabel == null || swiping) {
+    private void drawCornerHint(Canvas canvas, String hint, Key key, float textScale,
+                                boolean top) {
+        if (hint == null || hint.isEmpty()) {
             return;
         }
         // 三个字符的提示（逗号上的 "123"）得再小一号，才不至于压到主标签
-        String hint = swipeOutputOf(key);
         float small = textScale * (hint.length() > 2 ? 0.36f : 0.55f);
         textPaint.setTextSize(small);
         textPaint.setColor(theme.keySubText);
         textPaint.setTextAlign(Paint.Align.RIGHT);
         Paint.FontMetrics metrics = textPaint.getFontMetrics();
-        canvas.drawText(hint,
-                key.bounds.right - keyGap * 0.8f,
-                key.bounds.top + keyGap * 0.6f - metrics.ascent,
-                textPaint);
+        float baseline = top
+                ? key.bounds.top + keyGap * 0.6f - metrics.ascent
+                : key.bounds.bottom - keyGap * 0.6f - metrics.descent;
+        canvas.drawText(hint, key.bounds.right - keyGap * 0.8f, baseline, textPaint);
         textPaint.setTextAlign(Paint.Align.CENTER);
     }
 
@@ -1158,7 +1273,7 @@ public class KeyboardView extends View {
                 downKey = keyAt(event.getX(), event.getY());
                 pressedKey = downKey;
                 downY = event.getY();
-                swipeArmed = false;
+                swipeDir = SWIPE_NONE;
                 repeated = false;
                 if (repeats(downKey)) {
                     startRepeat(downKey);
@@ -1170,22 +1285,28 @@ public class KeyboardView extends View {
                 return true;
 
             case MotionEvent.ACTION_MOVE:
-                // 先判上滑，再更新高亮。
+                // 先判滑动，再更新高亮。
                 //
                 // 顺序不能反，而且要用 downKey（按下时那个键）而不是 pressedKey：
-                // 手指往上一推就会跑出按键的上下范围，如果拿"当前位置的键"去判，
-                // 那多半已经是别的行甚至 null 了，上滑永远判不出来。
-                // 横向也得还在这个键的范围内 —— 往旁边拖是"改主意"，不是上滑。
-                if (!swipeArmed && downKey != null
-                        && (downKey.swipeLabel != null || downKey.swipeCode != 0)
-                        && downY - event.getY() > swipeThreshold
+                // 手指一滑就会跑出按键的上下范围，如果拿"当前位置的键"去判，
+                // 那多半已经是别的行甚至 null 了，滑动永远判不出来。
+                // 横向也得还在这个键的范围内 —— 往旁边拖是"改主意"，不是滑动。
+                if (swipeDir == SWIPE_NONE && downKey != null
                         && event.getX() >= downKey.bounds.left - keyGap
                         && event.getX() <= downKey.bounds.right + keyGap) {
-                    swipeArmed = true;
-                    invalidate();
-                    return true;
+                    if ((downKey.swipeLabel != null || downKey.swipeCode != 0)
+                            && downY - event.getY() > swipeThreshold) {
+                        swipeDir = SWIPE_UP;
+                    } else if (downKey.downLabel != null
+                            && event.getY() - downY > swipeThreshold) {
+                        swipeDir = SWIPE_DOWN;
+                    }
+                    if (swipeDir != SWIPE_NONE) {
+                        invalidate();
+                        return true;
+                    }
                 }
-                if (!swipeArmed) {
+                if (swipeDir == SWIPE_NONE) {
                     Key current = keyAt(event.getX(), event.getY());
                     if (current != pressedKey) {
                         pressedKey = current;
@@ -1200,29 +1321,34 @@ public class KeyboardView extends View {
 
             case MotionEvent.ACTION_UP:
                 Key down = downKey;
-                boolean armed = swipeArmed;
+                int dir = swipeDir;
                 boolean alreadyRepeated = repeated;
                 downKey = null;
                 pressedKey = null;
-                swipeArmed = false;
+                swipeDir = SWIPE_NONE;
                 repeated = false;
                 stopRepeat();
                 invalidate();
                 if (down == null) {
                     return true;
                 }
-                if (armed && down.swipeCode != 0) {
+                if (dir == SWIPE_UP && down.swipeCode != 0) {
                     // 上滑绑的是动作（比如逗号上滑开数字键盘），不是字符
                     handleSwipeAction(down.swipeCode);
-                } else if (armed && down.swipeLabel != null) {
-                    // 上滑用"按下时那个键"，手指现在跑到哪了不重要
+                } else if (dir == SWIPE_UP && down.swipeLabel != null) {
+                    // 滑动用"按下时那个键"，手指现在跑到哪了不重要
                     if (listener != null) {
                         listener.onSwipe(swipeOutputOf(down));
+                    }
+                } else if (dir == SWIPE_DOWN && down.downLabel != null) {
+                    String text = swipeDownOutputOf(down);
+                    if (listener != null && text != null) {
+                        listener.onSwipe(text);
                     }
                 } else if (!alreadyRepeated) {
                     // 普通按下：用手指松开时所在的那个键。
                     // 横向或纵向挪到别的键都是"改主意了"，滑到哪个键就出哪个 ——
-                    // 上滑在上面已经拦掉了，走不到这里。
+                    // 滑动在上面已经拦掉了，走不到这里。
                     //
                     // 长按连发过的就不再补这一下，否则每次松手都会多删一个。
                     Key released = keyAt(event.getX(), event.getY());
@@ -1235,7 +1361,7 @@ public class KeyboardView extends View {
             case MotionEvent.ACTION_CANCEL:
                 downKey = null;
                 pressedKey = null;
-                swipeArmed = false;
+                swipeDir = SWIPE_NONE;
                 repeated = false;
                 stopRepeat();
                 invalidate();
@@ -1558,7 +1684,7 @@ public class KeyboardView extends View {
         stopRepeat();
         downKey = null;
         pressedKey = null;
-        swipeArmed = false;
+        swipeDir = SWIPE_NONE;
         repeated = false;
         gridScrolling = false;
         requestLayout();
@@ -1662,6 +1788,30 @@ public class KeyboardView extends View {
         for (Key key : allKeysForTest()) {
             if (key.label.equals(baseLabel)) {
                 return swipeOutputOf(key);
+            }
+        }
+        return null;
+    }
+
+    /** 某个键有没有下滑；没有下滑的键返回 false。 */
+    boolean hasSwipeDownForTest(String baseLabel) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(baseLabel)) {
+                return key.downLabel != null;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 某个键此刻下滑**实际会打出**的字符；没有下滑返回 null。
+     *
+     * 中文模式是半角、英文模式是全角 —— 和上滑正好相反（见 swipeDownOutputOf）。
+     */
+    String shownSwipeDownForTest(String baseLabel) {
+        for (Key key : allKeysForTest()) {
+            if (key.label.equals(baseLabel)) {
+                return swipeDownOutputOf(key);
             }
         }
         return null;

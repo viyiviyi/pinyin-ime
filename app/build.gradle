@@ -16,8 +16,8 @@ android {
         // 版本号规则：前两位（主版本、次版本）不动，每打一次包最后那位小版本 +1。
         // 这样每个 APK 都能对上一个确切的版本，出问题时能问清"你装的是 1.0.几"，
         // 而不是所有人都在跑一个同名却各不相同的东西。
-        versionCode 44
-        versionName '1.0.43'
+        versionCode 45
+        versionName '1.0.44'
     }
 
     signingConfigs {
