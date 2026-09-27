@@ -115,7 +115,8 @@ public class KeyboardView extends View {
          *
          * 存全角形是为了让下滑和上滑共用同一套宽度规则：中文模式取半角、英文模式
          * 取全角（见 {@link #swipeDownOutputOf}），和上滑正好相反。破折号、省略号、
-         * ￥ 这些没有半角对应的字符原样存着，两个模式下都一样。
+         * ￥ 这些没有半角对应的字符原样存着，两个模式下都一样；方括号、`@ # $ % & *`
+         * 这些"全角本来就没人用"的也原样存半角。
          */
         final String downLabel;
         final float weight;
@@ -239,9 +240,12 @@ public class KeyboardView extends View {
                     new KeySpec("u", "7", 'u'), new KeySpec("i", "8", 'i'),
                     // o 和 p 的上滑是 9 和 0（这一排要保持数字），方括号放到下滑那一层：
                     // 数字有整页可打，方括号只有在符号页深处才找得到，让更需要手的那个
-                    // 占着字母排
-                    new KeySpec("o", "9", 'o').withDown("［"),
-                    new KeySpec("p", "0", 'p').withDown("］"),
+                    // 占着字母排。
+                    //
+                    // 方括号**两个模式都是半角**，和 @ # $ % & * + - = \ 同一类：
+                    // 写代码、填命令行要用的东西，全角方括号压根用不到。
+                    new KeySpec("o", "9", 'o').withDown("["),
+                    new KeySpec("p", "0", 'p').withDown("]"),
             },
             {
                     // a 和 l 加宽 1.3 倍。它们在小指最外侧，又挨着屏幕边缘，

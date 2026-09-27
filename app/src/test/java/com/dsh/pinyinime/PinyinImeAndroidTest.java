@@ -930,7 +930,6 @@ public class PinyinImeAndroidTest {
         view.setEnglish(true);
 
         assertEquals("英文下滑该是全角左括号", "（", view.shownSwipeDownForTest("k"));
-        assertEquals("英文下滑该是全角方括号", "［", view.shownSwipeDownForTest("o"));
         assertEquals("英文下滑该是全角问号", "？", view.shownSwipeDownForTest("。"));
 
         // 上滑反过来：英文模式是半角
@@ -1091,6 +1090,19 @@ public class PinyinImeAndroidTest {
             }
             view.setEnglish(true);
             assertEquals("「" + key + "」两个模式该打同一个字符", chinese, view.shownSwipeForTest(key));
+            view.setEnglish(false);
+        }
+
+        // 方括号在字母排上只有**下滑**那一层，同样是两个模式都半角 ——
+        // 它和上面那批是一类东西，全角方括号压根用不到
+        for (String key : new String[]{"o", "p"}) {
+            String chinese = view.shownSwipeDownForTest(key);
+            assertNotNull("「" + key + "」该有下滑", chinese);
+            assertTrue("「" + key + "」的下滑该是半角 ASCII，实际「" + chinese + "」",
+                    chinese.charAt(0) < 0x7F);
+            view.setEnglish(true);
+            assertEquals("「" + key + "」的下滑两个模式该一样",
+                    chinese, view.shownSwipeDownForTest(key));
             view.setEnglish(false);
         }
     }
