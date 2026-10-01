@@ -629,8 +629,13 @@ public final class ImeEngine {
             // 不必再靠容错的折扣价去和精确候选抢位置
             float fixBoost = learning.inputFixBoost(normalized, match.word);
             float userBoost = userDict.containsWord(match.word) ? 1f : 0f;
+            // 常用字档位：只给**单字**候选加（词有整词匹配和词频那一套，不该被
+            // 单字的档位搅和），也只给进了常用字表的字加。
+            float commonBoost = match.word.length() == 1
+                    ? W_COMMON * CommonChars.tierOf(match.word.charAt(0)) : 0f;
 
             float total = dictScore + modelScore
+                    + commonBoost
                     + W_APP * appBoost
                     + W_USER * userBoost
                     + W_FIX * fixBoost
@@ -763,6 +768,23 @@ public final class ImeEngine {
 
     /** 词典词频这一路的权重。 */
     private static final float W_DICT = 1.0f;
+    /**
+     * "常用字"档位分的权重。
+     *
+     * 词库里单字的分数来自 rime 的通用词频，那是**语料**的统计值：语料里高频的
+     * 未必是打字时最想要的那个（打 ji，语料把「给」「及」「机」排在「己」前面；
+     * 打 ba，「爸」被「霸」压着）。所以再叠一层人工的常用字档位
+     * （{@link CommonChars}），把"常用"这件事从语料手里拿回来一部分。
+     *
+     * 取 2.0 是量出来的：默认顺序里那些排到十名开外的常用字，和压在它前面的候选
+     * 只差 0.01 ~ 0.6 分（见 engine/build/common-char-rank-report.txt），档位分给到
+     * 1.2 ~ 2.0 就足够把它们提上来，而不会把词频和模型的分量整个盖掉。
+     *
+     * 为什么不在词库里改单字的分数：词库的单字分决定模型词表的顺序
+     * （{@code Vocabulary.build} 按单字分排序），改一个分数，{@code pinyin.model}
+     * 里存的 vocabHash 就对不上、整个模型拒绝加载。
+     */
+    private static final float W_COMMON = 3.0f;
     /** 每一种切法最多取多少个整词命中 / 前缀命中，词库已经按词频排好序。 */
     private static final int EXACT_PER_PATH = 30;
     private static final int PREFIX_PER_PATH = 40;

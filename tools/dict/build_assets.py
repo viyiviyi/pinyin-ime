@@ -39,6 +39,8 @@ CEDICT = os.path.join(HERE, 'data', 'cedict.txt.gz')
 ESSAY = os.path.join(HERE, 'data', 'rime-essay.txt')
 SYLLABLE_JAVA = os.path.join(ROOT, 'engine', 'src', 'main', 'java', 'com', 'dsh',
                              'pinyin', 'engine', 'PinyinSyllables.java')
+COMMON_JAVA = os.path.join(ROOT, 'engine', 'src', 'main', 'java', 'com', 'dsh',
+                           'pinyin', 'engine', 'CommonChars.java')
 OUT_DIR = os.path.join(ROOT, 'app', 'src', 'main', 'assets')
 OUT_DICT = os.path.join(OUT_DIR, 'pinyin.dict')
 
@@ -300,37 +302,46 @@ def gb2312_levels():
     return primary, secondary
 
 
+def java_string_constant(path, name):
+    """
+    从一份 Java 源码里读常量字符串（`NAME = "a" + "b";`），拼回一整串。
+
+    音节表、常用字表都这么取：运行时要用它，构建期也要用它，两边各存一份迟早会漂。
+    """
+    with io.open(path, encoding='utf-8') as f:
+        src = f.read()
+    m = re.search(r'\b' + name + r'\b\s*=\s*(.*?);', src, re.S)
+    if not m:
+        raise SystemExit('没能从 %s 里解析出 %s' % (path, name))
+    return ''.join(re.findall(r'"([^"]*)"', m.group(1)))
+
+
 def load_hot_chars():
     """
-    读高频字表，返回 ({字: 权重}, {口语字: 权重})。
+    读常用字表，返回 ({字: 权重}, {口语字: 权重})。
 
-    表内按书写顺序给递减权重 —— 越靠前越常用。口语字单独一个档位，
-    因为它们在高频表里排不上（书面语统计看不到），但日常输入里天天要用。
+    表在 engine 的 `CommonChars.java` 里（见那份源码的说明）：引擎运行时拿它给单字
+    加档位分，构建期拿它定单字的档位。表内按书写顺序给递减权重 —— 越靠前越常用；
+    口语字单独一个档位，因为它们在高频表里排不上（书面语统计看不到），但日常输入里
+    天天要用。
     """
-    hot = {}
-    spoken = {}
-    path = os.path.join(HERE, 'hot_chars.txt')
-    if not os.path.exists(path):
-        return hot, spoken
+    hot_text = java_string_constant(COMMON_JAVA, 'HOT')
+    spoken_text = java_string_constant(COMMON_JAVA, 'SPOKEN')
 
-    section = 'hot'
+    hot = {}
     order = 0
-    with io.open(path, encoding='utf-8') as f:
-        for raw in f:
-            if '口语高频' in raw:
-                section = 'spoken'
-            line = raw.split('#')[0].strip()
-            if not line:
-                continue
-            for ch in line:
-                if not HAN.match(ch):
-                    continue
-                if section == 'hot':
-                    if ch not in hot:
-                        hot[ch] = max(HOT_TOP - HOT_STEP * order, HOT_FLOOR)
-                        order += 1
-                else:
-                    spoken.setdefault(ch, SPOKEN_WEIGHT)
+    for ch in hot_text:
+        if not HAN.match(ch):
+            continue
+        if ch not in hot:
+            hot[ch] = max(HOT_TOP - HOT_STEP * order, HOT_FLOOR)
+            order += 1
+
+    spoken = {}
+    for ch in spoken_text:
+        if not HAN.match(ch):
+            continue
+        spoken.setdefault(ch, SPOKEN_WEIGHT)
     return hot, spoken
 
 
