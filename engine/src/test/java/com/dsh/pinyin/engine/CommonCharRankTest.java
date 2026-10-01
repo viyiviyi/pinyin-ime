@@ -66,6 +66,7 @@ public class CommonCharRankTest {
 
         Result hot = measure(engine, CommonChars.hotChars(), "高频字表");
         Result spoken = measure(engine, CommonChars.spokenChars(), "口语高频字");
+        List<String> spokenAll = ranksOf(engine, CommonChars.spokenChars());
 
         StringBuilder report = new StringBuilder();
         report.append("常用字的默认排名（没有用户学习、没有上下文，只敲一个完整拼音）\n");
@@ -75,12 +76,20 @@ public class CommonCharRankTest {
         report.append(describe(hot));
         report.append('\n');
         report.append(describe(spoken));
-        report.append("\n排得最靠后的 30 个字\n");
+        report.append("\n排得最靠后的 30 个高频字\n");
         for (String line : hot.worst) {
             report.append("  ").append(line).append('\n');
         }
+        // 口语字的每一名都列出来：它们只有二十几个，而平均名次是被最差的那一两个
+        // 拉走的，只看平均值看不出是谁掉下去了
+        report.append("\n口语高频字逐个名次\n");
+        for (String line : spokenAll) {
+            report.append("  ").append(line).append('\n');
+        }
         report.append("\n样例（前 12 个候选）\n");
-        for (String pinyin : new String[]{"shi", "luo", "zhe", "xia", "yi", "fu", "ji"}) {
+        for (String pinyin : new String[]{"shi", "luo", "zhe", "xia", "yi", "fu", "ji",
+                "a", "e", "ai", "hei", "chi", "he", "shui", "wan", "lei", "kun", "teng",
+                "en", "o", "yo", "ya", "ma", "wei"}) {
             report.append("  ").append(pinyin).append(": ");
             List<ImeEngine.Candidate> list = engine.candidates(pinyin, 12);
             for (ImeEngine.Candidate candidate : list) {
@@ -95,15 +104,20 @@ public class CommonCharRankTest {
         System.out.println("=== 常用字排名报告见 engine/build/common-char-rank-report.txt");
 
         assertTrue("样本太少，说明常用字表或词库有问题", hot.total > 400);
-        // 这两条是"默认顺序有没有坏掉"的底线，不是目标值（1.0.61 量出来是
-        // 前 3 76.7% / 前 10 94.2%）。写死目标值只会在换模型之后变红，而这两条
-        // 要拦的是"档位没生效""常用字被挤到几十名开外"这类真出问题的情形。
+        // 这两条是"默认顺序有没有坏掉"的底线，不是目标值（当前量出来是
+        // 前 3 80.9% / 前 10 96.3%；不叠档位、也没有精确音节分层时是 66.9% / 90.9%）。
+        // 写死目标值只会在换模型之后变红，而这两条要拦的是"档位没生效""常用字被
+        // 挤到几十名开外"这类真出问题的情形。
         assertTrue("常用字排得太靠后了（前 3 名只占 "
                         + String.format(Locale.US, "%.1f%%", hot.percent(hot.top3)) + "）",
-                hot.percent(hot.top3) >= 70.0);
+                hot.percent(hot.top3) >= 72.0);
         assertTrue("常用字排得太靠后了（前 10 名只占 "
                         + String.format(Locale.US, "%.1f%%", hot.percent(hot.top10)) + "）",
-                hot.percent(hot.top10) >= 90.0);
+                hot.percent(hot.top10) >= 92.0);
+        // 口语字同理：它们语料里几乎不出现，全靠档位撑着（当前前 10 占 79.2%）
+        assertTrue("口语高频字排得太靠后了（前 10 名只占 "
+                        + String.format(Locale.US, "%.1f%%", spoken.percent(spoken.top10)) + "）",
+                spoken.percent(spoken.top10) >= 65.0);
     }
 
     /**
@@ -140,6 +154,47 @@ public class CommonCharRankTest {
             assertTrue("「" + ch + "」该在前十，实际第 " + (rank + 1) + " 位：" + wordsOf(shi, 12),
                     rank >= 0 && rank < 10);
         }
+    }
+
+    /**
+     * 输入本身就是一个完整音节时，拼音**正好**是它的字排在"只拿它当前缀"的字前面。
+     *
+     * 打 `a`：`a` 既是「啊」的读音，也是「安」（an）的首字母 —— 加这条分层之前，
+     * 两边都被标成"打完了"，于是纯比分数，而「安」在语料里比「啊」高频得多，
+     * 「啊」被顶到第 10 位（实测见报告）。同理，打 `e` 时「而」「尔」「二」（er）
+     * 会排在「饿」前面。
+     *
+     * 这条规则只认单个汉字，而且排在"组合""字格解码"那两条后面 —— 后两类候选的
+     * pinyin 字段存的就是用户敲的那个串，不排掉的话，「你好啊哦」这种拼出来的东西
+     * 会被抬到真词「你好」上面（见 candidateOrder 里的说明）。
+     */
+    @Test
+    public void 完整音节时精确同音字排在前缀字前面() throws IOException {
+        Assume.assumeTrue("词库还没生成，跳过", new File(DICT).exists());
+        Assume.assumeTrue("模型还没生成，跳过", new File(MODEL).exists());
+        ImeEngine engine = newEngine();
+
+        List<ImeEngine.Candidate> a = engine.candidates("a", 30);
+        int a1 = rankIn(a, "阿");
+        int a2 = rankIn(a, "啊");
+        int an = rankIn(a, "安");
+        assertTrue("打 a 该有「阿」「啊」「安」，实际：" + wordsOf(a, 12),
+                a1 >= 0 && a2 >= 0 && an >= 0);
+        assertTrue("「啊」该排在「安」（an 的首字母）前面，实际：" + wordsOf(a, 12),
+                a2 < an);
+        assertTrue("拼音就是 a 的两个字该在前三，实际：" + wordsOf(a, 12),
+                a2 < 3 && a1 < 3);
+
+        List<ImeEngine.Candidate> o = engine.candidates("o", 30);
+        int oh = rankIn(o, "哦");
+        int ou = rankIn(o, "欧");
+        assertTrue("打 o 该有「哦」「欧」，实际：" + wordsOf(o, 12), oh >= 0 && ou >= 0);
+        assertTrue("「哦」该排在「欧」（ou 的首字母）前面，实际：" + wordsOf(o, 12),
+                oh < ou);
+
+        // 输入不是完整音节时这条规则不生效：打 w 第一位还是「我」
+        List<ImeEngine.Candidate> w = engine.candidates("w", 12);
+        assertEquals("打 w 第一位该还是「我」，实际：" + wordsOf(w, 12), "我", w.get(0).word);
     }
 
     private static ImeEngine newEngine() throws IOException {
@@ -206,8 +261,20 @@ public class CommonCharRankTest {
         return result;
     }
 
-    /** 从"… 第 M 位（差 …"里把 M 抠出来，用来按名次倒排。 */
-    private static int rankInText(String line) {
+    /** 这一串字逐个的名次，给报告用（"谁掉下去了"要看得见）。 */
+    private static List<String> ranksOf(ImeEngine engine, String chars) {
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < chars.length(); i++) {
+            String ch = String.valueOf(chars.charAt(i));
+            String pinyin = engine.dict().charPinyin(ch);
+            int rank = pinyin == null ? -1 : rankIn(engine.candidates(pinyin, POOL), ch);
+            out.add(String.format(Locale.US, "%s(%s) 第 %s 位", ch,
+                    pinyin == null ? "?" : pinyin, rank < 0 ? "没进候选" : String.valueOf(rank + 1)));
+        }
+        return out;
+    }
+
+    /** 从"… 第 M 位（差 …"里把 M 抠出来，用来按名次倒排。 */    private static int rankInText(String line) {
         int at = line.indexOf(" 第 ");
         int end = line.indexOf(' ', at + 3);
         try {

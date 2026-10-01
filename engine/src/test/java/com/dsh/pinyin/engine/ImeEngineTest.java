@@ -1843,10 +1843,16 @@ public class ImeEngineTest {
         // 由模型分决定 —— 拿随机初始化的模型去比，结果每次都不一样。
         ImeEngine engine = newEngineFull();
 
-        List<ImeEngine.Candidate> an = engine.candidates("an", 8);
+        // 窗口开大一点：`an` 正好是个完整音节，同音的常用字（安按案暗岸庵鞍氨…）
+        // 现在会整批排在英文 an 前面（见 candidateOrder 里那条"精确音节"分层），
+        // 只取 8 个的话英文 an 被同音字挤出窗口，而这一条要看的是它**还在候选里、
+        // 只是排在中文后面**，不是"它必须挤进前八个"。
+        List<ImeEngine.Candidate> an = engine.candidates("an", 20);
         assertEquals("打 an 第一位该是「安」，实际：" + an, "安", completeAt(an, 0));
-        assertTrue("英文 an 仍该在候选里（只是往后排），实际：" + an,
-                an.stream().anyMatch(c -> c.word.equals("an")));
+        int asciiAn = rankOf(an, "an");
+        assertTrue("英文 an 仍该在候选里（只是往后排），实际：" + an, asciiAn >= 0);
+        assertTrue("英文 an 该排在「安」后面，实际第 " + (asciiAn + 1) + " 位：" + an,
+                asciiAn > rankOf(an, "安"));
 
         List<ImeEngine.Candidate> me = engine.candidates("me", 8);
         assertFalse("打 me 时第一位不该是英文，实际：" + me,

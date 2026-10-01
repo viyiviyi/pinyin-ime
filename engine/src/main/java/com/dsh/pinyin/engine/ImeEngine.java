@@ -647,7 +647,7 @@ public final class ImeEngine {
                     corrBoost > 0f || fixBoost > 0f));
         }
 
-        scored.sort(candidateOrder(PinyinSyllables.firstSegmentLength(normalized)));
+        scored.sort(candidateOrder(normalized));
         if (scored.size() > limit) {
             scored = new ArrayList<>(scored.subList(0, limit));
         }
@@ -685,16 +685,40 @@ public final class ImeEngine {
      * 这是最不能忍的一类错。分数只能表达"多可信"，表达不了"是不是一类东西"。
      */
     /**
-     * @param firstSegment 开头那一段能念出来的长度（{@link PinyinSyllables#firstSegmentLength}）。
-     *                     半截候选要靠它判断"第一个字该吃掉几个字母"。
+     * @param input 用户敲的那个串（已经归一化，没有撇号）。
+     *              两件事要用它：半截候选判断"第一个字该吃掉几个字母"，以及
+     *              判断"用户敲的正好是一个完整音节"（见下面那条分层）。
      */
-    private static Comparator<Candidate> candidateOrder(int firstSegment) {
+    private static Comparator<Candidate> candidateOrder(String input) {
+        final int firstSegment = PinyinSyllables.firstSegmentLength(input);
         return (a, b) -> {
         if (a.learnt != b.learnt) {
             return a.learnt ? -1 : 1;
         }
         if (a.complete != b.complete) {
             return a.complete ? -1 : 1;
+        }
+        // 拼音**就是**这一串的候选，排在"只拿它当首字母"的候选前面。
+        //
+        // 只对"输入本身就是一个完整音节"的串有区别（`a`、`shi`、`hei`）：那会儿
+        // `a` 既是「啊」的读音，也是「安」（an）的首字母，两边都被标成"打完了"，
+        // 于是纯比分数 —— 而「安」在语料里比「啊」高频得多，「啊」就被顶到第 10 位
+        // （实测见 engine/build/common-char-rank-report.txt）。用户把 `a` 这个音节
+        // 整个敲出来了，想要的显然是「啊」「阿」这类同音字，不是别的音节的第一个字母。
+        //
+        // 输入不是完整音节时（`w`、`ni`）两边都是假的，这一条不生效，
+        // 打 `w` 出「我」的行为一点没变。
+        //
+        // **位置必须排在"组合""字格解码"那两条后面。** 那两类候选的 pinyin 字段
+        // 存的就是用户敲的那个串（见 addDecoded 和组合那两处），拿它和输入比永远
+        // 相等 —— 放在前面的话，「你好啊哦」这种拼出来的东西会被整条规则抬到真词
+        // 「你好」上面去（实测：五条断言当场变红，包括"整串就是个真词时不走组合"）。
+        // 英文候选同理（它的 pinyin 也是输入串本身，见 英文前缀那条），所以这条
+        // 只认**单个汉字**。
+        boolean exactA = isExactSyllableChar(a, input);
+        boolean exactB = isExactSyllableChar(b, input);
+        if (exactA != exactB) {
+            return exactA ? -1 : 1;
         }
         int byComposed = Boolean.compare(a.composed, b.composed);
         if (byComposed != 0) {
@@ -733,6 +757,20 @@ public final class ImeEngine {
         }
         return Float.compare(b.score, a.score);
         };
+    }
+
+    /**
+     * 这个候选是不是"拼音正好就是用户敲的那一串"的**单个汉字**。
+     *
+     * 只有输入本身是一个完整音节时才可能为真（`a`、`shi`、`hei`）：多字词的拼音在
+     * 词库里带撇号（`ni'hao`），跟输入串本来就不会相等。英文候选和"拼出来的"候选
+     * 的 pinyin 字段存的就是输入串（见 addDecoded），必须排掉，否则它们会被当成
+     * 精确同音字抬到最前面。
+     */
+    private static boolean isExactSyllableChar(Candidate candidate, String input) {
+        return !candidate.composed && !candidate.decoded
+                && candidate.word.length() == 1 && !isAsciiLetters(candidate.word)
+                && input.equals(candidate.pinyin);
     }
 
     /** 一次最多给几条英文候选。 */
@@ -776,15 +814,21 @@ public final class ImeEngine {
      * 打 ba，「爸」被「霸」压着）。所以再叠一层人工的常用字档位
      * （{@link CommonChars}），把"常用"这件事从语料手里拿回来一部分。
      *
-     * 取 2.0 是量出来的：默认顺序里那些排到十名开外的常用字，和压在它前面的候选
-     * 只差 0.01 ~ 0.6 分（见 engine/build/common-char-rank-report.txt），档位分给到
-     * 1.2 ~ 2.0 就足够把它们提上来，而不会把词频和模型的分量整个盖掉。
+     * 权重 4.0 是量出来的（engine/build/common-char-rank-report.txt，519 个常用字）：
+     * 不叠档位时第 1 名 35.3%、前 3 66.9%、前 10 90.9%，平均名次 3.11；
+     * 叠上之后是 42.0% / 80.9% / 96.3%，平均 1.81（口语那 24 个字前 10 从 50% 到 79%）。
+     * 档位分本身的关系是 1.0（表头）~ 0.6（表尾），乘 4.0 之后摊到 4.0 ~ 2.4 分，
+     * 和词频项（log(1+freq)，常见字 8 ~ 11）是同一个量级 —— 提得动表尾那些字，
+     * 又盖不过词频和模型的分量。
+     *
+     * 再往上调（试过 5.0）收益就很小了（前 3 只多 0.4 个百分点），而代价是表外的
+     * 字被压得更狠，不值。
      *
      * 为什么不在词库里改单字的分数：词库的单字分决定模型词表的顺序
      * （{@code Vocabulary.build} 按单字分排序），改一个分数，{@code pinyin.model}
      * 里存的 vocabHash 就对不上、整个模型拒绝加载。
      */
-    private static final float W_COMMON = 3.0f;
+    private static final float W_COMMON = 4.0f;
     /** 每一种切法最多取多少个整词命中 / 前缀命中，词库已经按词频排好序。 */
     private static final int EXACT_PER_PATH = 30;
     private static final int PREFIX_PER_PATH = 40;
