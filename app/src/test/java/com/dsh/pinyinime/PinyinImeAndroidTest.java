@@ -2595,10 +2595,10 @@ public class PinyinImeAndroidTest {
 
         List<String> labels = service.keyboardAreaLabelsForTest();
         // 左边一组编辑键、中间是方向键九宫格（四角各一个键盘顶掉之后的编辑键）、
-        // 右边一组剪贴操作
+        // 右边一组剪贴操作（最后那个是「替换」，粘贴搬到顶栏去了）
         for (String expected : new String[]{"Home", "End", "Del", "选择",
                 "Tab", "↑", "删除", "←", "↓", "→", "空格", "回车",
-                "全选", "剪切", "复制", "粘贴"}) {
+                "全选", "剪切", "复制", "替换"}) {
             assertTrue("光标面板里该有「" + expected + "」，实际：" + labels,
                     labels.contains(expected));
         }
@@ -2665,7 +2665,7 @@ public class PinyinImeAndroidTest {
 
         // 文字键：够高能点，也别宽得把中间挤没
         for (String label : new String[]{
-                "Home", "End", "Del", "选择", "全选", "剪切", "复制", "粘贴"}) {
+                "Home", "End", "Del", "选择", "全选", "剪切", "复制", "替换"}) {
             int[] size = sizes.get(label);
             assertNotNull("该有「" + label + "」，实际：" + sizes.keySet(), size);
             assertTrue("文字键「" + label + "」该有 34dp 高，实际 " + size[1] + "dp",
@@ -2802,6 +2802,242 @@ public class PinyinImeAndroidTest {
                 codes);
         assertEquals("没在拼拼音时空格就是一个空格，实际：" + committed,
                 java.util.Arrays.asList(" "), committed);
+    }
+
+    // ------------------------------------------------------------ 替换 ----
+
+    /**
+     * 造一个带文字、带选区（或只有光标）的输入框，当宿主应用那个输入框用。
+     *
+     * 替换要读光标前后的文字、要看选中了什么，这些都得有一个真的 Editable 才做得了 ——
+     * 前面那些测试用的 `new View(app())` 只是个占位，读不出内容。
+     */
+    private static EditText hostField(String text, int start, int end) {
+        EditText field = new EditText(app());
+        field.setText(text);
+        field.setSelection(start, end);
+        return field;
+    }
+
+    /**
+     * 把光标面板里的「替换」按下去，返回宿主输入框。
+     *
+     * 连接用 EditText 自己产出的那一条 —— 真机上输入法拿到的就是这一类。
+     * 手搓 {@code new BaseInputConnection(view, true)} 读不出控件里的文字
+     * （那条连接背后没有这个 EditText 的 Editable），这是踩过的坑。
+     */
+    private static EditText openReplace(PinyinInputMethod service, EditText field) throws Exception {
+        InputConnection ic = field.onCreateInputConnection(new EditorInfo());
+        assertNotNull("EditText 该给得出输入连接", ic);
+        attachInputConnection(service, ic);
+        service.clickToolForTest("光标");
+        service.clickInKeyboardAreaForTest("替换");
+        return field;
+    }
+
+    /** 光标面板右列第四个键是「替换」，粘贴搬到了顶栏上（一个图标）。 */
+    @Test
+    public void 光标面板的粘贴换成替换_粘贴搬到顶栏() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clickToolForTest("光标");
+
+        List<String> labels = service.keyboardAreaLabelsForTest();
+        assertTrue("光标面板里该有「替换」：" + labels, labels.contains("替换"));
+        assertFalse("粘贴不该再占键盘区一格：" + labels, labels.contains("粘贴"));
+
+        assertEquals("顶栏上该是粘贴图标 + 返回键盘：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("粘贴", "返回键盘"), service.visibleToolsForTest());
+    }
+
+    /** 顶栏那个粘贴图标：粘一下，然后自动回键盘。 */
+    @Test
+    public void 顶栏粘贴图标粘完就回键盘() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> actions = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean performContextMenuAction(int id) {
+                actions.add(id);
+                return true;
+            }
+        });
+
+        service.clickToolForTest("光标");
+        service.clickToolForTest("粘贴");
+
+        assertEquals("该发出一次粘贴，实际：" + actions,
+                java.util.Arrays.asList(android.R.id.paste), actions);
+        assertEquals("粘完该回到键盘", "keyboard", service.activePanelForTest());
+    }
+
+    /** 点「替换」：键盘回来（框里的字还得靠它打），查找框预填选中的那段。 */
+    @Test
+    public void 点替换打开浮层并把选中的文字填进查找框() throws Exception {
+        PinyinInputMethod service = startService();
+        openReplace(service, hostField("今天的天气", 2, 4));
+
+        assertTrue("浮层该开着", service.replaceShownForTest());
+        assertEquals("键盘区该换回键盘 —— 两个框里的字要靠它打进去",
+                "keyboard", service.activePanelForTest());
+        assertEquals("查找框该预填当前选中的那段", "的天", service.replaceBoxTextForTest(true));
+        assertEquals("替换为框该是空的", "", service.replaceBoxTextForTest(false));
+        assertTrue("有选区时替换按钮该能点", service.replaceButtonEnabledForTest());
+        assertEquals("默认往上面那个框里打字", 1, service.replaceTargetForTest());
+    }
+
+    /** 没选中内容：按钮置灰，硬按下去也不能动输入框。 */
+    @Test
+    public void 没选中内容时替换按钮置灰() throws Exception {
+        PinyinInputMethod service = startService();
+        android.widget.EditText field = openReplace(service, hostField("今天的天气", 2, 2));
+
+        assertEquals("没选区时查找框该是空的", "", service.replaceBoxTextForTest(true));
+        assertFalse("没选中内容就不让点", service.replaceButtonEnabledForTest());
+
+        service.clickReplaceButtonForTest();
+        assertEquals("置灰的按钮按下去不该动输入框", "今天的天气", field.getText().toString());
+    }
+
+    /**
+     * 框里照样能打中文：拼音在下面正常拼、候选正常出，只是上屏进了框。
+     *
+     * 这一条是"两个框不能只认英文字母"的落地。要是把键盘的字直接塞进框，
+     * 打「zuotian」进去的就真是六个字母 —— 而用户要替换成的多半是汉字。
+     */
+    @Test
+    public void 框里能用拼音打出中文而且不上屏到应用() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText field = openReplace(service, hostField("今天的天气", 0, 2));
+
+        // 切到下面那个框，用拼音打「昨天」
+        service.clickReplaceBoxForTest(false);
+        assertEquals(2, service.replaceTargetForTest());
+        for (char c : "zuotian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("昨天");
+        assertTrue("候选里该有「昨天」，实际：" + service.currentCandidatesForTest(), index >= 0);
+        service.selectCandidateForTest(index);
+
+        assertEquals("候选该上屏到框里", "昨天", service.replaceBoxTextForTest(false));
+        assertEquals("上面的框不该被动", "今天", service.replaceBoxTextForTest(true));
+        assertEquals("一个字都不该进宿主应用", "今天的天气", field.getText().toString());
+        assertTrue("拼音串该清干净", service.composingForTest().isEmpty());
+    }
+
+    /** 退格删的是框里的字，删不到输入框里去。 */
+    @Test
+    public void 浮层里的退格删框里的字() throws Exception {
+        PinyinInputMethod service = startService();
+        android.widget.EditText field = hostField("今天的天气", 0, 2);
+        openReplace(service, field);
+
+        service.onBackspace();   // 查找框现在是「今天」
+        assertEquals("该删掉框里末尾那个字", "今", service.replaceBoxTextForTest(true));
+        assertEquals("输入框一个字都不该少", "今天的天气", field.getText().toString());
+    }
+
+    /** 返回：收回浮层，回到进来时那一页。 */
+    @Test
+    public void 替换浮层的返回回到光标面板() throws Exception {
+        PinyinInputMethod service = startService();
+        openReplace(service, hostField("今天的天气", 0, 2));
+        assertTrue(service.replaceShownForTest());
+
+        service.clickReplaceBackForTest();
+
+        assertFalse("浮层该收掉", service.replaceShownForTest());
+        assertEquals("该退回光标面板", "cursor", service.activePanelForTest());
+    }
+
+    /** 从浮层里点去别的面板（工具排上的光标），浮层要跟着收掉。 */
+    @Test
+    public void 从浮层点去别的面板会把浮层收掉() throws Exception {
+        PinyinInputMethod service = startService();
+        openReplace(service, hostField("今天的天气", 0, 2));
+        assertTrue(service.replaceShownForTest());
+
+        service.clickToolForTest("光标");
+
+        assertFalse("换个面板之后浮层不该还挂着", service.replaceShownForTest());
+    }
+
+    /**
+     * 替换真的动手：光标前后读得到的文本里，所有匹配都换掉。
+     *
+     * 「今天」在整段里出现了三次，开头两字就是选中的那个。全都换掉之后，文本该是
+     * 三处都换过的样子。光标落在"这一段开头"（有选区时输入连接的锚点就是选区起点，
+     * 位置 0）。
+     */
+    @Test
+    public void 替换把匹配到的地方全换掉() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText field = openReplace(
+                service, hostField("今天的天气很好，今天不热，明天比今天凉", 0, 2));
+
+        assertEquals("查找框该预填选中的「今天」", "今天", service.replaceBoxTextForTest(true));
+        // 把「替换为」打成「昨天」
+        service.clickReplaceBoxForTest(false);
+        for (char c : "zuotian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("昨天");
+        assertTrue("候选里该有「昨天」，实际：" + service.currentCandidatesForTest(), index >= 0);
+        service.selectCandidateForTest(index);
+        assertEquals("替换为框里该是「昨天」", "昨天", service.replaceBoxTextForTest(false));
+
+        service.clickReplaceButtonForTest();
+
+        // 选中的那一处也在替换范围里
+        assertEquals("匹配到的三处该全换掉",
+                "昨天的天气很好，昨天不热，明天比昨天凉", field.getText().toString());
+        assertEquals("光标该落回这一段开头", 0, field.getSelectionStart());
+    }
+
+    /**
+     * 替换文本比被替换的长时，光标要跟着往前推。
+     *
+     * 判据是"光标前面那一处换掉之后长度变了多少，光标就往哪儿挪多少"。不推的话，
+     * 用户替换一次，接着打字就打到最后去了。
+     *
+     * 文本里三处「一」（一个一的一个），光标（选区）落在**第二个**「一」上，
+     * 所以它前面只有一处要被换掉；「一」换成长度 2 的「爸爸」，光标就该往前挪一格。
+     */
+    @Test
+    public void 替换变长时光标跟着往前推() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText field = openReplace(
+                service, hostField("一个一的一个", 2, 3));
+
+        assertEquals("查找框该预填选中的「一」", "一", service.replaceBoxTextForTest(true));
+
+        service.clickReplaceBoxForTest(false);
+        for (char c : "baba".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("爸爸");
+        assertTrue("候选里该有「爸爸」，实际：" + service.currentCandidatesForTest(), index >= 0);
+        service.selectCandidateForTest(index);
+        assertEquals("替换为框里该是「爸爸」", "爸爸", service.replaceBoxTextForTest(false));
+
+        service.clickReplaceButtonForTest();
+
+        assertEquals("三处「一」都该换成长度 2 的「爸爸」",
+                "爸爸个爸爸的爸爸个", field.getText().toString());
+        assertEquals("光标前面那一处变长了一格，光标就该往前挪一格",
+                3, field.getSelectionStart());
+    }
+
+    /** 窗口被藏起来的时候浮层要跟着收掉。 */
+    @Test
+    public void 窗口藏起来时替换浮层一起收掉() throws Exception {
+        PinyinInputMethod service = startService();
+        openReplace(service, hostField("今天的天气", 0, 2));
+        assertTrue(service.replaceShownForTest());
+
+        service.onWindowHidden();
+
+        assertFalse("窗口都藏了，浮层不该还挂着", service.replaceShownForTest());
     }
 
     /**

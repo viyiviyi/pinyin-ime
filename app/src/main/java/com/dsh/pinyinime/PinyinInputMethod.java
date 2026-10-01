@@ -12,6 +12,8 @@ import android.inputmethodservice.InputMethodService;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.DisplayMetrics;
@@ -23,6 +25,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -258,6 +261,49 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 底部那一条最右边那个"粘贴"键。作用在输入框上，和剪贴板面板里那个同义。 */
     private ModifierKeyView pasteKeyView;
 
+    /**
+     * 替换浮层：两个输入框（查找 / 替换为）加底下那排 返回、替换。
+     *
+     * 和拼音浮动条一样挂在 {@link PopupWindow} 上，**不进根布局** —— 两个输入框
+     * 里的字还得靠下面那个键盘打进去，键盘一挡住就没法用了；而插进根布局又会让
+     * 输入法窗口变高一条。
+     */
+    private PopupWindow replacePopup;
+    private EditText replaceFindBox;
+    private EditText replaceWithBox;
+    private TextView replaceDoButton;
+    /**
+     * 现在往哪个框里塞字。
+     *
+     * 输入法窗口里的 EditText 不能真的去连 InputConnection（见
+     * {@link #newReplaceBox}），所以"谁在接收输入"这件事只能自己记着。
+     */
+    private EditText replaceActiveBox;
+    /**
+     * 替换浮层此刻该不该露着。
+     *
+     * 跟拼音条那个 {@code composingShown} 是一个道理：记的是**意图**，不是
+     * {@code replacePopup.isShowing()} —— 弹层真显示还得等候选栏挂到窗口上，
+     * 而单元测试跑在没有真实窗口的环境里。键盘的字往哪儿走，看的就是这个。
+     */
+    private boolean replaceShown;
+    /**
+     * 打开浮层的那一刻输入框里有没有选中内容。
+     *
+     * 它是"替换"按钮能不能点的唯一依据：用户要替换的是选中的那段，没有选中就没有
+     * 可替换的东西。这个状态在开浮层时定下来，之后不再变 —— 面板开着的时候用户
+     * 够不到宿主应用的输入框（浮层压在上面），没有会变的机会。
+     */
+    private boolean replaceAllowed;
+    /**
+     * 替换时往光标前后各读多少个字符。
+     *
+     * 读多长就换多长：替换只能作用在**读得到的那一段**上，这是 InputConnection
+     * 接口本身的边界，不是这里偷懒。四千个字符对手机上任何一段文本都够用，
+     * 再不封顶，真遇到一个几十万字的输入框就会白读一大段。
+     */
+    private static final int REPLACE_MAX_CHARS = 4000;
+
     private int activePanel = PANEL_KEYBOARD;
 
     /**
@@ -387,6 +433,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     @Override
     public void onWindowHidden() {
         dismissComposingPopup();
+        hideReplacePopup();
         super.onWindowHidden();
     }
 
@@ -1165,6 +1212,18 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 addPanelBarButton("复制", v -> contextMenu(android.R.id.copy));
                 addPanelBarButton("粘贴", v -> contextMenu(android.R.id.paste));
             }
+            if (panel == PANEL_CURSOR) {
+                // 光标面板里原来那个「粘贴」键搬到这儿了：一个图标，点一下就把剪贴板
+                // 的内容粘进输入框，顺手把键盘换回来 —— 粘完接着打字才是常态，
+                // 让人粘完再自己去找一次"返回键盘"是白跑一趟。
+                LinearLayout.LayoutParams pasteParams = new LinearLayout.LayoutParams(
+                        dp(58), ViewGroup.LayoutParams.MATCH_PARENT);
+                pasteParams.setMargins(dp(3), dp(5), dp(3), dp(5));
+                toolBar.addView(iconToolButton(ImeIcons.PASTE, "粘贴", v -> {
+                    contextMenu(android.R.id.paste);
+                    showPanel(PANEL_KEYBOARD);
+                }), pasteParams);
+            }
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                     dp(58), ViewGroup.LayoutParams.MATCH_PARENT);
             params.setMargins(dp(3), dp(5), dp(3), dp(5));
@@ -1322,6 +1381,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      */
     private void showPanel(int panel) {
         activePanel = panel;
+        // 从替换浮层里点去别的面板（工具排上的设置/光标），浮层要跟着收掉 ——
+        // 它浮在候选栏上方，留下来就是一层和当前面板毫无关系的框
+        if (panel != PANEL_KEYBOARD) {
+            hideReplacePopup();
+        }
         // 顶栏左边那一格是"面板标题 / 拼音串"共用的，换页时两个一起刷：
         // 标题只在面板打开时露出来，拼音串反过来只在键盘上露出来
         refreshPanelTitle();
@@ -1710,12 +1774,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         addWithWeight(center, arrowMiddle, 1f);
         addWithWeight(center, arrowBottom, 1f);
 
-        // 右：剪贴操作，也是四个一列，和左边对称
+        // 右：剪贴操作，也是四个一列，和左边对称。
+        //
+        // 第四个原来是「粘贴」，现在换成「替换」：粘贴搬到顶栏上去了（那儿有个
+        // 粘贴图标，点完自动回键盘），而"把选中的内容换成别的"这件事本来也需要
+        // 一个入口，正好占这一格。
         LinearLayout right = panelColumn();
         addWithWeight(right, panelKey("全选", v -> contextMenu(android.R.id.selectAll)), 1f);
         addWithWeight(right, panelKey("剪切", v -> contextMenu(android.R.id.cut)), 1f);
         addWithWeight(right, panelKey("复制", v -> contextMenu(android.R.id.copy)), 1f);
-        addWithWeight(right, panelKey("粘贴", v -> contextMenu(android.R.id.paste)), 1f);
+        addWithWeight(right, panelKey("替换", v -> openReplacePopup()), 1f);
 
         // 中列宽得多：这一列里横着要摆下三个格子（上排 Tab ↑ 删除、下排 空格 回车），
         // 左右两列只摆一个。中列窄了，四个角上的字就会挤成两行。
@@ -1799,6 +1867,354 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         bg.setCornerRadius(dp(8));
         view.setBackground(bg);
         view.setTextColor(selectMode ? activeTextColor() : theme.panelText);
+    }
+
+    // -------------------------------------------------------- 替换浮层 ----
+
+    /**
+     * 打开替换浮层（入口是光标面板右列第四个键）。
+     *
+     * 打开时做三件事：
+     *
+     * 1. 键盘区换回**键盘** —— 两个框里的字要靠它打进去；
+     * 2. 把当前选中的文字填进「查找」框，并据此决定「替换」能不能点
+     *    （用户是选中一段才来替换的，那一段就是他要找的东西）；
+     * 3. 把浮层挂到候选栏上方 —— 位置口径和拼音浮动条完全一样，输入法窗口
+     *    一个像素都不动。
+     */
+    void openReplacePopup() {
+        ensureReplaceContent();
+        String selected = selectedText();
+        replaceAllowed = !TextUtils.isEmpty(selected);
+        setReplaceBoxText(replaceFindBox, replaceAllowed ? selected : "");
+        setReplaceBoxText(replaceWithBox, "");
+        setReplaceTarget(replaceFindBox);
+        styleReplaceButton();
+        replaceShown = true;
+        // 工具排那边原来挂着的联想词和这次替换没关系，先收掉 —— 不然候选栏上
+        // 摆着一排"接着猜下一个词"，而用户现在要的是往框里打字
+        if (engine != null) {
+            engine.forgetPreviousWord();
+        }
+        showPanel(PANEL_KEYBOARD);
+        showReplacePopup();
+    }
+
+    /** 收回浮层，回到进来时那一页（光标面板）。 */
+    private void closeReplacePanel() {
+        hideReplacePopup();
+        showPanel(PANEL_CURSOR);
+    }
+
+    private void hideReplacePopup() {
+        replaceShown = false;
+        if (replacePopup != null && replacePopup.isShowing()) {
+            replacePopup.dismiss();
+        }
+    }
+
+    /**
+     * 把浮层挂到候选栏上方。
+     *
+     * 位置上移"候选栏高度 + 浮层高度"：`showAsDropDown` 是"弹层左上角 = 锚点
+     * 左下角 + (xoff, yoff)"，所以弹层的**底边**因此贴着候选栏的上边缘。
+     * 底下那个键盘一点都不挡 —— 两个框里的字还得靠它打进去。
+     */
+    private void showReplacePopup() {
+        if (replacePopup == null || topBar == null || topBar.getWindowToken() == null) {
+            return;
+        }
+        if (replacePopup.isShowing()) {
+            return;
+        }
+        // 往上多留一条拼音条的高度：框里照样要拼拼音（拼音浮层照常出现），
+        // 而它和浮层抢的是同一块地方 —— 先把位置让出来，拼音出现、消失的时候
+        // 这一块面板都不会跟着上下跳。
+        replacePopup.showAsDropDown(topBar, 0,
+                -(dp(BAR_HEIGHT_DP) + dp(COMPOSING_HEIGHT_DP) + replacePopup.getHeight()));
+    }
+
+    /** 浮层的内容只造一次，之后打开就是换个文字、刷一遍颜色。 */
+    private void ensureReplaceContent() {
+        if (replacePopup != null) {
+            return;
+        }
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelBackground);
+        bg.setCornerRadius(dp(12));
+        content.setBackground(bg);
+        content.setPadding(dp(10), dp(10), dp(10), dp(10));
+
+        replaceFindBox = newReplaceBox("查找内容");
+        replaceWithBox = newReplaceBox("替换为");
+        content.addView(replaceFindBox);
+        LinearLayout.LayoutParams withParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP));
+        withParams.topMargin = dp(6);
+        content.addView(replaceWithBox, withParams);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        TextView back = replaceButton("返回");
+        back.setOnClickListener(v -> closeReplacePanel());
+        replaceDoButton = replaceButton("替换");
+        replaceDoButton.setOnClickListener(v -> applyReplace());
+        addWithWeight(row, back, 1f);
+        addWithWeight(row, replaceDoButton, 1f);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP));
+        rowParams.topMargin = dp(6);
+        content.addView(row, rowParams);
+
+        int width = replacePopupWidth();
+        content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int height = Math.max(content.getMeasuredHeight(), dp(REPLACE_ROW_HEIGHT_DP * 3));
+        replacePopup = new PopupWindow(content, width, height);
+        // 弹层按定义就画在锚点之外，不关裁剪它根本露不出来
+        replacePopup.setClippingEnabled(false);
+        // 要能点（两个框和两个按钮都在它上面），但**不抢焦点** ——
+        // 一抢焦点输入法窗口就失去了焦点，底下那个键盘会跟着收起来。
+        replacePopup.setFocusable(false);
+        replacePopup.setTouchable(true);
+        replacePopup.setBackgroundDrawable(null);
+        replacePopup.setOutsideTouchable(false);
+    }
+
+    /** 浮层的宽度：跟候选栏一样宽；候选栏还没量过就退回屏宽。 */
+    private int replacePopupWidth() {
+        int width = topBar != null && topBar.getWidth() > 0
+                ? topBar.getWidth() : getResources().getDisplayMetrics().widthPixels;
+        return Math.max(width, dp(120));
+    }
+
+    private static final int REPLACE_ROW_HEIGHT_DP = 40;
+
+    /**
+     * 造一个替换用的输入框。
+     *
+     * **它不能真的去连 InputConnection。** 输入法自己的窗口里放一个可编辑的
+     * EditText，系统会试着把它当成输入目标，而输入目标恰恰是输入法自己 ——
+     * 轻则当前那个应用的连接被顶掉，重则绕成一个圈。所以这里把输入类型设成
+     * {@code TYPE_NULL}、键盘监听设成 null（`onCheckIsTextEditor()` 因此返回假），
+     * 字的来源只有一条：底下那个自绘键盘，由 {@link #insertIntoReplaceBox} 塞进来。
+     */
+    private EditText newReplaceBox(String hint) {
+        EditText box = new EditText(this);
+        box.setHint(hint);
+        box.setSingleLine(true);
+        box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        box.setTextColor(theme.panelText);
+        box.setHintTextColor(theme.barSubText);
+        box.setInputType(InputType.TYPE_NULL);
+        box.setKeyListener(null);
+        box.setFocusable(true);
+        box.setFocusableInTouchMode(false);
+        // 点一下就把输入目标换成它。不用真的 requestFocus：焦点一进这个窗口，
+        // 系统那边还有一套输入目标的账要算，不值得为一道描边去碰它。
+        box.setOnClickListener(v -> setReplaceTarget(box));
+        box.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP)));
+        styleReplaceBox(box, false);
+        return box;
+    }
+
+    private TextView replaceButton(String label) {
+        TextView view = new TextView(this);
+        view.setText(label);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        view.setGravity(Gravity.CENTER);
+        view.setTag(label);
+        return view;
+    }
+
+    private void setReplaceTarget(EditText box) {
+        replaceActiveBox = box;
+        styleReplaceBoxes();
+    }
+
+    /** 两个框只有一个是"正在接收输入"的，靠一圈描边分出来。 */
+    private void styleReplaceBoxes() {
+        styleReplaceBox(replaceFindBox, replaceFindBox == replaceActiveBox);
+        styleReplaceBox(replaceWithBox, replaceWithBox == replaceActiveBox);
+    }
+
+    private void styleReplaceBox(EditText box, boolean active) {
+        if (box == null) {
+            return;
+        }
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelKey);
+        bg.setCornerRadius(dp(8));
+        // 键盘敲出来的字进哪个框，得一眼看得出来
+        bg.setStroke(dp(active ? 2 : 1), active ? theme.accent : theme.panelKeyPressed);
+        box.setBackground(bg);
+        box.setPadding(dp(10), 0, dp(10), 0);
+    }
+
+    /**
+     * 「替换」那个按钮。
+     *
+     * 没选中内容的时候置灰、不可点：要替换的是选中的那段，没有选中就没有可替换的
+     * 东西。上框里那个查找内容也来自选区，所以这两个状态本来就是一件事。
+     */
+    private void styleReplaceButton() {
+        if (replaceDoButton == null) {
+            return;
+        }
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(replaceAllowed ? theme.accent : theme.panelKey);
+        bg.setCornerRadius(dp(8));
+        replaceDoButton.setBackground(bg);
+        replaceDoButton.setTextColor(replaceAllowed ? activeTextColor() : theme.barSubText);
+        replaceDoButton.setEnabled(replaceAllowed);
+    }
+
+    /**
+     * 键盘敲进来的字符往当前那个框里塞。
+     *
+     * 光标默认停在框的末尾，从末尾追加就够了 —— 这两个框是"敲一串字进去"用的，
+     * 不是拿来改文档的。
+     */
+    private void insertIntoReplaceBox(String text) {
+        if (replaceActiveBox == null || TextUtils.isEmpty(text)) {
+            return;
+        }
+        Editable editable = replaceActiveBox.getText();
+        int start = replaceActiveBox.getSelectionStart();
+        int end = replaceActiveBox.getSelectionEnd();
+        if (start < 0 || start > editable.length()) {
+            start = editable.length();
+        }
+        if (end < start || end > editable.length()) {
+            end = start;
+        }
+        editable.replace(start, end, text);
+        replaceActiveBox.setSelection(start + text.length());
+    }
+
+    /** 退格：删光标前面那一个；有选中就删选中的那一段。 */
+    private void backspaceInReplaceBox() {
+        if (replaceActiveBox == null) {
+            return;
+        }
+        Editable editable = replaceActiveBox.getText();
+        int start = replaceActiveBox.getSelectionStart();
+        int end = replaceActiveBox.getSelectionEnd();
+        if (start < 0 || start > editable.length()) {
+            start = editable.length();
+        }
+        if (end < start || end > editable.length()) {
+            end = start;
+        }
+        if (start == end) {
+            if (start == 0) {
+                return;
+            }
+            editable.delete(start - 1, start);
+            replaceActiveBox.setSelection(start - 1);
+            return;
+        }
+        editable.delete(start, end);
+        replaceActiveBox.setSelection(start);
+    }
+
+    /** 往框里放一段文字，并把光标挪到末尾（不然下一个字会插到开头去）。 */
+    private void setReplaceBoxText(EditText box, String text) {
+        if (box == null) {
+            return;
+        }
+        Editable editable = box.getText();
+        editable.replace(0, editable.length(), text);
+        box.setSelection(editable.length());
+    }
+
+    /**
+     * 真的动手替换。
+     *
+     * 范围是**读得到的那一段**：光标前 {@link #REPLACE_MAX_CHARS} 个字符、光标后
+     * 同样多个字符，替换全在这段里做，再把整段写回去。InputConnection 没有"读出
+     * 整个输入框"这种接口，所以边界就在这里 —— 明说出来，比装作能全文替换好。
+     *
+     * **有选区的时候这三截要分开读**：{@code getTextBeforeCursor} 认的是**选区起点**，
+     * 给的是选区之前那一截；选中的那段自己单独在中间，前后都不含它。
+     * 只把"前 + 后"拼起来，选中的那几个字就漏在替换范围之外 —— 而那恰恰是用户
+     * 选出来要替换的东西。
+     *
+     * 光标按"它前面换了几处"往前推。上屏之后光标总是停在这一段的**末尾**，
+     * 想让它落回原来那个位置只能再补一次空上屏：{@code newCursorPosition} 取负数时
+     * 是"从插入点往前数几个字符"，这是 InputConnection 给的唯一一种往回挪光标的办法。
+     * 万一哪个输入框把空上屏当无事发生，光标就停在末尾 —— 文本本身不会错。
+     */
+    private void applyReplace() {
+        if (!replaceShown || !replaceAllowed) {
+            return;
+        }
+        if (replaceFindBox == null || replaceWithBox == null) {
+            return;
+        }
+        String find = replaceFindBox.getText().toString();
+        if (find.isEmpty()) {
+            return;
+        }
+        String replacement = replaceWithBox.getText().toString();
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        String before = textOf(ic.getTextBeforeCursor(REPLACE_MAX_CHARS, 0));
+        String selected = textOf(ic.getSelectedText(0));
+        String after = textOf(ic.getTextAfterCursor(REPLACE_MAX_CHARS, 0));
+        String all = before + selected + after;
+        if (!all.contains(find)) {
+            return;
+        }
+        int replacedBefore = countOccurrences(before, find);
+        String updated = all.replace(find, replacement);
+        int cursor = before.length() + replacedBefore * (replacement.length() - find.length());
+        cursor = Math.max(0, Math.min(cursor, updated.length()));
+
+        ic.beginBatchEdit();
+        // 删掉读出来的那两截：光标前面那一段和后面那一段。选中的那段留着 ——
+        // 下一次上屏正好把它换掉，光标也就落在这段文字的起点上。
+        ic.deleteSurroundingText(before.length(), after.length());
+        ic.commitText(updated, 1);
+        int back = updated.length() - cursor;
+        if (back > 0) {
+            ic.commitText("", -back);
+        }
+        ic.endBatchEdit();
+        syncPrecedingText();
+    }
+
+    /** 当前输入框里选中的那段文字；没有选区分返回空串。 */
+    private String selectedText() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return "";
+        }
+        CharSequence selected = ic.getSelectedText(0);
+        return selected == null ? "" : selected.toString();
+    }
+
+    private static String textOf(CharSequence text) {
+        return text == null ? "" : text.toString();
+    }
+
+    /** 这段文字里出现了几次 needle（不重叠），口径和 String.replace 一致。 */
+    private static int countOccurrences(String text, String needle) {
+        if (needle.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        int at = text.indexOf(needle);
+        while (at >= 0) {
+            count++;
+            at = text.indexOf(needle, at + needle.length());
+        }
+        return count;
     }
 
     // ------------------------------------------------------ 剪贴板面板 ----
@@ -2276,6 +2692,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     @Override
     public void onBackspace() {
+        // 替换浮层开着：退格删的是框里的字，跟输入框和拼音串都无关
+        if (replaceShown) {
+            backspaceInReplaceBox();
+            return;
+        }
         // 删拼音串里的字母根本不碰输入框，所以不能因为拿不到 InputConnection
         // 就把这一步也挡掉 —— 那样用户会发现自己退格退不动拼音
         if (!composing.isEmpty()) {
@@ -2291,6 +2712,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             }
             refreshComposing();
             refreshCandidates();
+            return;
+        }
+        // 替换浮层开着：退格删的是框里的字，跟输入框没关系。
+        //
+        // 放在"拼音串"那一段**后面**：框里正在拼拼音的时候，先退拼音 ——
+        // 这和平时打字的手感一致，也才退得动。
+        if (replaceShown) {
+            backspaceInReplaceBox();
             return;
         }
         // 候选栏里正摆着联想词：这一下先把联想收起来，**不动已经上屏的内容**。
@@ -2358,6 +2787,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     @Override
     public void onEnter() {
+        // 替换浮层开着时回车不往应用里送换行 —— 用户还在往框里填内容
+        if (replaceShown) {
+            return;
+        }
         if (!composing.isEmpty()) {
             // 还有拼音没上屏，直接按原样送出去，别把用户的输入吞掉
             commitText(composing);
@@ -2409,7 +2842,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      */
     @Override
     public void onSwipe(String text) {
-        if (TextUtils.isEmpty(text) || engine == null) {
+        if (TextUtils.isEmpty(text)) {
+            return;
+        }
+        if (engine == null) {
             return;
         }
         if (!composing.isEmpty()) {
@@ -2590,6 +3026,19 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (candidate == null) {
             return;
         }
+        // 替换浮层开着：候选上屏到浮层里那个框，不进宿主应用。
+        //
+        // 这一条也是"框里怎么打中文"的答案 —— 拼音照常在下面拼、候选照常出，
+        // 只是最后上屏的地方换了个人。不让框里只能打英文字母。
+        if (replaceShown) {
+            insertIntoReplaceBox(candidate.word);
+            composing = "";
+            editCursor = -1;
+            snapCandidateBar = true;
+            refreshComposing();
+            refreshCandidates();
+            return;
+        }
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || engine == null) {
             return;
@@ -2628,6 +3077,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     private void commitText(String text) {
+        // 替换浮层开着的时候，这段文字的去处是浮层里那个框，不是宿主应用。
+        // 所有"上屏"的路（字母、空格、标点、滑动、候选）最后都汇到这两个方法上，
+        // 所以这里拦一道就够了 —— 挨个在按键回调里拦，漏一个就是往应用里漏字。
+        if (replaceShown) {
+            insertIntoReplaceBox(text);
+            return;
+        }
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) {
             ic.commitText(text, 1);
@@ -2969,6 +3425,54 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 在键盘区里按 tag 找一个控件（设置面板的滑块之类）。 */
     View findInKeyboardAreaForTest(Object tag) {
         return keyboardArea == null ? null : keyboardArea.findViewWithTag(tag);
+    }
+
+    // -------------------------------------------------- 替换浮层给测试的 ----
+
+    /** 浮层此刻该不该露着（意图，见 {@link #replaceShown}）。 */
+    boolean replaceShownForTest() {
+        return replaceShown;
+    }
+
+    /** 浮层的真窗口开着没有（不带窗口的单元测试里恒为假）。 */
+    boolean replacePopupShowingForTest() {
+        return replacePopup != null && replacePopup.isShowing();
+    }
+
+    /** 「替换」按钮此刻能不能点。 */
+    boolean replaceButtonEnabledForTest() {
+        return replaceDoButton != null && replaceDoButton.isEnabled();
+    }
+
+    /** 框里现在的文字。find 为真取上面那个「查找」框。 */
+    String replaceBoxTextForTest(boolean find) {
+        EditText box = find ? replaceFindBox : replaceWithBox;
+        return box == null ? "" : box.getText().toString();
+    }
+
+    /** 点某个框，把它变成接收键盘输入的那一个。 */
+    void clickReplaceBoxForTest(boolean find) {
+        setReplaceTarget(find ? replaceFindBox : replaceWithBox);
+    }
+
+    /** 此刻哪个框在接收键盘输入（1 = 上框，2 = 下框，0 = 都没有）。 */
+    int replaceTargetForTest() {
+        if (replaceActiveBox == null) {
+            return 0;
+        }
+        return replaceActiveBox == replaceFindBox ? 1 : 2;
+    }
+
+    /** 点「替换」按钮。 */
+    void clickReplaceButtonForTest() {
+        if (replaceDoButton != null) {
+            replaceDoButton.performClick();
+        }
+    }
+
+    /** 点「返回」按钮。 */
+    void clickReplaceBackForTest() {
+        closeReplacePanel();
     }
 
     /** 在底部那条里按 tag 找控件（剪贴板键）。 */

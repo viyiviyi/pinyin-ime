@@ -42,6 +42,13 @@ public final class ImeIcons {
      * 往右上角错开一点，看上去是浮在上面的。
      */
     public static final int FLOAT = 5;
+    /**
+     * 粘贴：一块剪贴板，板上压着夹子、里面写着刚粘进来的内容。
+     *
+     * 光标面板里原来那个「粘贴」键搬到了顶栏上（一个图标位置放不下三个字），
+     * 所以得有个图形能一眼认出是粘贴 —— 画的就是"板子里有东西"。
+     */
+    public static final int PASTE = 6;
 
     private ImeIcons() {
     }
@@ -86,6 +93,9 @@ public final class ImeIcons {
                 break;
             case FLOAT:
                 drawFloat(canvas, cx, cy, unit, stroke);
+                break;
+            case PASTE:
+                drawPaste(canvas, cx, cy, unit, stroke);
                 break;
             default:
                 drawHideKeyboard(canvas, cx, cy, unit, fill, stroke);
@@ -178,6 +188,32 @@ public final class ImeIcons {
         // 里面横一条，代表候选栏
         canvas.drawLine(left + unit * 0.12f, top + unit * 0.17f,
                 right - unit * 0.12f, top + unit * 0.17f, stroke);
+    }
+
+    /**
+     * 粘贴：一块剪贴板，顶上带夹子，板子里写着刚粘进来的内容。
+     *
+     * 和"复制"要能分开：复制是两张一样的纸，粘贴是纸落进板子里 ——
+     * 所以这里画的是板子本身（夹子 + 板面），不是两张纸。
+     */
+    private static void drawPaste(Canvas canvas, float cx, float cy, float unit, Paint stroke) {
+        float left = cx - unit * 0.33f;
+        float right = cx + unit * 0.33f;
+        float top = cy - unit * 0.34f;
+        float bottom = cy + unit * 0.44f;
+        canvas.drawRoundRect(new RectF(left, top, right, bottom),
+                unit * 0.10f, unit * 0.10f, stroke);
+
+        // 板子顶上那个夹子：横着的一小块，略宽于板子
+        RectF clip = new RectF(cx - unit * 0.17f, top - unit * 0.09f,
+                cx + unit * 0.17f, top + unit * 0.07f);
+        canvas.drawRoundRect(clip, unit * 0.06f, unit * 0.06f, stroke);
+
+        // 板子里那两行字，说明"里面有内容"
+        canvas.drawLine(left + unit * 0.13f, cy + unit * 0.05f,
+                right - unit * 0.13f, cy + unit * 0.05f, stroke);
+        canvas.drawLine(left + unit * 0.13f, cy + unit * 0.24f,
+                right - unit * 0.13f, cy + unit * 0.24f, stroke);
     }
 
     /** 回到键盘：一个键盘轮廓，上面一排键点，下面一条空格键。 */
