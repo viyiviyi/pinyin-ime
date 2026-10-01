@@ -2672,11 +2672,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     @Override
     public void onBackspace() {
-        // 替换浮层开着：退格删的是框里的字，跟输入框和拼音串都无关
-        if (replaceShown) {
-            backspaceInReplaceBox();
-            return;
-        }
         // 删拼音串里的字母根本不碰输入框，所以不能因为拿不到 InputConnection
         // 就把这一步也挡掉 —— 那样用户会发现自己退格退不动拼音
         if (!composing.isEmpty()) {
@@ -2696,8 +2691,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         // 替换浮层开着：退格删的是框里的字，跟输入框没关系。
         //
-        // 放在"拼音串"那一段**后面**：框里正在拼拼音的时候，先退拼音 ——
-        // 这和平时打字的手感一致，也才退得动。
+        // **必须放在"拼音串"那一段后面。** 顺序反过来的话，框里正在拼拼音时这一下
+        // 会去删框里已经上去的字（框空着就什么都不发生），那串拼音却一个字都退不掉 ——
+        // 用户看到的是"退格按了没反应，拼音还挂在候选栏上"。这是实测报上来的毛病：
+        // 开头曾经有过一份同样的判断，把这里变成了永远走不到的死代码（有测试钉着，
+        // 见 浮层里正在拼拼音时退格退的是拼音串）。
         if (replaceShown) {
             backspaceInReplaceBox();
             return;

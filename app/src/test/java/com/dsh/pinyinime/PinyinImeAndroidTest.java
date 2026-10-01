@@ -3005,6 +3005,43 @@ public class PinyinImeAndroidTest {
         assertEquals("输入框一个字都不该少", "今天的天气", field.getText().toString());
     }
 
+    /**
+     * 框里正在拼拼音的时候，退格退的是**拼音串**，不是框里已经上去的字。
+     *
+     * 替换浮层开着时退格归框管，但"**先退拼音、再退框里的字**"这个顺序不能反：
+     * 反了的话拼音一个字都退不掉，用户看到的是"退格按了没反应，拼音还挂在候选栏上"。
+     * 这是实测报上来的毛病 —— 退格那一段开头曾经多出一份同样的判断，把后面正确的那份
+     * 变成了永远走不到的死代码，而当时没有一条测试盯着"浮层开着 + 正在拼拼音"这个组合。
+     */
+    @Test
+    public void 浮层里正在拼拼音时退格退的是拼音串() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText field = hostField("今天的天气", 0, 2);
+        openReplace(service, field);
+
+        // 先往上面那个框里打「今天」
+        for (char c : "jintian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("今天");
+        assertTrue("候选里该有「今天」", index >= 0);
+        service.selectCandidateForTest(index);
+        assertEquals("框里该是「今天」", "今天", service.replaceBoxTextForTest(true));
+
+        // 再敲一串还没选字的拼音，这一下退格该退拼音
+        for (char c : "mingtian".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertEquals("正在拼的该是「mingtian」", "mingtian", service.composingForTest());
+
+        service.onBackspace();
+
+        assertEquals("退格该退掉拼音串末尾那个字母", "mingtia", service.composingForTest());
+        assertEquals("框里那个「今天」一个字都不该少",
+                "今天", service.replaceBoxTextForTest(true));
+        assertEquals("输入框也不该动", "今天的天气", field.getText().toString());
+    }
+
     /** 返回：收回浮层，回到进来时那一页。 */
     @Test
     public void 替换浮层的返回回到光标面板() throws Exception {
