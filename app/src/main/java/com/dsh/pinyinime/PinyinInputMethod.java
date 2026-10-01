@@ -26,6 +26,7 @@ import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -271,6 +272,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private PopupWindow replacePopup;
     private EditText replaceFindBox;
     private EditText replaceWithBox;
+    /** 查找框里右边那个匹配数量（压在框里面，见 {@link #refreshReplaceMatchCount}）。 */
+    private TextView replaceFindCount;
     private TextView replaceDoButton;
     /**
      * 现在往哪个框里塞字。
@@ -295,6 +298,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 只占候选栏上方那一条，但用户要改的范围是他在打开浮层之前划好的。
      */
     private boolean replaceAllowed;
+    /**
+     * 这次替换的范围：打开浮层那一刻选中的文字，原样存一份。
+     *
+     * 存下来而不是每次现问，是为了让"匹配数量"和"替换按钮能不能点"看的是同一块
+     * 地方 —— 现问的话，用户在浮层开着的时候又去点了点原文，数字和按钮就会各说各话。
+     */
+    private String replaceScope = "";
 
     private int activePanel = PANEL_KEYBOARD;
 
@@ -1895,7 +1905,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      */
     void openReplacePopup() {
         ensureReplaceContent();
-        replaceAllowed = !TextUtils.isEmpty(selectedText());
+        replaceScope = selectedText();
+        replaceAllowed = !TextUtils.isEmpty(replaceScope);
         setReplaceBoxText(replaceFindBox, "");
         setReplaceBoxText(replaceWithBox, "");
         setReplaceTarget(replaceFindBox);
@@ -1959,11 +1970,18 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
         replaceFindBox = newReplaceBox("查找内容");
         replaceWithBox = newReplaceBox("替换为");
-        content.addView(replaceFindBox);
+        // 查找框右边那个匹配数量，压在框里面
+        replaceFindCount = new TextView(this);
+        replaceFindCount.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        replaceFindCount.setTextColor(theme.barSubText);
+        replaceFindCount.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        replaceFindCount.setSingleLine(true);
+        replaceFindCount.setVisibility(View.GONE);
+        content.addView(replaceRow(replaceFindBox, replaceFindCount));
         LinearLayout.LayoutParams withParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP));
         withParams.topMargin = dp(6);
-        content.addView(replaceWithBox, withParams);
+        content.addView(replaceRow(replaceWithBox, null), withParams);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -2022,13 +2040,38 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         box.setKeyListener(null);
         box.setFocusable(true);
         box.setFocusableInTouchMode(false);
+        box.setBackground(null);
         // 点一下就把输入目标换成它。不用真的 requestFocus：焦点一进这个窗口，
         // 系统那边还有一套输入目标的账要算，不值得为一道描边去碰它。
         box.setOnClickListener(v -> setReplaceTarget(box));
-        box.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP)));
-        styleReplaceBox(box, false);
         return box;
+    }
+
+    /**
+     * 一个输入框外面那层"盒子"。
+     *
+     * 为什么要在外面再套一层：查找框的**里面**右边要摆一个匹配数量，它得压着框的
+     * 内边缘、又不跟用户打的字抢地方 —— 一个 FrameLayout 正好：EditText 铺满一层
+     * （右边留出数量的位置），数量靠右摆在它上面。底色和描边画在这层上，两个框的
+     * 观感才一致（不然查找框多一层背景，和下面那个长得就不一样了）。
+     */
+    private FrameLayout replaceRow(EditText box, TextView extra) {
+        FrameLayout row = new FrameLayout(this);
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP)));
+        // 点框里任何一处（包括右边那个数量）都算"我要往这里打字"
+        row.setOnClickListener(v -> setReplaceTarget(box));
+        row.addView(box, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (extra != null) {
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            params.gravity = Gravity.END;
+            params.rightMargin = dp(10);
+            row.addView(extra, params);
+        }
+        styleReplaceRow(row, box, false);
+        return row;
     }
 
     private TextView replaceButton(String label) {
@@ -2047,12 +2090,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 两个框只有一个是"正在接收输入"的，靠一圈描边分出来。 */
     private void styleReplaceBoxes() {
-        styleReplaceBox(replaceFindBox, replaceFindBox == replaceActiveBox);
-        styleReplaceBox(replaceWithBox, replaceWithBox == replaceActiveBox);
+        View findRow = replaceFindBox == null ? null : (View) replaceFindBox.getParent();
+        View withRow = replaceWithBox == null ? null : (View) replaceWithBox.getParent();
+        styleReplaceRow(findRow, replaceFindBox, replaceFindBox == replaceActiveBox);
+        styleReplaceRow(withRow, replaceWithBox, replaceWithBox == replaceActiveBox);
     }
 
-    private void styleReplaceBox(EditText box, boolean active) {
-        if (box == null) {
+    private void styleReplaceRow(View row, EditText box, boolean active) {
+        if (row == null || box == null) {
             return;
         }
         GradientDrawable bg = new GradientDrawable();
@@ -2060,8 +2105,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         bg.setCornerRadius(dp(8));
         // 键盘敲出来的字进哪个框，得一眼看得出来
         bg.setStroke(dp(active ? 2 : 1), active ? theme.accent : theme.panelKeyPressed);
-        box.setBackground(bg);
-        box.setPadding(dp(10), 0, dp(10), 0);
+        row.setBackground(bg);
+        // 查找框右边要让出"N 处"那一块，不然用户打的字会钻到它底下。
+        // 走的是内边距而不是遮罩：文字自己就会在它左边停下，长文本也是。
+        box.setPadding(dp(10), 0, dp(box == replaceFindBox ? 54 : 10), 0);
     }
 
     /**
@@ -2103,6 +2150,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         editable.replace(start, end, text);
         replaceActiveBox.setSelection(start + text.length());
+        // 打进查找框的每一个字都会让匹配数量变，顺手刷一下
+        refreshReplaceMatchCount();
     }
 
     /** 退格：删光标前面那一个；有选中就删选中的那一段。 */
@@ -2125,10 +2174,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             }
             editable.delete(start - 1, start);
             replaceActiveBox.setSelection(start - 1);
-            return;
+        } else {
+            editable.delete(start, end);
+            replaceActiveBox.setSelection(start);
         }
-        editable.delete(start, end);
-        replaceActiveBox.setSelection(start);
+        refreshReplaceMatchCount();
     }
 
     /** 往框里放一段文字，并把光标挪到末尾（不然下一个字会插到开头去）。 */
@@ -2139,6 +2189,46 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         Editable editable = box.getText();
         editable.replace(0, editable.length(), text);
         box.setSelection(editable.length());
+        refreshReplaceMatchCount();
+    }
+
+    /**
+     * 刷一下查找框右边那个匹配数量。
+     *
+     * 数的是**这次替换的范围里**出现了几次 —— 替换只作用在选中的那一段，所以这个
+     * 数字就是"按下去会改掉几处"。不是"整篇文档里有几处"：那个数在这儿没有用，
+     * 用户按下去也改不了选区外的字。
+     *
+     * 查找框空着、或者压根没有选区（范围是空的）时不显示。这时候写个 0 会被读成
+     * "整篇里一个都没有"，而真实的意思是"这一下没得换"。
+     */
+    private void refreshReplaceMatchCount() {
+        if (replaceFindCount == null || replaceFindBox == null) {
+            return;
+        }
+        String find = replaceFindBox.getText().toString();
+        if (find.isEmpty() || replaceScope.isEmpty()) {
+            replaceFindCount.setText("");
+            replaceFindCount.setVisibility(View.GONE);
+            return;
+        }
+        replaceFindCount.setText(getString(R.string.replace_match_count,
+                countOccurrences(replaceScope, find)));
+        replaceFindCount.setVisibility(View.VISIBLE);
+    }
+
+    /** 这段文字里出现了几次 needle（不重叠），口径和 {@code String.replace} 一致。 */
+    private static int countOccurrences(String text, String needle) {
+        if (needle.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        int at = text.indexOf(needle);
+        while (at >= 0) {
+            count++;
+            at = text.indexOf(needle, at + needle.length());
+        }
+        return count;
     }
 
     /**
@@ -3481,6 +3571,31 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 点「返回」按钮。 */
     void clickReplaceBackForTest() {
         closeReplacePanel();
+    }
+
+    /** 查找框右边那个匹配数量此刻显示的文字（不显示时是空串）。 */
+    String replaceCountTextForTest() {
+        return replaceFindCount == null ? "" : replaceFindCount.getText().toString();
+    }
+
+    /** 那个匹配数量此刻露着没有。 */
+    boolean replaceCountVisibleForTest() {
+        return replaceFindCount != null && replaceFindCount.getVisibility() == View.VISIBLE;
+    }
+
+    /** 这次替换的范围（打开浮层那一刻的选区，见 {@link #replaceScope}）。 */
+    String replaceScopeForTest() {
+        return replaceScope;
+    }
+
+    /** 那个匹配数量控件自己（测试用来量它在查找框里的位置）。 */
+    View replaceCountViewForTest() {
+        return replaceFindCount;
+    }
+
+    /** 查找框自己（测试用来比对它和数量控件是不是同一个容器里的）。 */
+    View replaceFindBoxForTest() {
+        return replaceFindBox;
     }
 
     /** 在底部那条里按 tag 找控件（剪贴板键）。 */

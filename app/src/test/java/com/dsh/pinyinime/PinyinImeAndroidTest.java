@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
@@ -3040,6 +3041,126 @@ public class PinyinImeAndroidTest {
         assertEquals("框里那个「今天」一个字都不该少",
                 "今天", service.replaceBoxTextForTest(true));
         assertEquals("输入框也不该动", "今天的天气", field.getText().toString());
+    }
+
+    /**
+     * 查找框里右边那个匹配数量：数的是**这次替换的范围里**能有几处被换掉。
+     *
+     * 文本里三处「今天」，选区只罩住前两处里的那两处中的两处（前 12 个字符），
+     * 所以数字该是 2 而不是 3 —— 这个差别正是"数量数的是选区、不是整篇"的判据。
+     * 查找框一空，它就收起来（那时候没有"几处"可谈）。
+     */
+    @Test
+    public void 查找框里的匹配数量只数选区里那几处() throws Exception {
+        PinyinInputMethod service = startService();
+        // 0..12 是「今天的天气很好，今天不热」，里面「今天」两处；
+        // 第三个「今天」在选区外面（这份文本一共三处）
+        openReplace(service, hostField("今天的天气很好，今天不热，明天比今天凉", 0, 12));
+
+        assertFalse("查找框还空着，这时候不该显示数字", service.replaceCountVisibleForTest());
+        assertEquals("这次替换的范围该是选中的那一段",
+                "今天的天气很好，今天不热", service.replaceScopeForTest());
+
+        // 查找框里打「今天」
+        for (char c : "jintian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("今天");
+        assertTrue("候选里该有「今天」", index >= 0);
+        service.selectCandidateForTest(index);
+
+        assertTrue("打出查找内容之后该显示出来", service.replaceCountVisibleForTest());
+        assertEquals("该数选区里那两处，不是整篇里的三处",
+                "2 处", service.replaceCountTextForTest());
+
+        // 退格把查找内容删空，数字跟着收起来
+        service.onBackspace();
+        service.onBackspace();
+        assertFalse("查找框空了，数字该收起来", service.replaceCountVisibleForTest());
+    }
+
+    /**
+     * 选区里一处都没有、整篇里却有：数量该是 0，而且照样显示出来。
+     *
+     * 这时候写 0 是对的 —— 它说的就是"按下去一处也换不掉"。真正不能显示 0 的是
+     * 另一种情况（查找内容空着 / 没有选区），那种 0 会被读成"整篇里一个都没有"。
+     */
+    @Test
+    public void 选区里没有匹配时数量显示零() throws Exception {
+        PinyinInputMethod service = startService();
+        openReplace(service, hostField("今天的天气很好，今天不热，明天比今天凉", 0, 12));
+
+        // 查找框里打「明天」—— 它在整篇里有，但不在选区里
+        for (char c : "mingtian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("明天");
+        assertTrue("候选里该有「明天」", index >= 0);
+        service.selectCandidateForTest(index);
+
+        assertTrue(service.replaceCountVisibleForTest());
+        assertEquals("选区里没有「明天」，该显示 0 处", "0 处", service.replaceCountTextForTest());
+    }
+
+    /** 没有选中内容（也就没有替换范围）时，匹配数量不显示。 */
+    @Test
+    public void 没有选区时匹配数量不显示() throws Exception {
+        PinyinInputMethod service = startService();
+        openReplace(service, hostField("今天的天气", 2, 2));
+
+        for (char c : "jintian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("今天");
+        assertTrue("候选里该有「今天」", index >= 0);
+        service.selectCandidateForTest(index);
+
+        assertEquals("查找内容打进去了", "今天", service.replaceBoxTextForTest(true));
+        assertFalse("没有选区就没有可替换的范围，数量不该显示",
+                service.replaceCountVisibleForTest());
+    }
+
+    /**
+     * 那个数量压在**查找框里面**的右边，而且查找框右边给它留了地方。
+     *
+     * 光断言"有这段文字"证明不了它画在哪、会不会压住用户打的字 —— 所以这里真的
+     * 量一遍：数量控件和查找框是同一个容器里的兄弟，它落在这一格的右半边，
+     * 而查找框的文字区右边（内边距）给它让开了位置。
+     */
+    @Test
+    public void 匹配数量压在查找框里面的右边() throws Exception {
+        PinyinInputMethod service = startService();
+        openReplace(service, hostField("今天的天气很好，今天不热", 0, 12));
+        for (char c : "jintian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("今天");
+        service.selectCandidateForTest(index);
+        assertTrue(service.replaceCountVisibleForTest());
+
+        View count = service.replaceCountViewForTest();
+        View box = service.replaceFindBoxForTest();
+        assertNotNull(count);
+        assertNotNull(box);
+        assertSame("数量该和查找框在同一个盒子里（也就是压在框里，不是摆在框外面）",
+                box.getParent(), count.getParent());
+
+        // 把这一格摆一遍，量它落在哪儿
+        ViewGroup row = (ViewGroup) box.getParent();
+        float density = app().getResources().getDisplayMetrics().density;
+        int rowWidth = Math.round(320 * density);
+        int rowHeight = Math.round(40 * density);
+        row.measure(View.MeasureSpec.makeMeasureSpec(rowWidth, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(rowHeight, View.MeasureSpec.EXACTLY));
+        row.layout(0, 0, row.getMeasuredWidth(), row.getMeasuredHeight());
+
+        assertTrue("数量该落在这一格的右半边，实际 left=" + count.getLeft()
+                        + " / 宽 " + row.getWidth(),
+                count.getLeft() > row.getWidth() / 2);
+        assertTrue("数量不该越过框的右边缘",
+                count.getRight() <= row.getWidth());
+        assertTrue("查找框右边得给它留出地方，不然用户打的字会钻到它底下",
+                box.getPaddingRight() > box.getPaddingLeft());
     }
 
     /** 返回：收回浮层，回到进来时那一页。 */

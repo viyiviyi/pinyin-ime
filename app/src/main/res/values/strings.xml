@@ -3,4 +3,6 @@
     <string name="app_name">拼音输入法</string>
     <string name="ime_name">拼音输入法</string>
     <string name="subtype_zh_pinyin">中文（拼音）</string>
+    <!-- 替换浮层：查找框右边那个匹配数量。%1$d 是这次替换范围（选区）里匹配到几处。 -->
+    <string name="replace_match_count">%1$d 处</string>
 </resources>
