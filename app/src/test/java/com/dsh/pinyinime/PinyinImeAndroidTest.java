@@ -2749,50 +2749,19 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 撤回键：点一下让编辑器撤销，**上滑取消撤回**（重做）。
+     * 撤回键：点一下发 Ctrl+Z 让编辑器撤销，**上滑发 Ctrl+Shift+Z**（取消撤回/重做）。
      *
-     * 两条路都先问编辑器自己（{@code android.R.id.undo / redo}）—— 输入法手里没有
-     * 文本历史，能做的只是把用户按的这个键翻译成编辑器认识的那个动作。
+     * 这是主路 —— 手机上绝大多数输入框认的就是这个键。输入法手里没有文本历史，
+     * 能做的只是把用户按的这个键翻译成编辑器认识的那种按法。
+     *
+     * 认了主路就**不再补上下文菜单那一下**，不然一次撤回会退两步。
      */
     @Test
-    public void 撤回键点一下撤销_上滑重做() throws Exception {
-        PinyinInputMethod service = startService();
-        final List<Integer> actions = new ArrayList<>();
-        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
-            @Override
-            public boolean performContextMenuAction(int id) {
-                actions.add(id);
-                return true;
-            }
-        });
-        service.clickToolForTest("光标");
-
-        service.tapInKeyboardAreaForTest("撤回");
-        assertEquals("点一下该是撤销，实际：" + actions,
-                java.util.Arrays.asList(android.R.id.undo), actions);
-
-        actions.clear();
-        service.swipeUpInKeyboardAreaForTest("撤回");
-        assertEquals("上滑该是取消撤回（重做），实际：" + actions,
-                java.util.Arrays.asList(android.R.id.redo), actions);
-    }
-
-    /**
-     * 编辑器不认"撤销"这条动作时，退回最通用的 Ctrl+Z（重做同理，Ctrl+Shift+Z）。
-     *
-     * 认不认得看 {@code performContextMenuAction} 的返回值 —— 它返回 false 就是这条路
-     * 走不通，再照着发一个键，至少别让用户按了没反应。
-     */
-    @Test
-    public void 编辑器不认撤销动作时退回Ctrl加Z() throws Exception {
+    public void 撤回键点一下是Ctrl加Z_上滑是Ctrl加Shift加Z() throws Exception {
         PinyinInputMethod service = startService();
         final List<int[]> events = new ArrayList<>();
+        final List<Integer> menuActions = new ArrayList<>();
         attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
-            @Override
-            public boolean performContextMenuAction(int id) {
-                return false;
-            }
-
             @Override
             public boolean sendKeyEvent(android.view.KeyEvent event) {
                 if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
@@ -2800,23 +2769,67 @@ public class PinyinImeAndroidTest {
                 }
                 return true;
             }
+
+            @Override
+            public boolean performContextMenuAction(int id) {
+                menuActions.add(id);
+                return true;
+            }
         });
         service.clickToolForTest("光标");
 
         service.tapInKeyboardAreaForTest("撤回");
-        assertEquals("该退回发一个按键", 1, events.size());
+        assertEquals("点一下该发一个按键，实际发了 " + events.size() + " 个", 1, events.size());
         assertEquals("该是 Z", android.view.KeyEvent.KEYCODE_Z, events.get(0)[0]);
         assertTrue("该带着 Ctrl", (events.get(0)[1] & android.view.KeyEvent.META_CTRL_ON) != 0);
         assertTrue("撤回不该带 Shift",
                 (events.get(0)[1] & android.view.KeyEvent.META_SHIFT_ON) == 0);
+        assertTrue("主路已经认了，不该再补一次菜单动作：" + menuActions, menuActions.isEmpty());
 
         events.clear();
         service.swipeUpInKeyboardAreaForTest("撤回");
-        assertEquals("重做也该退回发一个按键", 1, events.size());
+        assertEquals("上滑也该发一个按键", 1, events.size());
         assertEquals(android.view.KeyEvent.KEYCODE_Z, events.get(0)[0]);
         assertTrue("重做该带 Ctrl", (events.get(0)[1] & android.view.KeyEvent.META_CTRL_ON) != 0);
         assertTrue("重做该带 Shift",
                 (events.get(0)[1] & android.view.KeyEvent.META_SHIFT_ON) != 0);
+        assertTrue("上滑同样不该再补菜单动作：" + menuActions, menuActions.isEmpty());
+    }
+
+    /**
+     * 编辑器不认 Ctrl+Z（键被吞了，{@code sendKeyEvent} 回 false）时，
+     * 退回上下文菜单里的「撤销」/「重做」。
+     *
+     * 顺序不能反 —— 反了就是这一版之前的样子：很多输入框对菜单动作一律回 true
+     * （只是"收到了"，并不代表真做了），输入法于是以为撤回了，那条真正管用的
+     * Ctrl+Z 反倒不发，用户按下去就是没反应。
+     */
+    @Test
+    public void 编辑器不认Ctrl加Z时退回菜单里的撤销() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> menuActions = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                return false;
+            }
+
+            @Override
+            public boolean performContextMenuAction(int id) {
+                menuActions.add(id);
+                return true;
+            }
+        });
+        service.clickToolForTest("光标");
+
+        service.tapInKeyboardAreaForTest("撤回");
+        assertEquals("键被吞了之后该退回菜单里的撤销，实际：" + menuActions,
+                java.util.Arrays.asList(android.R.id.undo), menuActions);
+
+        menuActions.clear();
+        service.swipeUpInKeyboardAreaForTest("撤回");
+        assertEquals("重做同理，实际：" + menuActions,
+                java.util.Arrays.asList(android.R.id.redo), menuActions);
     }
 
     // 四个角上原来那个「删除」键已经去掉了（删字键盘上的退格键就能做，而且按着

@@ -2975,15 +2975,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return meta;
     }
 
-    /** 发一个带修饰位的按键，按下和抬起都带上 —— 只给按下带，编辑器认不出来。 */
-    private void sendKeyWithMeta(int keyCode, int meta) {
+    /**
+     * 发一个带修饰位的按键，按下和抬起都带上 —— 只给按下带，编辑器认不出来。
+     *
+     * @return 编辑器认没认这一下。拿它当"这条路走通没有"的依据（见 {@link #undo}）：
+     *         认了就别再补第二条路，不然一下撤回会退两步。
+     */
+    private boolean sendKeyWithMeta(int keyCode, int meta) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) {
-            return;
+            return false;
         }
         long now = SystemClock.uptimeMillis();
-        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
+        boolean handled =
+                ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
         ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta));
+        return handled;
     }
 
     /**
@@ -3016,25 +3023,32 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /**
      * 撤回（撤销上一步编辑）。
      *
-     * 先走编辑器自己的"撤销"那一条（{@code android.R.id.undo}，也就是长按输入框
-     * 时上下文菜单里的「撤销」）—— 那是编辑器自己记的编辑历史，最准。编辑器不认
-     * 这个动作的时候（返回 false）退回最通用的 Ctrl+Z：输入法没有文本历史，能做的
-     * 只有把用户按的这个键翻译成编辑器认识的那种按法。
+     * **先按 Ctrl+Z，这条路走不通才去问上下文菜单里的「撤销」。** 顺序原来正好
+     * 是反的，结果是：很多输入框对 {@code performContextMenuAction(undo)} 一律
+     * 回 true（它只是"收到请求"了，并不代表真做了事），于是输入法以为已经撤回、
+     * 那条真正管用的 Ctrl+Z 反倒不发 —— 用户按下去就是没反应。实测下来手机上
+     * 绝大多数输入框认的都是 Ctrl+Z。
+     *
+     * 反过来之后两件事都保住了：认键的输入框直接撤回；只认菜单动作（不认键）的
+     * 输入框，{@code sendKeyEvent} 会回 false，再补一次菜单动作。判断依据就是它的
+     * 返回值 —— 认了**绝不再补**，不然一下撤回会退两步。
      */
     private void undo() {
-        if (!performContextMenuAction(android.R.id.undo)) {
-            sendKeyWithMeta(KeyEvent.KEYCODE_Z,
-                    KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+        if (sendKeyWithMeta(KeyEvent.KEYCODE_Z,
+                KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON)) {
+            return;
         }
+        performContextMenuAction(android.R.id.undo);
     }
 
-    /** 取消撤回（重做）：同样是先问编辑器，再退回 Ctrl+Shift+Z。 */
+    /** 取消撤回（重做）：同样是先 Ctrl+Shift+Z，走不通再问上下文菜单。 */
     private void redo() {
-        if (!performContextMenuAction(android.R.id.redo)) {
-            sendKeyWithMeta(KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON
-                    | KeyEvent.META_CTRL_LEFT_ON
-                    | KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON);
+        int meta = KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON
+                | KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
+        if (sendKeyWithMeta(KeyEvent.KEYCODE_Z, meta)) {
+            return;
         }
+        performContextMenuAction(android.R.id.redo);
     }
 
     /** 让编辑器执行一个上下文菜单动作；返回它到底认不认这一条。 */
