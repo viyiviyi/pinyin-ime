@@ -290,19 +290,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /**
      * 打开浮层的那一刻输入框里有没有选中内容。
      *
-     * 它是"替换"按钮能不能点的唯一依据：用户要替换的是选中的那段，没有选中就没有
-     * 可替换的东西。这个状态在开浮层时定下来，之后不再变 —— 面板开着的时候用户
-     * 够不到宿主应用的输入框（浮层压在上面），没有会变的机会。
+     * 它是"替换"按钮能不能点的唯一依据：**选区就是这次替换的范围**，没有选中就没有
+     * 范围可谈，按钮只能是灰的。这个状态在开浮层时定下来，之后不再变 —— 浮层虽然
+     * 只占候选栏上方那一条，但用户要改的范围是他在打开浮层之前划好的。
      */
     private boolean replaceAllowed;
-    /**
-     * 替换时往光标前后各读多少个字符。
-     *
-     * 读多长就换多长：替换只能作用在**读得到的那一段**上，这是 InputConnection
-     * 接口本身的边界，不是这里偷懒。四千个字符对手机上任何一段文本都够用，
-     * 再不封顶，真遇到一个几十万字的输入框就会白读一大段。
-     */
-    private static final int REPLACE_MAX_CHARS = 4000;
 
     private int activePanel = PANEL_KEYBOARD;
 
@@ -340,7 +332,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private boolean altLocked;
     private boolean shiftLocked;
     /** 修饰键上滑的判定阈值（像素）：手指往上挪过这么多才算上滑。 */
-    private float modifierSwipeSlop;
+    private float swipeUpSlop;
     /** 光标面板里的"选择"：打开后方向键会按住 shift，用来划选文字。 */
     private boolean selectMode;
 
@@ -545,7 +537,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         modifierBar = new LinearLayout(this);
         modifierBar.setOrientation(LinearLayout.HORIZONTAL);
         modifierBar.setGravity(Gravity.CENTER_VERTICAL);
-        modifierSwipeSlop = dp(14);
+        swipeUpSlop = dp(14);
         ctrlKeyView = modifierKey("Ctrl", "modifierCtrl", MOD_CTRL);
         altKeyView = modifierKey("Alt", "modifierAlt", MOD_ALT);
         shiftKeyView = modifierKey("Shift", "modifierShift", MOD_SHIFT);
@@ -1743,21 +1735,25 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         styleSelectKey(selectKey);
         addWithWeight(left, selectKey, 1f);
 
-        // 中：摆成 3×3 —— 上排 Tab ↑ 删除，中排 ← ↓ →，下排 空格 回车。
+        // 中：摆成 3×3 —— 上排 Tab ↑ 撤回，中排 ← ↓ →，下排 空格 回车。
         //
         // 关键在中排：← 和 → 落在这一块**正中间那一行**。以前是"↑ 一行、← ↓ → 一行"
         // 上下平分，← 和 → 被压在块的最下边，它们本来该占的正中那一行白白空着。
         // 提到正中之后，上排两头和下排两头就空出来了 —— 四个角，一个角一个编辑键。
         //
         // 这四个键不是随便挑的：光标面板是**整块顶掉键盘**的一页，键盘没了，
-        // 空格、删除、回车就全都按不到了，而 Tab 也只有上面工具排上那一小格。
-        // 留在四角的都是"键盘不在时才需要"的键，方向键和它们互不挤占。
+        // 空格、回车就全都按不到了，Tab 也只有上面工具排上那一小格。留在四角的
+        // 都是"键盘不在时才需要"的键，方向键和它们互不挤占。
+        //
+        // 右上角原来是「删除」，这一版换成「撤回」：删字本来就有退格键，键盘上
+        // 那个按着还能连删，面板里再摆一个等于同一件事开两个门；而**撤回没有别处
+        // 可去** —— 键盘上压根没有这个键，用户改错了字就只剩手动删回来这一条路。
         LinearLayout center = panelColumn();
         LinearLayout arrowTop = new LinearLayout(this);
         arrowTop.setOrientation(LinearLayout.HORIZONTAL);
         addWithWeight(arrowTop, panelKey("Tab", v -> sendKey(KeyEvent.KEYCODE_TAB)), 1f);
         addWithWeight(arrowTop, arrowKey("↑", KeyEvent.KEYCODE_DPAD_UP), 1f);
-        addWithWeight(arrowTop, panelKey("删除", v -> onBackspace()), 1f);
+        addWithWeight(arrowTop, undoKey(), 1f);
         LinearLayout arrowMiddle = new LinearLayout(this);
         arrowMiddle.setOrientation(LinearLayout.HORIZONTAL);
         addWithWeight(arrowMiddle, arrowKey("←", KeyEvent.KEYCODE_DPAD_LEFT), 1f);
@@ -1854,6 +1850,19 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return view;
     }
 
+    /**
+     * 光标面板右上角那个「撤回」键：点一下撤回，**上滑取消撤回**（也就是重做）。
+     *
+     * 一个键两个方向两件事，和底部那三个修饰键是同一个路子。面板里的键本来是
+     * 普通 TextView（只挂 OnClickListener），要认上滑就得整段触摸自己接管，
+     * 见 {@link SwipeUpTouch}。
+     */
+    private TextView undoKey() {
+        TextView view = panelKey("撤回", null);
+        view.setOnTouchListener(new SwipeUpTouch(this::undo, this::redo));
+        return view;
+    }
+
     private void toggleSelectMode() {
         selectMode = !selectMode;
         if (activePanel == PANEL_CURSOR) {
@@ -1877,16 +1886,17 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 打开时做三件事：
      *
      * 1. 键盘区换回**键盘** —— 两个框里的字要靠它打进去；
-     * 2. 把当前选中的文字填进「查找」框，并据此决定「替换」能不能点
-     *    （用户是选中一段才来替换的，那一段就是他要找的东西）；
+     * 2. 查一眼有没有选中的内容，据此决定「替换」能不能点。**选区是这次替换的
+     *    范围，不是要被换掉的内容** —— 没有选区就没有范围可谈，按钮只能是灰的；
+     *    反过来，选中了哪几个字也**不往框里填**：「查找」框里填的是用户自己指定
+     *    要找的那几个字，和"选了多大一块"是两件事；
      * 3. 把浮层挂到候选栏上方 —— 位置口径和拼音浮动条完全一样，输入法窗口
      *    一个像素都不动。
      */
     void openReplacePopup() {
         ensureReplaceContent();
-        String selected = selectedText();
-        replaceAllowed = !TextUtils.isEmpty(selected);
-        setReplaceBoxText(replaceFindBox, replaceAllowed ? selected : "");
+        replaceAllowed = !TextUtils.isEmpty(selectedText());
+        setReplaceBoxText(replaceFindBox, "");
         setReplaceBoxText(replaceWithBox, "");
         setReplaceTarget(replaceFindBox);
         styleReplaceButton();
@@ -2134,19 +2144,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /**
      * 真的动手替换。
      *
-     * 范围是**读得到的那一段**：光标前 {@link #REPLACE_MAX_CHARS} 个字符、光标后
-     * 同样多个字符，替换全在这段里做，再把整段写回去。InputConnection 没有"读出
-     * 整个输入框"这种接口，所以边界就在这里 —— 明说出来，比装作能全文替换好。
+     * **范围就是当前选中的那一段，别的地方一个字都不动。** 用户选中一块，是划出
+     * 一个"只在这里面改"的边界 —— 底下一整篇文档里同样几个字不该跟着变。这也是
+     * 光靠词频猜不出来的那类事：输入法看不见用户脑子里那个范围，只能由选区告诉他。
      *
-     * **有选区的时候这三截要分开读**：{@code getTextBeforeCursor} 认的是**选区起点**，
-     * 给的是选区之前那一截；选中的那段自己单独在中间，前后都不含它。
-     * 只把"前 + 后"拼起来，选中的那几个字就漏在替换范围之外 —— 而那恰恰是用户
-     * 选出来要替换的东西。
-     *
-     * 光标按"它前面换了几处"往前推。上屏之后光标总是停在这一段的**末尾**，
-     * 想让它落回原来那个位置只能再补一次空上屏：{@code newCursorPosition} 取负数时
-     * 是"从插入点往前数几个字符"，这是 InputConnection 给的唯一一种往回挪光标的办法。
-     * 万一哪个输入框把空上屏当无事发生，光标就停在末尾 —— 文本本身不会错。
+     * 实现上不必去读前后文、更不用算绝对位置：选区本身就是"要改的那一段"，
+     * 一次 {@code commitText} 就是"把选中的内容换成新文本"，光标自然落在新文本
+     * 末尾 —— 这也正是 InputConnection 上最稳的一条路。
      */
     private void applyReplace() {
         if (!replaceShown || !replaceAllowed) {
@@ -2164,32 +2168,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (ic == null) {
             return;
         }
-        String before = textOf(ic.getTextBeforeCursor(REPLACE_MAX_CHARS, 0));
         String selected = textOf(ic.getSelectedText(0));
-        String after = textOf(ic.getTextAfterCursor(REPLACE_MAX_CHARS, 0));
-        String all = before + selected + after;
-        if (!all.contains(find)) {
+        if (selected.isEmpty() || !selected.contains(find)) {
+            // 选区没了，或者这一段里根本没有要换的东西
             return;
         }
-        int replacedBefore = countOccurrences(before, find);
-        String updated = all.replace(find, replacement);
-        int cursor = before.length() + replacedBefore * (replacement.length() - find.length());
-        cursor = Math.max(0, Math.min(cursor, updated.length()));
-
-        ic.beginBatchEdit();
-        // 删掉读出来的那两截：光标前面那一段和后面那一段。选中的那段留着 ——
-        // 下一次上屏正好把它换掉，光标也就落在这段文字的起点上。
-        ic.deleteSurroundingText(before.length(), after.length());
-        ic.commitText(updated, 1);
-        int back = updated.length() - cursor;
-        if (back > 0) {
-            ic.commitText("", -back);
-        }
-        ic.endBatchEdit();
+        ic.commitText(selected.replace(find, replacement), 1);
         syncPrecedingText();
     }
 
-    /** 当前输入框里选中的那段文字；没有选区分返回空串。 */
+    /** 当前输入框里选中的那段文字；没有选区就返回空串。 */
     private String selectedText() {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) {
@@ -2201,20 +2189,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     private static String textOf(CharSequence text) {
         return text == null ? "" : text.toString();
-    }
-
-    /** 这段文字里出现了几次 needle（不重叠），口径和 String.replace 一致。 */
-    private static int countOccurrences(String text, String needle) {
-        if (needle.isEmpty()) {
-            return 0;
-        }
-        int count = 0;
-        int at = text.indexOf(needle);
-        while (at >= 0) {
-            count++;
-            at = text.indexOf(needle, at + needle.length());
-        }
-        return count;
     }
 
     // ------------------------------------------------------ 剪贴板面板 ----
@@ -2412,8 +2386,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setTag(tag);
         if (which >= 0) {
             // 点一下 = 点亮（用完即灭），已经持续亮着的时候点一下 = 取消持续；
-            // 上滑 = 切换持续长按。见 ModifierTouch。
-            view.setOnTouchListener(new ModifierTouch(which));
+            // 上滑 = 切换持续长按。见 SwipeUpTouch。
+            view.setOnTouchListener(new SwipeUpTouch(
+                    () -> toggleModifier(which), () -> toggleModifierLock(which)));
             // 右上角那个小圆点：平时淡着（"这个键能上滑"），持续长按时高亮。
             // 离键角留得比圆角半径远一点，免得点落在被切掉的那个角上。
             view.setDotMetrics(dp(2.5f), dp(7f));
@@ -2423,19 +2398,24 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 修饰键的触摸处理：上滑切换"持续长按"，其余算点击。
+     * 一个键上挂两层的触摸处理：点一下走 {@code tap}，往上滑走 {@code swipeUp}。
+     *
+     * 底部那三个修饰键（点=点亮、上滑=持续长按）和光标面板的「撤回」（点=撤回、
+     * 上滑=取消撤回）用的都是它 —— 都是"同一个键，两个方向两件事"。
      *
      * 不能只挂个 OnClickListener 再补一个 OnTouchListener —— 后者返回 false 的话
      * 后续的 MOVE / UP 根本收不到，认不出上滑；返回 true 又会把点击吃掉。
      * 所以这一段整个接管：DOWN 记位置，MOVE 看有没有往上走，UP 决定是哪种。
      */
-    private final class ModifierTouch implements View.OnTouchListener {
-        private final int which;
+    private final class SwipeUpTouch implements View.OnTouchListener {
+        private final Runnable tap;
+        private final Runnable swipeUp;
         private float downY;
         private boolean swiped;
 
-        ModifierTouch(int which) {
-            this.which = which;
+        SwipeUpTouch(Runnable tap, Runnable swipeUp) {
+            this.tap = tap;
+            this.swipeUp = swipeUp;
         }
 
         @Override
@@ -2446,15 +2426,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     swiped = false;
                     return true;
                 case MotionEvent.ACTION_MOVE:
-                    if (downY - event.getY() > modifierSwipeSlop) {
+                    if (downY - event.getY() > swipeUpSlop) {
                         swiped = true;
                     }
                     return true;
                 case MotionEvent.ACTION_UP:
                     if (swiped) {
-                        toggleModifierLock(which);
+                        swipeUp.run();
                     } else {
-                        toggleModifier(which);
+                        tap.run();
                     }
                     return true;
                 default:
@@ -2943,6 +2923,36 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (ic != null) {
             ic.performContextMenuAction(action);
         }
+    }
+
+    /**
+     * 撤回（撤销上一步编辑）。
+     *
+     * 先走编辑器自己的"撤销"那一条（{@code android.R.id.undo}，也就是长按输入框
+     * 时上下文菜单里的「撤销」）—— 那是编辑器自己记的编辑历史，最准。编辑器不认
+     * 这个动作的时候（返回 false）退回最通用的 Ctrl+Z：输入法没有文本历史，能做的
+     * 只有把用户按的这个键翻译成编辑器认识的那种按法。
+     */
+    private void undo() {
+        if (!performContextMenuAction(android.R.id.undo)) {
+            sendKeyWithMeta(KeyEvent.KEYCODE_Z,
+                    KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+        }
+    }
+
+    /** 取消撤回（重做）：同样是先问编辑器，再退回 Ctrl+Shift+Z。 */
+    private void redo() {
+        if (!performContextMenuAction(android.R.id.redo)) {
+            sendKeyWithMeta(KeyEvent.KEYCODE_Z, KeyEvent.META_CTRL_ON
+                    | KeyEvent.META_CTRL_LEFT_ON
+                    | KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON);
+        }
+    }
+
+    /** 让编辑器执行一个上下文菜单动作；返回它到底认不认这一条。 */
+    private boolean performContextMenuAction(int action) {
+        InputConnection ic = getCurrentInputConnection();
+        return ic != null && ic.performContextMenuAction(action);
     }
 
     /**
@@ -3497,6 +3507,51 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
     }
 
+    /**
+     * 相当于在键盘区面板的某个键上**点一下**，走真实触摸（不是 performClick）。
+     *
+     * 面板里有的键（「撤回」）把整段触摸自己接管了 —— 那种键没有 OnClickListener，
+     * {@code performClick()} 什么都不会发生，只能这么点。
+     */
+    void tapInKeyboardAreaForTest(String label) {
+        if (keyboardArea == null) {
+            return;
+        }
+        View found = findTextIn(keyboardArea, label);
+        if (found == null) {
+            return;
+        }
+        long t = SystemClock.uptimeMillis();
+        float x = found.getWidth() / 2f;
+        float y = found.getHeight() / 2f;
+        found.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        found.dispatchTouchEvent(MotionEvent.obtain(t, t + 20, MotionEvent.ACTION_UP, x, y, 0));
+    }
+
+    /**
+     * 相当于在键盘区面板的某个键上**往上滑**（按文字找）。
+     *
+     * 面板里的键是普通 TextView，只挂 OnClickListener 的话量不出上滑 —— 这条测试
+     * 走的就是 {@link SwipeUpTouch} 那条整段接管的触摸路径，和修饰键那条一样。
+     */
+    void swipeUpInKeyboardAreaForTest(String label) {
+        if (keyboardArea == null) {
+            return;
+        }
+        View found = findTextIn(keyboardArea, label);
+        if (found == null) {
+            return;
+        }
+        long t = SystemClock.uptimeMillis();
+        float x = found.getWidth() / 2f;
+        float y = found.getHeight() / 2f;
+        found.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        found.dispatchTouchEvent(MotionEvent.obtain(t, t + 10, MotionEvent.ACTION_MOVE,
+                x, y - swipeUpSlop - 1, 0));
+        found.dispatchTouchEvent(MotionEvent.obtain(t, t + 20, MotionEvent.ACTION_UP,
+                x, y - swipeUpSlop - 1, 0));
+    }
+
     /** 键盘区里所有按键的文字，测试用来确认面板内容。 */
     List<String> keyboardAreaLabelsForTest() {
         java.util.List<String> out = new java.util.ArrayList<>();
@@ -3698,9 +3753,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             child.dispatchTouchEvent(MotionEvent.obtain(
                     t, t, MotionEvent.ACTION_DOWN, x, y, 0));
             child.dispatchTouchEvent(MotionEvent.obtain(
-                    t, t + 10, MotionEvent.ACTION_MOVE, x, y - modifierSwipeSlop - 1, 0));
+                    t, t + 10, MotionEvent.ACTION_MOVE, x, y - swipeUpSlop - 1, 0));
             child.dispatchTouchEvent(MotionEvent.obtain(
-                    t, t + 20, MotionEvent.ACTION_UP, x, y - modifierSwipeSlop - 1, 0));
+                    t, t + 20, MotionEvent.ACTION_UP, x, y - swipeUpSlop - 1, 0));
             return;
         }
     }

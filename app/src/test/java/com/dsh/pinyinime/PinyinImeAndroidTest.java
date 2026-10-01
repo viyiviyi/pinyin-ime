@@ -2597,7 +2597,7 @@ public class PinyinImeAndroidTest {
         // 左边一组编辑键、中间是方向键九宫格（四角各一个键盘顶掉之后的编辑键）、
         // 右边一组剪贴操作（最后那个是「替换」，粘贴搬到顶栏去了）
         for (String expected : new String[]{"Home", "End", "Del", "选择",
-                "Tab", "↑", "删除", "←", "↓", "→", "空格", "回车",
+                "Tab", "↑", "撤回", "←", "↓", "→", "空格", "回车",
                 "全选", "剪切", "复制", "替换"}) {
             assertTrue("光标面板里该有「" + expected + "」，实际：" + labels,
                     labels.contains(expected));
@@ -2645,14 +2645,14 @@ public class PinyinImeAndroidTest {
                 Math.abs(upWidth - downWidth) <= 1);
 
         // 四个角上的编辑键和方向键同处一个九宫格，格子就该一样大 ——
-        // 它们的作用是"键盘被这一页顶掉之后还能空格 / 删除 / 回车 / Tab"，
+        // 它们的作用是"键盘被这一页顶掉之后还能空格 / 撤回 / 回车 / Tab"，
         // 摆小了就等于这几个键点不准。
         //
         // 容差 1dp：一排三格的宽度是 LinearLayout 按权重分整数像素算出来的，
         // 余数必然落在后面那一两格上（量出来 53 / 54 / 54）。1dp 是整数分配的余数，
         // 不是"某几个格子被摆窄了"—— 那一次踩的坑是 59 对 54，差在有没有算外边距。
         int arrowHeight = sizes.get("↑")[1];
-        for (String corner : new String[]{"Tab", "删除", "空格", "回车"}) {
+        for (String corner : new String[]{"Tab", "撤回", "空格", "回车"}) {
             int[] size = sizes.get(corner);
             assertNotNull("四个角该有「" + corner + "」，实际：" + sizes.keySet(), size);
             assertTrue("四角的「" + corner + "」该和方向键一样高，实际 " + size[1]
@@ -2709,11 +2709,14 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 四个角：左上 Tab、右上删除、左下空格、右下回车。
+     * 四个角：左上 Tab、右上撤回、左下空格、右下回车。
      *
-     * 这四个键不是随手挑的：光标面板是**整块顶掉键盘**的一页，键盘一没，空格、删除、
-     * 回车就全按不到了，Tab 也只剩上面工具排上那一小格。它们摆进九宫格空出来的四个角，
+     * 这四个键不是随手挑的：光标面板是**整块顶掉键盘**的一页，键盘一没，空格、回车
+     * 就全按不到了，Tab 也只剩上面工具排上那一小格。它们摆进九宫格空出来的四个角，
      * 既补上键盘的缺，又不跟方向键抢正中间那一行。
+     *
+     * 右上角原来是「删除」，现在换成「撤回」：删字键盘上那个退格键就能做，而撤回
+     * 没有别处可去。
      */
     @Test
     public void 光标面板的四个角摆着键盘顶掉之后的四个键() throws Exception {
@@ -2722,14 +2725,14 @@ public class PinyinImeAndroidTest {
         layoutKeyboardArea(service);
 
         java.util.Map<String, int[]> bounds = service.keyboardAreaBoundsForTest();
-        for (String corner : new String[]{"Tab", "删除", "空格", "回车"}) {
+        for (String corner : new String[]{"Tab", "撤回", "空格", "回车"}) {
             assertNotNull("四个角该有「" + corner + "」，实际：" + bounds.keySet(), bounds.get(corner));
         }
 
         int upY = centerY(bounds.get("↑"));
         int downY = centerY(bounds.get("↓"));
         // 上排两角和 ↑ 同一排，下排两角在 ↓ 下面那一排
-        for (String top : new String[]{"Tab", "删除"}) {
+        for (String top : new String[]{"Tab", "撤回"}) {
             assertEquals("「" + top + "」该和 ↑ 同一排", upY, centerY(bounds.get(top)));
         }
         for (String bottom : new String[]{"空格", "回车"}) {
@@ -2739,35 +2742,85 @@ public class PinyinImeAndroidTest {
         }
         // 左角在中间那一列的左边，右角在右边
         assertTrue("Tab 该在 ↑ 左边", centerX(bounds.get("Tab")) < centerX(bounds.get("↑")));
-        assertTrue("删除该在 ↑ 右边", centerX(bounds.get("删除")) > centerX(bounds.get("↑")));
+        assertTrue("撤回该在 ↑ 右边", centerX(bounds.get("撤回")) > centerX(bounds.get("↑")));
         assertTrue("空格该在 ↓ 左边", centerX(bounds.get("空格")) < centerX(bounds.get("↓")));
         assertTrue("回车该在 ↓ 右边", centerX(bounds.get("回车")) > centerX(bounds.get("↓")));
     }
 
     /**
-     * 四个角的删除键删的是**拼音串**，不是输入框里已经上屏的字。
+     * 撤回键：点一下让编辑器撤销，**上滑取消撤回**（重做）。
      *
-     * 这一下必须走输入法自己的退格。正在拼拼音的时候，退格该退掉刚敲的那个字母；
-     * 图省事发一个 KEYCODE_DEL 给编辑器的话，删掉的是输入框里上屏的字，拼音串一个字
-     * 不少 —— 用户看到的是"按了删除，拼音没动，前面那句话却少了个字"。
+     * 两条路都先问编辑器自己（{@code android.R.id.undo / redo}）—— 输入法手里没有
+     * 文本历史，能做的只是把用户按的这个键翻译成编辑器认识的那个动作。
      */
     @Test
-    public void 光标面板四角的删除键退的是拼音串() throws Exception {
+    public void 撤回键点一下撤销_上滑重做() throws Exception {
         PinyinInputMethod service = startService();
-        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
-        for (char c : "nihao".toCharArray()) {
-            service.onLetter(c);
-        }
-        assertEquals("先敲出一串拼音", "nihao", service.composingForTest());
-
-        // 有拼音的时候工具排让给候选了（GONE），按钮对象还在，直接点它
+        final List<Integer> actions = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean performContextMenuAction(int id) {
+                actions.add(id);
+                return true;
+            }
+        });
         service.clickToolForTest("光标");
-        assertEquals("cursor", service.activePanelForTest());
 
-        service.clickInKeyboardAreaForTest("删除");
+        service.tapInKeyboardAreaForTest("撤回");
+        assertEquals("点一下该是撤销，实际：" + actions,
+                java.util.Arrays.asList(android.R.id.undo), actions);
 
-        assertEquals("这一下该退掉拼音串末尾那个字母", "niha", service.composingForTest());
+        actions.clear();
+        service.swipeUpInKeyboardAreaForTest("撤回");
+        assertEquals("上滑该是取消撤回（重做），实际：" + actions,
+                java.util.Arrays.asList(android.R.id.redo), actions);
     }
+
+    /**
+     * 编辑器不认"撤销"这条动作时，退回最通用的 Ctrl+Z（重做同理，Ctrl+Shift+Z）。
+     *
+     * 认不认得看 {@code performContextMenuAction} 的返回值 —— 它返回 false 就是这条路
+     * 走不通，再照着发一个键，至少别让用户按了没反应。
+     */
+    @Test
+    public void 编辑器不认撤销动作时退回Ctrl加Z() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<int[]> events = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean performContextMenuAction(int id) {
+                return false;
+            }
+
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                    events.add(new int[]{event.getKeyCode(), event.getMetaState()});
+                }
+                return true;
+            }
+        });
+        service.clickToolForTest("光标");
+
+        service.tapInKeyboardAreaForTest("撤回");
+        assertEquals("该退回发一个按键", 1, events.size());
+        assertEquals("该是 Z", android.view.KeyEvent.KEYCODE_Z, events.get(0)[0]);
+        assertTrue("该带着 Ctrl", (events.get(0)[1] & android.view.KeyEvent.META_CTRL_ON) != 0);
+        assertTrue("撤回不该带 Shift",
+                (events.get(0)[1] & android.view.KeyEvent.META_SHIFT_ON) == 0);
+
+        events.clear();
+        service.swipeUpInKeyboardAreaForTest("撤回");
+        assertEquals("重做也该退回发一个按键", 1, events.size());
+        assertEquals(android.view.KeyEvent.KEYCODE_Z, events.get(0)[0]);
+        assertTrue("重做该带 Ctrl", (events.get(0)[1] & android.view.KeyEvent.META_CTRL_ON) != 0);
+        assertTrue("重做该带 Shift",
+                (events.get(0)[1] & android.view.KeyEvent.META_SHIFT_ON) != 0);
+    }
+
+    // 四个角上原来那个「删除」键已经去掉了（删字键盘上的退格键就能做，而且按着
+    // 还能连删），所以"面板里的删除退的是拼音串"那一条跟着它一起没了。同一条口径
+    // 仍然被键盘上的退格钉着，见 长按退格会连续删除 / 退格那几条。
 
     /** 另外三个角：Tab 和回车发按键，空格在没拼音时就是一个空格。 */
     @Test
@@ -2870,18 +2923,24 @@ public class PinyinImeAndroidTest {
         assertEquals("粘完该回到键盘", "keyboard", service.activePanelForTest());
     }
 
-    /** 点「替换」：键盘回来（框里的字还得靠它打），查找框预填选中的那段。 */
+    /**
+     * 点「替换」：键盘回来（框里的字还得靠它打），两个框都是空的。
+     *
+     * **选中的内容不往查找框里填**：选区是"只在这块范围里改"，不是"要换掉的东西"。
+     * 要换掉哪几个字由用户自己在查找框里打。
+     */
     @Test
-    public void 点替换打开浮层并把选中的文字填进查找框() throws Exception {
+    public void 点替换打开浮层_选中的内容不填进查找框() throws Exception {
         PinyinInputMethod service = startService();
         openReplace(service, hostField("今天的天气", 2, 4));
 
         assertTrue("浮层该开着", service.replaceShownForTest());
         assertEquals("键盘区该换回键盘 —— 两个框里的字要靠它打进去",
                 "keyboard", service.activePanelForTest());
-        assertEquals("查找框该预填当前选中的那段", "的天", service.replaceBoxTextForTest(true));
+        assertEquals("查找框不该预填选中的那段", "", service.replaceBoxTextForTest(true));
         assertEquals("替换为框该是空的", "", service.replaceBoxTextForTest(false));
-        assertTrue("有选区时替换按钮该能点", service.replaceButtonEnabledForTest());
+        assertTrue("有选区时替换按钮该能点 —— 有选区才有可替换的范围",
+                service.replaceButtonEnabledForTest());
         assertEquals("默认往上面那个框里打字", 1, service.replaceTargetForTest());
     }
 
@@ -2891,7 +2950,7 @@ public class PinyinImeAndroidTest {
         PinyinInputMethod service = startService();
         android.widget.EditText field = openReplace(service, hostField("今天的天气", 2, 2));
 
-        assertEquals("没选区时查找框该是空的", "", service.replaceBoxTextForTest(true));
+        assertEquals("两个框都该是空的", "", service.replaceBoxTextForTest(true));
         assertFalse("没选中内容就不让点", service.replaceButtonEnabledForTest());
 
         service.clickReplaceButtonForTest();
@@ -2920,7 +2979,7 @@ public class PinyinImeAndroidTest {
         service.selectCandidateForTest(index);
 
         assertEquals("候选该上屏到框里", "昨天", service.replaceBoxTextForTest(false));
-        assertEquals("上面的框不该被动", "今天", service.replaceBoxTextForTest(true));
+        assertEquals("上面的框不该被动", "", service.replaceBoxTextForTest(true));
         assertEquals("一个字都不该进宿主应用", "今天的天气", field.getText().toString());
         assertTrue("拼音串该清干净", service.composingForTest().isEmpty());
     }
@@ -2932,7 +2991,16 @@ public class PinyinImeAndroidTest {
         android.widget.EditText field = hostField("今天的天气", 0, 2);
         openReplace(service, field);
 
-        service.onBackspace();   // 查找框现在是「今天」
+        // 先往上面那个框里打两个字（两个框一开始都是空的）
+        for (char c : "jintian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("今天");
+        assertTrue("候选里该有「今天」", index >= 0);
+        service.selectCandidateForTest(index);
+        assertEquals("框里该是「今天」", "今天", service.replaceBoxTextForTest(true));
+
+        service.onBackspace();
         assertEquals("该删掉框里末尾那个字", "今", service.replaceBoxTextForTest(true));
         assertEquals("输入框一个字都不该少", "今天的天气", field.getText().toString());
     }
@@ -2963,69 +3031,77 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 替换真的动手：光标前后读得到的文本里，所有匹配都换掉。
+     * 替换**只在选中的那一段里**做，别的地方一个字都不动。
      *
-     * 「今天」在整段里出现了三次，开头两字就是选中的那个。全都换掉之后，文本该是
-     * 三处都换过的样子。光标落在"这一段开头"（有选区时输入连接的锚点就是选区起点，
-     * 位置 0）。
+     * 选中一块是用户划出来的边界 —— "只在这里面改"。整段文本里同样几个字在选区
+     * 之外还有两处，它们必须原样留着：输入法看不见用户脑子里那个范围，只能由选区
+     * 告诉他。这也是这条功能一开始做错的地方（那时是"全文替换"）。
      */
     @Test
-    public void 替换把匹配到的地方全换掉() throws Exception {
+    public void 替换只在选中的那一段里做() throws Exception {
         PinyinInputMethod service = startService();
         EditText field = openReplace(
                 service, hostField("今天的天气很好，今天不热，明天比今天凉", 0, 2));
 
-        assertEquals("查找框该预填选中的「今天」", "今天", service.replaceBoxTextForTest(true));
-        // 把「替换为」打成「昨天」
+        assertEquals("查找框不该预填选区里的字", "", service.replaceBoxTextForTest(true));
+
+        // 查找框里打「今天」
+        for (char c : "jintian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int findIndex = service.currentCandidatesForTest().indexOf("今天");
+        assertTrue("候选里该有「今天」，实际：" + service.currentCandidatesForTest(),
+                findIndex >= 0);
+        service.selectCandidateForTest(findIndex);
+        assertEquals("查找框里该是「今天」", "今天", service.replaceBoxTextForTest(true));
+
+        // 替换为框里打「昨天」
         service.clickReplaceBoxForTest(false);
         for (char c : "zuotian".toCharArray()) {
             service.onLetter(c);
         }
-        int index = service.currentCandidatesForTest().indexOf("昨天");
-        assertTrue("候选里该有「昨天」，实际：" + service.currentCandidatesForTest(), index >= 0);
-        service.selectCandidateForTest(index);
+        int withIndex = service.currentCandidatesForTest().indexOf("昨天");
+        assertTrue("候选里该有「昨天」，实际：" + service.currentCandidatesForTest(),
+                withIndex >= 0);
+        service.selectCandidateForTest(withIndex);
         assertEquals("替换为框里该是「昨天」", "昨天", service.replaceBoxTextForTest(false));
 
         service.clickReplaceButtonForTest();
 
-        // 选中的那一处也在替换范围里
-        assertEquals("匹配到的三处该全换掉",
-                "昨天的天气很好，昨天不热，明天比昨天凉", field.getText().toString());
-        assertEquals("光标该落回这一段开头", 0, field.getSelectionStart());
+        assertEquals("只有选中的那一处该变，选区之外的两处「今天」原样留着",
+                "昨天的天气很好，今天不热，明天比今天凉", field.getText().toString());
+        assertEquals("替换完光标该落在换完的那一段后面", 2, field.getSelectionStart());
     }
 
     /**
-     * 替换文本比被替换的长时，光标要跟着往前推。
+     * 选区里根本没有要查找的那几个字：一个字都不动。
      *
-     * 判据是"光标前面那一处换掉之后长度变了多少，光标就往哪儿挪多少"。不推的话，
-     * 用户替换一次，接着打字就打到最后去了。
-     *
-     * 文本里三处「一」（一个一的一个），光标（选区）落在**第二个**「一」上，
-     * 所以它前面只有一处要被换掉；「一」换成长度 2 的「爸爸」，光标就该往前挪一格。
+     * 查找的内容在选区外面有（"明天"），但选区里没有 —— 那就什么都不该发生。
      */
     @Test
-    public void 替换变长时光标跟着往前推() throws Exception {
+    public void 选区里没有要查找的内容就什么都不动() throws Exception {
         PinyinInputMethod service = startService();
-        EditText field = openReplace(
-                service, hostField("一个一的一个", 2, 3));
+        EditText field = openReplace(service, hostField("今天的天气，明天放假", 0, 2));
 
-        assertEquals("查找框该预填选中的「一」", "一", service.replaceBoxTextForTest(true));
-
-        service.clickReplaceBoxForTest(false);
-        for (char c : "baba".toCharArray()) {
+        // 查找框里打「明天」
+        for (char c : "mingtian".toCharArray()) {
             service.onLetter(c);
         }
-        int index = service.currentCandidatesForTest().indexOf("爸爸");
-        assertTrue("候选里该有「爸爸」，实际：" + service.currentCandidatesForTest(), index >= 0);
+        int index = service.currentCandidatesForTest().indexOf("明天");
+        assertTrue("候选里该有「明天」，实际：" + service.currentCandidatesForTest(), index >= 0);
         service.selectCandidateForTest(index);
-        assertEquals("替换为框里该是「爸爸」", "爸爸", service.replaceBoxTextForTest(false));
+        service.clickReplaceBoxForTest(false);
+        for (char c : "zuotian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int withIndex = service.currentCandidatesForTest().indexOf("昨天");
+        assertTrue("候选里该有「昨天」", withIndex >= 0);
+        service.selectCandidateForTest(withIndex);
 
         service.clickReplaceButtonForTest();
 
-        assertEquals("三处「一」都该换成长度 2 的「爸爸」",
-                "爸爸个爸爸的爸爸个", field.getText().toString());
-        assertEquals("光标前面那一处变长了一格，光标就该往前挪一格",
-                3, field.getSelectionStart());
+        assertEquals("选区里没有「明天」，整段文本一个字都不该变",
+                "今天的天气，明天放假", field.getText().toString());
     }
 
     /** 窗口被藏起来的时候浮层要跟着收掉。 */
