@@ -10,10 +10,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -72,6 +74,30 @@ public final class PinyinDict {
     /** 单字 → 它最常用的那个读音。造新词条时要靠它把汉字翻译回规范拼音。 */
     private final Map<String, String> charPinyin = new HashMap<>();
     private final Map<String, Integer> charPinyinFreq = new HashMap<>();
+    /** 音节 → 该音节的单字（按字频降序）。字格解码靠它取"这个位置能填哪些字"。 */
+    private final Map<String, List<Entry>> singleBySyllable = new HashMap<>();
+    /**
+     * 拼音前缀 → 该前缀下所有音节的单字。
+     *
+     * 打半截拼音时靠它：`zho` 还没拼完，但 `zho` 只可能是 zhong / zhou 这几个
+     * 音节的头，这些音节底下的字用户现在就该能看到；只打了声母 `z` 同理 ——
+     * 那正是首字母输入要用的。
+     */
+    private final Map<String, List<Entry>> singleByPrefix = new HashMap<>();
+    /**
+     * 拼音段 → **以它为前缀的更长音节**的字。
+     *
+     * 用户少打一个字母时用：`yinhan` 里的 `han` 打全了是 han 音节，但用户想的
+     * 是 `hang`（「银行」的行）。前缀表是"本音节 + 更长音节"的合集，这里把
+     * 本音节那部分减掉，剩下的就是"少打了尾巴"能救回来的那些字。
+     */
+    private final Map<String, List<Entry>> singleByLonger = new HashMap<>();
+    /**
+     * 词（汉字串）→ 词库里最高的那个词频。成词加成要用它。
+     *
+     * 只收多字词：单个字的"成词"加成没有意义，那件事字频那一项已经在管了。
+     */
+    private final Map<String, Integer> wordFreq = new HashMap<>();
 
     private PinyinDict(List<Entry> entries) {
         this.entries = Collections.unmodifiableList(entries);
@@ -96,6 +122,69 @@ public final class PinyinDict {
             list.sort(BY_FREQ_DESC);
         }
         prefixIndex.putAll(byPinyin);
+        for (Entry entry : entries) {
+            if (entry.word.length() < 2) {
+                continue;
+            }
+            Integer old = wordFreq.get(entry.word);
+            if (old == null || entry.freq > old) {
+                wordFreq.put(entry.word, entry.freq);
+            }
+        }
+        buildCharacterIndex();
+    }
+
+    /**
+     * 建"拼音 → 单字"的两级索引，给字格解码用。
+     *
+     * 去重是按**字**去的，不是按条目：多音字在同一个前缀下会出现好几次
+     * （「行」既能读 xing 又能读 hang，在声母 `x` 和 `h` 下各有一次，
+     * 但都在前缀 `x`… 之外没有重叠），同一个字只留词频最高的那条。
+     */
+    private void buildCharacterIndex() {
+        Map<String, Map<String, Entry>> bySyllable = new LinkedHashMap<>();
+        Map<String, Map<String, Entry>> byPrefix = new LinkedHashMap<>();
+        for (Entry entry : entries) {
+            if (entry.word.length() != 1) {
+                continue;
+            }
+            String syllable = entry.pinyin;
+            bySyllable.computeIfAbsent(syllable, k -> new LinkedHashMap<>())
+                    .merge(entry.word, entry, (a, b) -> a.freq >= b.freq ? a : b);
+            for (int i = 1; i <= syllable.length(); i++) {
+                byPrefix.computeIfAbsent(syllable.substring(0, i), k -> new LinkedHashMap<>())
+                        .merge(entry.word, entry, (a, b) -> a.freq >= b.freq ? a : b);
+            }
+        }
+        for (Map.Entry<String, Map<String, Entry>> group : bySyllable.entrySet()) {
+            singleBySyllable.put(group.getKey(), sorted(group.getValue()));
+        }
+        for (Map.Entry<String, Map<String, Entry>> group : byPrefix.entrySet()) {
+            List<Entry> all = sorted(group.getValue());
+            singleByPrefix.put(group.getKey(), all);
+            List<Entry> exact = singleBySyllable.get(group.getKey());
+            if (exact == null) {
+                singleByLonger.put(group.getKey(), all);
+                continue;
+            }
+            Set<String> seen = new HashSet<>(exact.size() * 2);
+            for (Entry entry : exact) {
+                seen.add(entry.word);
+            }
+            List<Entry> longer = new ArrayList<>();
+            for (Entry entry : all) {
+                if (!seen.contains(entry.word)) {
+                    longer.add(entry);
+                }
+            }
+            singleByLonger.put(group.getKey(), Collections.unmodifiableList(longer));
+        }
+    }
+
+    private static List<Entry> sorted(Map<String, Entry> group) {
+        List<Entry> list = new ArrayList<>(group.values());
+        list.sort(BY_FREQ_DESC);
+        return Collections.unmodifiableList(list);
     }
 
     /** 取拼音串的首字母缩写："ni'hao" → "nh"。 */
@@ -230,6 +319,62 @@ public final class PinyinDict {
     public List<Entry> initials(String initials) {
         List<Entry> list = byInitials.get(initials);
         return list == null ? Collections.emptyList() : list;
+    }
+
+    /**
+     * 字格：这一段输入能填哪些**单字**，按字频降序。
+     *
+     * 这是解码器的取字来源，也是"不完整拼音也能打"落地的地方 ——
+     * `zhong` 给出 zhong 底下那几十个字，`zho` 给出 zhong/zhou 底下全部的字，
+     * 只打了声母 `z` 就把 z 和 zh 开头的音节底下所有的字都交出去。位置越模糊，
+     * 集合越大，最后由模型按上文挑。
+     *
+     * 段是完整音节时只查音节表，不再往前缀表里找 —— 前缀表是它的超集，
+     * 混进来只会让"打全了"和"没打全"看起来一样。
+     */
+    public List<Entry> charactersFor(String segment) {
+        if (segment == null || segment.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Entry> exact = singleBySyllable.get(segment);
+        if (exact != null) {
+            return exact;
+        }
+        List<Entry> prefix = singleByPrefix.get(segment);
+        return prefix == null ? Collections.emptyList() : prefix;
+    }
+
+    /** 这一段输入是不是一个完整音节（`zhong` 是，`zho` 和 `z` 不是）。 */
+    public boolean isFullSyllable(String segment) {
+        return segment != null && singleBySyllable.containsKey(segment);
+    }
+
+    /**
+     * 少打一个字母时，这一段可能是哪个更长音节的头。
+     *
+     * 只返回"本音节之外"的那些字：段本身就是完整音节时，本音节的字已经由
+     * {@link #charactersFor} 给过一遍了，再混进来只会让"打全了"和"少打了"
+     * 看起来一样。
+     */
+    public List<Entry> charactersForLongerSyllable(String segment) {
+        if (segment == null || segment.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Entry> longer = singleByLonger.get(segment);
+        return longer == null ? Collections.emptyList() : longer;
+    }
+
+    /** 索引里一共有多少个不同的音节，给诊断用。 */
+    public int syllableCount() {
+        return singleBySyllable.size();
+    }
+
+    /**
+     * 这个词在词库里的词频；不在词库里返回 null（注意不是 0 —— "不在"和
+     * "在但没见过"是两件事，成词加成只认前者）。
+     */
+    public Integer wordFreq(String word) {
+        return word == null || word.length() < 2 ? null : wordFreq.get(word);
     }
 
     /**

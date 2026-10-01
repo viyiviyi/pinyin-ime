@@ -20,6 +20,13 @@ diag.txt
 # 法律语料版本的模型，其余是各次实验的日志，都能重新生成。
 tools/dict/.probe/
 
+# 构建期语料（维基 / Tatoeba / 英文词表，两百多 MB）。这些东西 fetch_data.py
+# 随时能重新拉一份，按许可要求也不进 APK，没有任何理由入库。
+tools/dict/data/
+
+# 历次排查问题时留下的探针源码、class 和日志，属于临时诊断输出。
+build-tmp/
+
 # 编辑器与操作系统
 .idea/
 *.iml

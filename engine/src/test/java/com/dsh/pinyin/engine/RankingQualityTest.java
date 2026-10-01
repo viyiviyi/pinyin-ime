@@ -15,35 +15,43 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 
 /**
- * 候选排序质量的客观评估。
+ * 解码质量的客观评估。
  *
- * 「优化候选顺序」是这整个东西的核心目标，但光靠手指头试是试不出所以然的 ——
- * 得有个数字。办法是拿真实语料当标准答案：给定前一个词，下一个词是什么是确定的，
- * 把下一个词的拼音敲进去，看输入法能不能把它排在候选前面。
+ * 这一版测的东西和上一版不一样了。上一版模型是"给已经匹配到的同音词重排顺序"，
+ * 所以评估的是"正确那个词排在同音候选的第几位"。这一版模型是**逐位选字**：
+ * 给定一串拼音，它把整句解出来。真正要回答的问题于是变成 ——
  *
- * 分三种情形跑，差别就是各路信号各自的贡献：
- *   1. 纯词频 —— 没有模型、也没有上下文，就是词典里那个出现次数
- *   2. 词频 + 模型先验 —— 模型出厂时就带的"哪些词更常见"的判断
- *   3. 词频 + 模型 + 上下文 —— 真实使用时的样子，模型知道上一个词是什么
+ *   把一句真话的拼音敲进去，输入法第一行摆出来的是不是那句话？
  *
- * 这个类不做断言式验收（那种断言太脆），它把结果写成报告，用来看趋势和回归。
+ * 所以主指标是**整句命中率**：从语料里取真实句子，用词库把每个字翻译回规范
+ * 拼音（多音字按最常用的读音，这一点下面有说明），敲进去，看解码结果。
+ *
+ * 这么做有两个已知的乐观偏差，都写在这儿，免得把报告里的数字当真：
+ *   · 多音字按单字最常用读音翻译。真实用户打的是他**想说的那句话**的读音，
+ *     而「银行」的「行」会被译成 xing —— 这类样本天然打不出来，不是解码器的错。
+ *   · 语料是维基和 Tatoeba，句子偏长、书面语多，口语短句的代表性不足。
+ *
+ * 它不做断言式验收（那种断言太脆），主要产出报告用来看趋势和回归。
  */
 public class RankingQualityTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
     private static final String MODEL = "../app/src/main/assets/pinyin.model";
-    private static final String CORPUS = "../../bounded-memory-lm/data/corpus/law.txt";
+    private static final String CORPUS = "../../tools/dict/data/corpus-mixed.txt";
 
-    /** 最多读多少字符的语料，够统计就行。 */
-    private static final int CORPUS_CHARS = 1_500_000;
-    /** 最多评估多少个词对。 */
-    private static final int MAX_SAMPLES = 3000;
+    /** 最多读多少行语料。 */
+    private static final int CORPUS_LINES = 20000;
+    /** 最多评估多少句。每句都要跑一次完整解码，5M 模型下单句 10ms 上下。 */
+    private static final int MAX_SAMPLES = 600;
+    /** 只评估这个长度区间的句子：太短的测不出长句能力，太长的解码慢且噪声大。 */
+    private static final int MIN_CHARS = 4;
+    private static final int MAX_CHARS = 12;
+    /** 候选里找多少个位置。 */
+    private static final int CANDIDATES = 120;
 
     /** 一组评估结果。 */
     private static final class Report {
@@ -54,6 +62,7 @@ public class RankingQualityTest {
         int top10;
         int notInCandidates;
         double averageRank;
+        final List<String> misses = new ArrayList<>();
 
         double percent(int hit) {
             return total == 0 ? 0 : 100.0 * hit / total;
@@ -69,33 +78,12 @@ public class RankingQualityTest {
         return -1;
     }
 
-    /** 用词表做前向最大匹配分词。语料没有标注，切个大概就够评估用了。 */
-    private static List<String> segment(String run, Set<String> vocabulary) {
-        List<String> out = new ArrayList<>();
-        int i = 0;
-        while (i < run.length()) {
-            String hit = null;
-            for (int size = Math.min(4, run.length() - i); size >= 2; size--) {
-                String piece = run.substring(i, i + size);
-                if (vocabulary.contains(piece)) {
-                    hit = piece;
-                    break;
-                }
-            }
-            if (hit == null) {
-                hit = run.substring(i, i + 1);
-            }
-            out.add(hit);
-            i += hit.length();
-        }
-        return out;
-    }
-
     @Test
-    public void 评估下一个词的候选排名() throws IOException {
+    public void 整句解码质量() throws IOException {
         Assume.assumeTrue("词库还没生成，跳过", new File(DICT).exists());
         Assume.assumeTrue("模型还没生成，跳过", new File(MODEL).exists());
-        Assume.assumeTrue("没有语料，跳过", new File(CORPUS).exists());
+        Assume.assumeTrue("没有语料，跳过（先跑 tools/dict/build_corpus.py）",
+                new File(CORPUS).exists());
 
         ImeEngine engine;
         try (FileInputStream dictIn = new FileInputStream(DICT);
@@ -103,139 +91,105 @@ public class RankingQualityTest {
             engine = ImeEngine.create(dictIn, modelIn, false);
         }
 
-        Set<String> known = new HashSet<>();
-        for (PinyinDict.Entry entry : engine.dict().entries()) {
-            known.add(entry.word);
-        }
-        List<String> corpusWords = readCorpusWords(known);
+        List<String> sentences = readSentences();
+        Assume.assumeTrue("语料里没有可用句子，跳过", !sentences.isEmpty());
 
-        engine.setModelWeight(0f);
-        Report plain = evaluate(engine, corpusWords, false);
+        // 主指标：整句解码。上下文留空 —— 评估的是"单独打这一句"的能力，
+        // 带上文会把前一句的答案漏给模型，数字会虚高。
+        Report full = evaluate(engine, sentences, false);
 
-        // 扫一遍模型权重。模型贡献归一化到候选集合内之后幅度小了一个量级，
-        // 原来的 0.8 未必还是合适的值，得重新称一称。
-        float[] weights = {0.5f, 1f, 2f, 4f};
-        Report[] noContext = new Report[weights.length];
-        Report[] withContext = new Report[weights.length];
-        for (int i = 0; i < weights.length; i++) {
-            engine.setModelWeight(weights[i]);
-            noContext[i] = evaluate(engine, corpusWords, false);
-            withContext[i] = evaluate(engine, corpusWords, true);
-        }
-        engine.setModelWeight(ImeEngine.DEFAULT_MODEL_WEIGHT);
+        // 对照：喂上真实的上文。这个数字比主指标高是正常的（模型确实看得见上文），
+        // 两个一起看才知道"上下文到底帮了多少"。
+        Report withContext = evaluate(engine, sentences, true);
 
         StringBuilder report = new StringBuilder();
-        report.append("候选排序质量\n");
+        report.append("整句解码质量\n");
         report.append("============\n\n");
-        report.append("拿真实语料的词序列当标准答案：给定上一个词，把下一个词的拼音敲进去，\n");
-        report.append("看正确那个词排在候选的第几位。语料：").append(CORPUS).append("\n\n");
-        report.append(describe("纯词频（模型权重 0，也不喂上下文）", plain));
+        report.append("语料：").append(CORPUS).append('\n');
+        report.append("做法：取语料里的真实句子，逐字翻译成规范拼音后敲进去，看真句子排第几。\n");
+        report.append("注意多音字按单字最常用读音翻译，这类样本本身就打不出来。\n\n");
+        report.append(describe("主指标：不给上文", full));
         report.append('\n');
-
-        report.append("模型权重扫描（模型分已归一化到候选集合内）\n");
-        report.append("  权重      无上下文 top1    有上下文 top1    有上下文 平均排名\n");
-        for (int i = 0; i < weights.length; i++) {
-            report.append(String.format(Locale.US, "  %-5.1f   %11.1f%%   %14.1f%%   %15.2f%n",
-                    weights[i],
-                    noContext[i].percent(noContext[i].top1),
-                    withContext[i].percent(withContext[i].top1),
-                    withContext[i].averageRank));
+        report.append(describe("对照：喂上真实的上文", withContext));
+        report.append('\n');
+        report.append("没解出来的前 20 句（输入 → 真句子 / 解码给出的第一名）\n");
+        for (int i = 0; i < full.misses.size() && i < 20; i++) {
+            report.append("  ").append(full.misses.get(i)).append('\n');
         }
-        report.append('\n');
-        report.append(describe("默认权重下的详情（有上下文）",
-                withContext[indexOf(weights, ImeEngine.DEFAULT_MODEL_WEIGHT)]));
 
-        Path out = Paths.get("build", "ranking-report.txt");
+        Path out = Paths.get("build", "decode-report.txt");
         Files.createDirectories(out.getParent());
         Files.write(out, report.toString().getBytes(StandardCharsets.UTF_8));
-        System.out.println("=== 排序评估报告见 engine/build/ranking-report.txt");
+        System.out.println("=== 整句解码评估报告见 engine/build/decode-report.txt");
 
-        assertTrue("评估样本太少，说明语料或词表有问题", plain.total > 100);
-        int best = indexOf(weights, ImeEngine.DEFAULT_MODEL_WEIGHT);
-        // 注意这里比的是**百分比**不是计数 —— top1 字段是命中个数，早先直接拿它
-        // 和 2.0 比，等于要求"命中数相差不超过 2 个"，那必然失败。
-        //
-        // 容差给 2 个百分点是有原因的：字级模型学的是"这个词从字看有多常见"，
-        // 而词库里已经有更准的真实词频，两者高度重叠但不完全一致，模型分会让
-        // 第 1 名命中率掉一个多百分点。这个代价换来的是"词库外的词也能排序"和
-        // "在线学习有完整的通道"，值得。详见 README 的"模型的边界"。
-        assertTrue("把模型加进来不该让无上下文的排序变差太多",
-                noContext[best].percent(noContext[best].top1)
-                        >= plain.percent(plain.top1) - 2.0);
+        // 只钉两件不会因为模型好坏而变的事：样本够不够、解码器有没有整个坏掉。
+        // 具体的命中率是模型质量的函数，写死一个数字只会在每次重训之后变红。
+        assertTrue("评估样本太少，说明语料或词表有问题", full.total > 100);
+        assertTrue("整句解码几乎全错，解码器多半坏了（第 1 名 "
+                        + String.format(Locale.US, "%.1f%%", full.percent(full.top1)) + "）",
+                full.percent(full.top1) > 1.0);
     }
 
-    /** 找某个值在数组里的下标；正好有就用它，没有就把最接近的权重拿来用。 */
-    private static int indexOf(float[] values, float target) {
-        int best = 0;
-        float bestDiff = Float.MAX_VALUE;
-        for (int i = 0; i < values.length; i++) {
-            float diff = Math.abs(values[i] - target);
-            if (diff < bestDiff) {
-                bestDiff = diff;
-                best = i;
-            }
-        }
-        return best;
-    }
-
-    /** 读语料并分词成一个个词。 */
-    private List<String> readCorpusWords(Set<String> known) throws IOException {
-        List<String> words = new ArrayList<>();
+    /** 读语料，挑出长度合适的纯中文句子。 */
+    private List<String> readSentences() throws IOException {
+        List<String> out = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 new FileInputStream(CORPUS), StandardCharsets.UTF_8))) {
-            char[] buffer = new char[65536];
-            StringBuilder text = new StringBuilder();
-            int read;
-            while (text.length() < CORPUS_CHARS && (read = reader.read(buffer)) > 0) {
-                text.append(buffer, 0, read);
-            }
-
-            StringBuilder run = new StringBuilder();
-            for (int i = 0; i < text.length(); i++) {
-                char c = text.charAt(i);
-                if (c >= '\u4e00' && c <= '\u9fff') {
-                    run.append(c);
-                } else {
-                    if (run.length() >= 2) {
-                        words.addAll(segment(run.toString(), known));
-                    }
-                    run.setLength(0);
+            String line;
+            int lines = 0;
+            while ((line = reader.readLine()) != null && lines++ < CORPUS_LINES) {
+                String trimmed = line.trim();
+                if (trimmed.length() < MIN_CHARS || trimmed.length() > MAX_CHARS) {
+                    continue;
+                }
+                if (!isAllHanzi(trimmed)) {
+                    // 中英混排的样本留到"中英混排"那条测试里去，这里只看纯中文，
+                    // 免得英文词的分摊把整句准确率搅浑
+                    continue;
+                }
+                out.add(trimmed);
+                if (out.size() >= MAX_SAMPLES * 3) {
+                    break;
                 }
             }
         }
-        return words;
+        return out;
     }
 
-    /**
-     * @param useContext 是否把上一个词喂给引擎
-     */
-    private Report evaluate(ImeEngine engine, List<String> words, boolean useContext) {
-        Report report = new Report();
-        Vocabulary vocab = engine.vocabulary();
-        double rankSum = 0;
-
-        // 相邻两个词都在模型词表里，模型才有用武之地 —— 评估的正是这部分
-        for (int i = 1; i < words.size() && report.total < MAX_SAMPLES; i++) {
-            String previous = words.get(i - 1);
-            String target = words.get(i);
-            if (!vocab.covers(previous) || !vocab.covers(target)) {
-                continue;
+    private static boolean isAllHanzi(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < '\u4e00' || c > '\u9fff') {
+                return false;
             }
+        }
+        return true;
+    }
+
+    private Report evaluate(ImeEngine engine, List<String> sentences, boolean useContext) {
+        Report report = new Report();
+        for (int i = 0; i < sentences.size() && report.total < MAX_SAMPLES; i++) {
+            String target = sentences.get(i);
             String pinyin = canonicalPinyin(engine.dict(), target);
             if (pinyin == null) {
                 continue;
             }
-            engine.setPreviousWord(useContext ? previous : null);
-            List<ImeEngine.Candidate> list = engine.candidates(pinyin, 300);
+            engine.setPreviousWord(useContext && i > 0 ? sentences.get(i - 1) : null);
+            List<ImeEngine.Candidate> list = engine.candidates(pinyin, CANDIDATES);
             int rank = rankOf(list, target);
             if (rank < 0) {
                 report.notInCandidates++;
+                if (!useContext && report.misses.size() < 40) {
+                    report.misses.add(pinyin + " → " + target
+                            + " / " + (list.isEmpty() ? "（没有候选）" : list.get(0).word));
+                }
                 continue;
             }
             report.total++;
-            rankSum += rank;
             if (rank == 0) {
                 report.top1++;
+            } else if (!useContext && report.misses.size() < 40) {
+                report.misses.add(pinyin + " → " + target + " / " + list.get(0).word);
             }
             if (rank < 3) {
                 report.top3++;
@@ -247,7 +201,6 @@ public class RankingQualityTest {
                 report.top10++;
             }
         }
-        report.averageRank = report.total == 0 ? 0 : rankSum / report.total;
         return report;
     }
 
@@ -256,15 +209,13 @@ public class RankingQualityTest {
             return title + "：没有样本\n";
         }
         return String.format(Locale.US,
-                "%s%n  样本 %d（另有 %d 个词的拼音压根不在候选里）%n"
-                        + "  第 1 名 %5.1f%%   前 3 %5.1f%%   前 5 %5.1f%%   前 10 %5.1f%%%n"
-                        + "  平均排名 %.2f%n",
+                "%s%n  样本 %d（另有 %d 句压根不在候选里）%n"
+                        + "  第 1 名 %5.1f%%   前 3 %5.1f%%   前 5 %5.1f%%   前 10 %5.1f%%%n",
                 title, r.total, r.notInCandidates,
-                r.percent(r.top1), r.percent(r.top3), r.percent(r.top5), r.percent(r.top10),
-                r.averageRank);
+                r.percent(r.top1), r.percent(r.top3), r.percent(r.top5), r.percent(r.top10));
     }
 
-    /** 把词翻译回规范拼音；有字查不到就返回 null。 */
+    /** 把句子翻译回规范拼音；有字查不到读音就返回 null。 */
     private static String canonicalPinyin(PinyinDict dict, String word) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < word.length(); i++) {

@@ -76,15 +76,15 @@ public class PinyinImeAndroidTest {
         try (InputStream in = app().getAssets().open("pinyin.dict")) {
             dict = PinyinDict.load(in);
         }
-        Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
+        Vocabulary vocab = Vocabulary.build(dict);
 
         try (InputStream in = app().getAssets().open("pinyin.model")) {
             NeuralRanker ranker = ModelSerializer.load(in, vocab);
-            assertEquals(ModelConfig.CHARS, ranker.charCount());
-            assertEquals("参数量应当是约 0.5M", 483376, ModelConfig.paramCount());
+            assertEquals(ModelConfig.CHARS, ranker.tokenCount());
+            assertEquals("参数量应当是约 5M", 4996544, ModelConfig.paramCount());
 
-            NeuralRanker.Context ctx = ranker.context(null, 0);
-            float first = ranker.score(ctx, vocab.charsOf("实施"));
+            NeuralRanker.Context ctx = ranker.context(null);
+            float first = ranker.score(ctx, vocab.idOf("实"));
             assertFalse("打分不该是 NaN", Float.isNaN(first));
             assertTrue("打分不该是无穷", Float.isFinite(first));
             assertTrue("训练过的权重不该全是 0", ranker.weightMagnitude() > 1.0);
@@ -97,17 +97,19 @@ public class PinyinImeAndroidTest {
         try (InputStream in = app().getAssets().open("pinyin.dict")) {
             dict = PinyinDict.load(in);
         }
-        Vocabulary correct = Vocabulary.build(dict, ModelConfig.CHARS);
+        Vocabulary correct = Vocabulary.build(dict);
         // 故意换一个和训练时不同的字表
         Vocabulary tampered = Vocabulary.of(new java.util.ArrayList<>(
-                correct.chars().subList(1, correct.chars().size())));
+                correct.tokens().subList(1, correct.tokens().size())));
 
         try (InputStream in = app().getAssets().open("pinyin.model")) {
             ModelSerializer.load(in, tampered);
             throw new AssertionError("词表对不上时应当拒绝加载");
         } catch (java.io.IOException expected) {
-            assertTrue("报错信息该说清楚是字表对不上：" + expected.getMessage(),
-                    expected.getMessage().contains("字表"));
+            // 措辞从"字表"改成了"token 表"：模型输出层现在有 7000 行，装的是
+            // 汉字 + 字母 + 数字 + 标点，叫字表已经不准了
+            assertTrue("报错信息该说清楚是表对不上：" + expected.getMessage(),
+                    expected.getMessage().contains("token 表对不上"));
         }
     }
 
@@ -321,6 +323,172 @@ public class PinyinImeAndroidTest {
         assertEquals("luoxygwqf 删掉第 3 个字母 o，该剩 luxygwqf",
                 "luxygwqf", service.composingForTest());
         assertEquals("lu|xygwqf", service.composingViewTextForTest());
+    }
+
+    /**
+     * 拼音浮动条要**浮**在候选栏上方，而且**不占输入法窗口的高度**。
+     *
+     * 这是返工过一次的地方。第一版把它做成根布局里的一行 —— 位置确实在候选栏
+     * 上面，但它占一行高度：一敲字母输入法窗口就长高，宿主应用被重新排版，用户
+     * 正在打字的那个输入框跟着上下跳一次，每打一个字母跳一次。现在它挂在弹层上，
+     * 窗口高度跟拼音有没有、有多长完全无关。
+     *
+     * 所以这里断言的重点是"它不在布局里"，位置在第几反而是次要的：只要还在
+     * 根布局里，不管排第几都会撑高窗口。
+     */
+    @Test
+    public void 拼音浮动条浮在候选栏上方且不占窗口高度() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue("引擎加载超时", waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        assertNull(service.loadErrorForTest());
+
+        View bar = service.composingBarForTest();
+        assertNotNull("拼音浮动条该建出来", bar);
+
+        // 这一条是整件事的关键：不在根布局里，就撑不高输入法窗口。
+        assertFalse("拼音条不该是根布局的子 View（否则会撑高窗口、让输入框跳）",
+                isDescendantOf(bar, (ViewGroup) service.rootViewForTest()));
+
+        // 也不在候选栏里面 —— 那样宽度照样会被拼音吃掉。
+        assertFalse("拼音条不该是候选栏的子 View",
+                isDescendantOf(bar, service.candidateScrollForTest()));
+
+        assertFalse("没在拼拼音时它不该露着", service.composingShownForTest());
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue("有拼音时它该露出来", service.composingShownForTest());
+        assertEquals("nihao", service.composingViewTextForTest());
+
+        // 拼音落下去之后要重新收起来，否则屏幕上会一直挂着一条空的浮动条
+        for (int i = 0; i < 8; i++) {
+            service.onBackspace();
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        assertFalse("拼音清空后它该收起来", service.composingShownForTest());
+    }
+
+    /**
+     * 候选栏压缩到 37dp，拼音条取的是压缩前那一行（46dp）的 2/5。
+     */
+    @Test
+    public void 候选栏与拼音条的高度符合约定() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        float density = service.getResources().getDisplayMetrics().density;
+
+        assertEquals("候选栏该是 37dp（原来是 46dp，压缩 1/5）",
+                Math.round(37 * density), service.barHeightForTest());
+        assertEquals("拼音条该是 18dp（46dp 的 2/5）",
+                Math.round(18 * density), service.composingHeightForTest());
+        assertTrue("拼音条该明显矮于候选栏",
+                service.composingHeightForTest() * 2 <= service.barHeightForTest());
+    }
+
+    /**
+     * 每打一个字母都要重新量浮层的宽度。
+     *
+     * 这是真机上坏过的：弹层一旦显示，尺寸就定住了，改 TextView 的文字**不会**
+     * 让它重新测量。表现是——打一个字母正常，打到第二个字母起屏幕上什么都不显示
+     * （文字被 TruncateAt.START 整条省略了），看着像"宽度被写死"。
+     *
+     * 断言的是"有没有重新量"，不是量出来多少：Robolectric 没有真实字体，
+     * `measureText` 恒返回 0，宽度值永远是兜底值，看不出变没变。
+     */
+    @Test
+    public void 每打一个字母都重新量浮层宽度() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue("引擎加载超时", waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+
+        service.onLetter('n');
+        shadowOf(Looper.getMainLooper()).idle();
+        int one = service.composingMeasureCountForTest();
+        assertTrue("打第一个字母时该量过宽度，实际 " + one, one > 0);
+
+        for (char c : "ihaozhongguoren".toCharArray()) {
+            service.onLetter(c);
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        int many = service.composingMeasureCountForTest();
+        assertTrue("每多一个字母都该重新量一次，实际 " + one + " → " + many, many > one);
+
+        // 宽度还有上限：整句拼音三四十个字母，铺满屏幕就荒唐了
+        int cap = service.composingWidthCapForTest();
+        int screen = service.getResources().getDisplayMetrics().widthPixels;
+        assertTrue("宽度上限该是正的，实际 " + cap, cap > 0);
+        assertTrue("宽度上限不该超过屏幕，实际 " + cap + " vs " + screen, cap <= screen);
+    }
+
+    /**
+     * 候选词的上下留白不能比内容还占地方。
+     *
+     * 真机上坏过：候选栏从 46dp 压到 37dp，候选词上下各 9dp 的留白却没跟着收，
+     * 于是"20sp 字 + 18dp 留白"顶破了栏高，露出来的候选词下边被切掉一截。
+     *
+     * 这里量的是留白不是高度：高度依赖字体度量，单元测试跑在没有真实字体的环境里，
+     * 那个数不可信；留白是写死的。
+     */
+    @Test
+    public void 候选词的留白不会把它自己顶破() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue("引擎加载超时", waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        assertNull(service.loadErrorForTest());
+
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+
+        int padding = service.candidateVerticalPaddingForTest();
+        assertTrue("该量到候选词的留白，实际 " + padding, padding >= 0);
+        assertTrue("候选词上下留白 " + padding + "px 太厚，候选栏只有 "
+                        + service.barHeightForTest() + "px，文字会被挤到显示不全",
+                padding * 3 <= service.barHeightForTest());
+    }
+
+    /**
+     * 面板打开时拼音照样露着。
+     *
+     * 它已经从候选栏里搬出来了，跟面板标题不在同一格，没有"让位"这回事；而用户
+     * 在设置面板里调键盘高度、在剪贴板面板里翻条目时，手底下那串拼音并没有消失，
+     * 把它藏起来只会让人不知道当前在拼什么。
+     */
+    @Test
+    public void 面板打开时拼音浮动条仍然可见() throws Exception {
+        PinyinInputMethod service = Robolectric.buildService(PinyinInputMethod.class).create().get();
+        service.onCreateInputView();
+        assertTrue("引擎加载超时", waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        assertNull(service.loadErrorForTest());
+
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue("有拼音时拼音浮层该露着", service.composingShownForTest());
+
+        service.clickToolForTest("设置");
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue("设置面板打开后拼音该还在", service.composingShownForTest());
+        assertEquals("nihao", service.composingViewTextForTest());
+    }
+
+    /** child 是不是 ancestor 的后代（沿 parent 往上找）。 */
+    private static boolean isDescendantOf(View child, View ancestor) {
+        for (ViewGroup p = (ViewGroup) child.getParent(); p != null; ) {
+            if (p == ancestor) {
+                return true;
+            }
+            p = p.getParent() instanceof ViewGroup ? (ViewGroup) p.getParent() : null;
+        }
+        return false;
     }
 
     /**
@@ -847,22 +1015,61 @@ public class PinyinImeAndroidTest {
     // ------------------------------------------------------ 键盘的分页 ----
 
     @Test
-    public void 底排右边的符号键上滑() {
+    public void 底排的符号键上滑() {
         KeyboardView view = newKeyboard();
 
-        assertEquals("下划线上滑该出等号", "=", view.swipeLabelForTest("_"));
         assertEquals("斜杠上滑该出反斜杠", "\\", view.swipeLabelForTest("/"));
         assertEquals("点号上滑该出感叹号（全角，中文模式下必须有）",
                 "！", view.swipeLabelForTest("."));
         assertEquals("句号上滑该出问号", "？", view.swipeLabelForTest("。"));
-        assertTrue("逗号上滑该绑动作（开数字键盘）", view.hasSwipeActionForTest("，"));
 
+        // 开数字/符号页那个动作挂在逗号的上滑上（按下还是逗号，见下一条）
+        assertTrue("逗号键上滑该绑动作（开数字键盘）",
+                view.hasSwipeActionForTest("，"));
+
+        // 最左边那个空白键是**真的空白**：没有字、没有上滑动作、按下去什么都不做
+        assertEquals("空白键上不该有字", "", view.shownLabelForTest(""));
+        assertNull("空白键不该有上滑字符", view.swipeLabelForTest(""));
+        assertFalse("空白键不该有上滑动作", view.hasSwipeActionForTest(""));
+
+        // 底排从左到右：空白、中/英、逗号、空格、/、.、。、回车。
+        // 逗号这一格曾经被拿掉过（字符归进符号面板），结果是"中/英右边直接就是空格"，
+        // 而且数字页的入口也一起丢了 —— 现在补回原位。
         List<String> labels = view.labelsForTest();
-        assertEquals("逗号后面是下划线", labels.indexOf("_"), labels.indexOf("，") + 1);
-        assertEquals("下划线后面是空格", labels.indexOf("空格"), labels.indexOf("_") + 1);
+        assertTrue("底排该有逗号键", labels.contains("，"));
+        assertFalse("底排不该再有下划线键（下划线挪到 x 的下滑）", labels.contains("_"));
+        assertEquals("中/英后面该是逗号", labels.indexOf("，"), labels.indexOf("中/英") + 1);
+        assertEquals("逗号后面该是空格", labels.indexOf("空格"), labels.indexOf("，") + 1);
         assertEquals("空格后面是斜杠", labels.indexOf("/"), labels.indexOf("空格") + 1);
         assertEquals("斜杠后面是点号", labels.indexOf("."), labels.indexOf("/") + 1);
         assertEquals("点号后面是句号", labels.indexOf("。"), labels.indexOf(".") + 1);
+    }
+
+    /**
+     * 等号、破折号、下划线都在字母键的下滑上。
+     *
+     * 底排原来给下划线占着一格，用户要求把它们收进字母键的第二层 —— 底排于是空出
+     * 一格给最左边的空白占位键。破折号原来挂在 x 上，和 x 上原本的连字符分不出
+     * "猜得出来"和"猜不出来"，现在和下划线换了位置：x 下滑是下划线，破折号去 h。
+     */
+    @Test
+    public void 等号破折号和下划线在字母键下滑() {
+        KeyboardView view = newKeyboard();
+
+        assertEquals("z 的下滑该是等号", "=", view.shownSwipeDownForTest("z"));
+        assertEquals("h 的下滑该是破折号", "——", view.shownSwipeDownForTest("h"));
+        assertEquals("x 的下滑该是下划线", "_", view.shownSwipeDownForTest("x"));
+
+        // 三个都是半角 ASCII / 中文特有符号，中文模式下不许换成全角
+        // （等号和下划线是打密码要用的那一批，破折号没有全角形）
+        view.setEnglish(false);
+        assertEquals("=", view.shownSwipeDownForTest("z"));
+        assertEquals("——", view.shownSwipeDownForTest("h"));
+        assertEquals("_", view.shownSwipeDownForTest("x"));
+        view.setEnglish(true);
+        assertEquals("英文模式该打同一个字符", "=", view.shownSwipeDownForTest("z"));
+        assertEquals("英文模式该打同一个字符", "——", view.shownSwipeDownForTest("h"));
+        assertEquals("英文模式该打同一个字符", "_", view.shownSwipeDownForTest("x"));
     }
 
     // ------------------------------------------------- 下滑（第二层） ----
@@ -897,7 +1104,7 @@ public class PinyinImeAndroidTest {
     /**
      * 上滑字符没有全角形的，下滑补的是中文排版里真正会用的那个字符。
      *
-     * 这四个不是"全半角切换"：破折号、人民币号、省略号在中文里都是独立的字符，
+     * 这几个不是"全半角切换"：破折号、人民币号、省略号在中文里都是独立的字符，
      * 硬把半角连字符、$、% 换一个宽度换不出它们来。所以下滑给的是一一对应的
      * 那一个，而且两个模式下都一样。
      */
@@ -905,20 +1112,20 @@ public class PinyinImeAndroidTest {
     public void 下滑补上中文特有的那几个符号() {
         KeyboardView view = newKeyboard();
 
-        assertEquals("x 下滑该是破折号", "——", view.shownSwipeDownForTest("x"));
+        assertEquals("h 下滑该是破折号", "——", view.shownSwipeDownForTest("h"));
         assertEquals("f 下滑该是人民币号", "￥", view.shownSwipeDownForTest("f"));
         assertEquals("g 下滑该是省略号", "……", view.shownSwipeDownForTest("g"));
         assertEquals("j 下滑该是 ^", "^", view.shownSwipeDownForTest("j"));
 
         // 上滑那几个是半角 ASCII（打密码要用的，见 打密码要用的 ASCII 符号两个模式都是半角）
-        assertEquals("-", view.shownSwipeForTest("x"));
+        assertEquals("&", view.shownSwipeForTest("h"));
         assertEquals("$", view.shownSwipeForTest("f"));
         assertEquals("%", view.shownSwipeForTest("g"));
         assertEquals("*", view.shownSwipeForTest("j"));
 
         // 没有半角对应的字符，英文模式下也是原样
         view.setEnglish(true);
-        assertEquals("——", view.shownSwipeDownForTest("x"));
+        assertEquals("——", view.shownSwipeDownForTest("h"));
         assertEquals("￥", view.shownSwipeDownForTest("f"));
         assertEquals("……", view.shownSwipeDownForTest("g"));
         assertEquals("^", view.shownSwipeDownForTest("j"));
@@ -1081,7 +1288,7 @@ public class PinyinImeAndroidTest {
         KeyboardView view = newKeyboard();
 
         // $ % * - 只是"下滑另给了中文符号"，上滑同样是半角
-        for (String key : new String[]{"s", "d", "f", "g", "h", "j", "z", "x", "_", "/"}) {
+        for (String key : new String[]{"s", "d", "f", "g", "h", "j", "z", "x", "/"}) {
             String chinese = view.shownSwipeForTest(key);
             assertNotNull("「" + key + "」该有上滑", chinese);
             for (int i = 0; i < chinese.length(); i++) {
@@ -1151,8 +1358,10 @@ public class PinyinImeAndroidTest {
     public void 只有换了字符的下滑才在右下角写提示() {
         KeyboardView view = newKeyboard();
 
-        // 这几个下滑出的不是上滑的另一个宽度，必须写出来
-        for (String key : new String[]{"o", "p", "x", "f", "g", "j"}) {
+        // 这几个下滑出的不是上滑的另一个宽度，必须写出来。
+        // h 上滑是 &、下滑是破折号，x 上滑是 -、下滑是下划线，z 上滑是 +、下滑是 =，
+        // 都不是"另一个宽度"，猜不出来。
+        for (String key : new String[]{"o", "p", "x", "f", "g", "j", "h", "z"}) {
             assertTrue("「" + key + "」的下滑提示该写出来（下滑是「"
                             + view.shownSwipeDownForTest(key) + "」，上滑是「"
                             + view.shownSwipeForTest(key) + "」）",
@@ -1160,8 +1369,8 @@ public class PinyinImeAndroidTest {
         }
 
         // 这几个的下滑只是上滑的另一个宽度（或者压根没有下滑），右下角留空
-        for (String key : new String[]{"a", "s", "d", "h", "k", "l", "z", "c", "v", "b", "n",
-                ".", "。", "_", "/"}) {
+        for (String key : new String[]{"a", "s", "d", "k", "l", "c", "v", "b", "n",
+                "，", ".", "。", "/"}) {
             assertFalse("「" + key + "」的下滑猜得出来，右下角不该再写一遍",
                     view.downHintNeededForTest(key));
         }
@@ -1286,7 +1495,7 @@ public class PinyinImeAndroidTest {
             "q", "w", "e", "r", "t", "y", "u", "i", "o", "p",
             "a", "s", "d", "f", "g", "h", "j", "k", "l",
             "z", "x", "c", "v", "b", "n", "m",
-            ".", "。", "_", "/",
+            "，", ".", "。", "/",
     };
 
     @Test
@@ -1296,13 +1505,16 @@ public class PinyinImeAndroidTest {
         view.setListener(new RecordingListener(events));
 
         swipeDown(view, view.centerXForTest("x"), view.centerYForTest("x"));
-        assertEquals("swipe:——", events.get(0));
+        assertEquals("swipe:_", events.get(0));
+
+        swipeDown(view, view.centerXForTest("h"), view.centerYForTest("h"));
+        assertEquals("swipe:——", events.get(1));
 
         swipeDown(view, view.centerXForTest("o"), view.centerYForTest("o"));
-        assertEquals("swipe:[", events.get(1));
+        assertEquals("swipe:[", events.get(2));
 
         swipeDown(view, view.centerXForTest("k"), view.centerYForTest("k"));
-        assertEquals("swipe:(", events.get(2));
+        assertEquals("swipe:(", events.get(3));
     }
 
     /** 一个键上下各挂一层；往哪边滑就走哪边，互不干扰。 */
@@ -1460,10 +1672,14 @@ public class PinyinImeAndroidTest {
         float letter = view.keyWidthForTest("z");
         assertTrue("上一排的字母键得先量得出来", letter > 0f);
 
-        for (String symbol : new String[]{"，", "_", "/", ".", "。"}) {
+        for (String symbol : new String[]{"，", "/", ".", "。"}) {
             assertEquals("符号键「" + symbol + "」该和上一排字母键一样宽",
                     letter, view.keyWidthForTest(symbol), 0.01f);
         }
+        // 最左边那个空白占位键也是标准宽度 —— 它要是窄一点或者宽一点，
+        // 这一排的键就整体错位了
+        assertEquals("空白键该和上一排字母键一样宽",
+                letter, view.keyWidthForTest(""), 0.01f);
         assertEquals("中/英该和大小写切换一样宽",
                 view.keyWidthForTest("⇧"), view.keyWidthForTest("中/英"), 0.01f);
         assertEquals("中/英也就是一个字母键宽",
@@ -1477,21 +1693,37 @@ public class PinyinImeAndroidTest {
         assertTrue("回车该比字母键宽出一大截，实际 " + (enter / letter) + " 倍",
                 enter > letter * 1.5f);
 
-        // 整排加起来该正好是这一排的可用宽度
+        // 整排加起来该正好是这一排的可用宽度。
+        // 底排是 8 个键（空白、中/英、逗号、空格、/、.、。、回车），缝比键多一条。
         float q = view.keyWidthForTest("q");
         float gap = (1080f - 10f * q) / 11f; // 第一排 10 个键、11 条缝
-        float row = view.keyWidthForTest("中/英") + view.keyWidthForTest("，")
-                + view.keyWidthForTest("_") + view.keyWidthForTest("空格")
-                + view.keyWidthForTest("/") + view.keyWidthForTest(".")
-                + view.keyWidthForTest("。") + enter;
+        float row = view.keyWidthForTest("") + view.keyWidthForTest("中/英")
+                + view.keyWidthForTest("，") + view.keyWidthForTest("空格")
+                + view.keyWidthForTest("/")
+                + view.keyWidthForTest(".") + view.keyWidthForTest("。") + enter;
         assertEquals("这一排该正好铺满可用宽度（1080 减去 9 条缝）",
                 1080f - 9f * gap, row, 0.5f);
     }
 
+    /**
+     * 开数字/符号页的入口在**逗号键的上滑**上，空白键什么都不做。
+     *
+     * 那个入口原来就在逗号上。这一版把逗号键拿掉之后，入口一度挂在最左边那个空白
+     * 占位键的上滑上 —— 那是从字母键盘进数字/符号页的唯一入口，必须留在这一排的
+     * 某一个键上。现在逗号回来了，入口也跟着回来：按下出「，」，上滑出「123」。
+     *
+     * 空白键是**真的空白**：没有字符、没有上滑、按下去什么都不发生。
+     */
     @Test
-    public void 逗号上滑会打开数字符号页() {
+    public void 逗号键上滑会打开数字符号页() {
         KeyboardView view = newKeyboard();
         assertEquals(KeyboardView.PAGE_LETTERS, view.page());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+        tap(view, view.centerXForTest(""), view.centerYForTest(""));
+        assertEquals("空白键按下去什么都不该发生：" + events, 0, events.size());
+        assertEquals("按了空白键也不该换页", KeyboardView.PAGE_LETTERS, view.page());
 
         swipeUp(view, view.centerXForTest("，"), view.centerYForTest("，"));
         relayout(view);
@@ -1718,10 +1950,10 @@ public class PinyinImeAndroidTest {
         view.setListener(new RecordingListener(events));
         tap(view, view.centerXForTest("3"), view.centerYForTest("3"));
 
-        // 回字母页输一个逗号
+        // 回字母页输一个句号（逗号键已经取消，底排剩下的符号键里挑一个）
         view.setPage(KeyboardView.PAGE_LETTERS);
         relayout(view);
-        tap(view, view.centerXForTest("，"), view.centerYForTest("，"));
+        tap(view, view.centerXForTest("。"), view.centerYForTest("。"));
 
         view.setPage(KeyboardView.PAGE_GRID);
         relayout(view);
@@ -1731,7 +1963,7 @@ public class PinyinImeAndroidTest {
         assertEquals("切到「最近」那一格", 1, view.gridTab());
         List<String> recent = view.labelsForTest();
         assertTrue("刚输过的都该在里面：" + recent,
-                recent.contains("，") && recent.contains("3"));
+                recent.contains("。") && recent.contains("3"));
     }
 
     @Test
@@ -1789,10 +2021,8 @@ public class PinyinImeAndroidTest {
         view.setListener(new RecordingListener(events));
 
         // 中文模式：全角
-        tap(view, view.centerXForTest("，"), view.centerYForTest("，"));
-        assertEquals("punct:，", events.get(0));
         tap(view, view.centerXForTest("。"), view.centerYForTest("。"));
-        assertEquals("punct:。", events.get(1));
+        assertEquals("punct:。", events.get(0));
 
         // 中文模式下问号是「。」键的上滑
         events.clear();
@@ -1800,7 +2030,6 @@ public class PinyinImeAndroidTest {
         assertEquals("中文模式下句号上滑该是全角问号", "swipe:？", events.get(0));
 
         view.setEnglish(true);
-        assertEquals("英文模式下逗号键面该是半角", ",", view.shownLabelForTest("，"));
         // 「。」转半角就是「.」，而底排本来就有个「.」键，所以它让位给反引号
         assertEquals("英文模式下句号该让位给反引号", "`", view.shownLabelForTest("。"));
         // 主字符让位了，但上滑的位置不动：问号在两个模式下都是「。」键的上滑
@@ -1808,10 +2037,8 @@ public class PinyinImeAndroidTest {
                 "?", view.shownSwipeForTest("。"));
 
         events.clear();
-        tap(view, view.centerXForTest("，"), view.centerYForTest("，"));
-        assertEquals("punct:,", events.get(0));
         tap(view, view.centerXForTest("。"), view.centerYForTest("。"));
-        assertEquals("punct:`", events.get(1));
+        assertEquals("punct:`", events.get(0));
 
         // 上滑跟着走的是"全角转半角"，位置不变 —— 英文模式不该少一个问号
         events.clear();
@@ -2615,13 +2842,155 @@ public class PinyinImeAndroidTest {
     @Test
     public void 面板打开时底部修饰键条还在() throws Exception {
         PinyinInputMethod service = startService();
-        List<String> expected = java.util.Arrays.asList("Ctrl", "Alt", "Shift", "剪贴板");
+        List<String> expected =
+                java.util.Arrays.asList("Ctrl", "Alt", "Shift", "剪贴板", "粘贴");
         assertEquals("底部该是这几个键，实际：" + service.visibleModifiersForTest(),
                 expected, service.visibleModifiersForTest());
 
         service.clickToolForTest("设置");
         assertEquals("打开面板之后这一排也不该消失",
                 expected, service.visibleModifiersForTest());
+    }
+
+    /**
+     * 底部五个键**同宽**。
+     *
+     * 剪贴板原来是 1.3 倍宽（那时只有四个键，让它宽一点好点按）；加上粘贴之后
+     * 五个等分才齐整 —— 差那一点摆在一条上是看得出来的。
+     */
+    @Test
+    public void 底部五个键同宽() throws Exception {
+        PinyinInputMethod service = startService();
+        java.util.Map<String, Float> weights = service.modifierWeightsForTest();
+        assertEquals("底部该有五个键，实际：" + weights, 5, weights.size());
+
+        Float first = weights.get("Ctrl");
+        assertNotNull("该量到 Ctrl 的权重", first);
+        for (java.util.Map.Entry<String, Float> entry : weights.entrySet()) {
+            assertEquals("「" + entry.getKey() + "」该和 Ctrl 一样宽，实际：" + weights,
+                    first, entry.getValue(), 0.001f);
+        }
+    }
+
+    /**
+     * 修饰键上滑 = 持续长按，再上滑一次取消。
+     *
+     * 和"点一下点亮"是两回事：点亮用完就灭，持续一直有效。这条钉的是切换本身。
+     */
+    @Test
+    public void 修饰键上滑切换持续长按() throws Exception {
+        PinyinInputMethod service = startService();
+
+        assertFalse("一开始不该是持续状态", service.modifierLockedForTest("Ctrl"));
+        service.swipeModifierForTest("Ctrl");
+        assertTrue("上滑之后该进持续状态", service.modifierLockedForTest("Ctrl"));
+        service.swipeModifierForTest("Ctrl");
+        assertFalse("再上滑一次该取消", service.modifierLockedForTest("Ctrl"));
+
+        // Alt 和 Shift 各管各的，上滑 Ctrl 不该带上它们
+        service.swipeModifierForTest("Alt");
+        assertTrue(service.modifierLockedForTest("Alt"));
+        assertFalse(service.modifierLockedForTest("Shift"));
+        assertFalse(service.modifierLockedForTest("Ctrl"));
+    }
+
+    /**
+     * 持续长按**不会**被一次按键用掉。
+     *
+     * 这正是它和"点亮"的全部区别：点亮是"这一下带上 Ctrl"，持续是"从现在起一直带上"。
+     */
+    @Test
+    public void 持续长按不会被一次按键用掉() throws Exception {
+        PinyinInputMethod service = startService();
+        service.swipeModifierForTest("Ctrl");
+        assertTrue(service.modifierLockedForTest("Ctrl"));
+
+        for (char c : "abc".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertTrue("按了几个字母之后持续状态该还在", service.modifierLockedForTest("Ctrl"));
+    }
+
+    /**
+     * 持续长按**点一下也能取消**。
+     *
+     * 它是个开关，"开"和"关"两个动作都该做得出来。原来只有上滑关得掉：用户上滑
+     * 打开之后想关，得先想起"这个键是上滑开的"—— 而手在屏幕上最自然的动作是点一下。
+     */
+    @Test
+    public void 持续长按点一下就能取消() throws Exception {
+        PinyinInputMethod service = startService();
+
+        service.swipeModifierForTest("Shift");
+        assertTrue("上滑该进持续长按", service.modifierLockedForTest("Shift"));
+
+        service.tapModifierForTest("Shift");
+
+        assertFalse("点一下该把持续长按取消", service.modifierLockedForTest("Shift"));
+        assertFalse("取消之后也不该留下点亮",
+                service.modifierActiveForTest(PinyinInputMethod.shiftForTest()));
+
+        // 没在持续里的时候，点一下还是"点亮"
+        service.tapModifierForTest("Shift");
+        assertTrue("平时点一下该点亮",
+                service.modifierActiveForTest(PinyinInputMethod.shiftForTest()));
+        assertFalse("点亮不是持续", service.modifierLockedForTest("Shift"));
+    }
+
+    /**
+     * 长按那个小圆点画在按键的**右上角**。
+     *
+     * 位置本身是这条测试要的东西，所以真的把键画成位图去数像素：标识色只许出现在
+     * 上半、右半那一个角里，别处一个都不许有。"这个键上有标识"证明不了它画在哪，
+     * 而画在哪恰恰是这次要改的（原来它挂在文字底下）。
+     */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void 长按标识画在按键右上角() throws Exception {
+        PinyinInputMethod service = startService();
+        ModifierKeyView shift = service.modifierViewForTest("modifierShift");
+        assertNotNull("底部条上该有 Shift 键", shift);
+        assertNull("剪贴板是普通键，不该有长按标识",
+                service.modifierViewForTest("clipboard").dotBounds());
+
+        int w = 200;
+        int h = 80;
+        shift.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+        shift.layout(0, 0, w, h);
+
+        float[] idle = shift.dotBounds();
+        assertNotNull("Shift 上该有长按标识", idle);
+        assertTrue("标识该落在右半边：" + java.util.Arrays.toString(idle), idle[0] > w / 2f);
+        assertTrue("标识该落在上半边：" + java.util.Arrays.toString(idle), idle[3] < h / 2f);
+        assertTrue("标识不该被切出键外：" + java.util.Arrays.toString(idle),
+                idle[0] >= 0 && idle[1] >= 0 && idle[2] <= w && idle[3] <= h);
+
+        // 进"持续长按"：走服务那条路，底色和标识一起刷新一次。
+        // 直接调 setDotLocked 是不够的 —— 键底还是"没亮"那一套颜色，而亮色主题下
+        // 没亮的键底和标识恰好都是白的，按颜色数像素就分不出来了。
+        service.swipeModifierForTest("Shift");
+        assertTrue("上滑该进持续长按", service.modifierLockedForTest("Shift"));
+
+        // 真的画一遍。去掉文字，位图里除了一块底色就只剩这个标识 ——
+        // 于是"标识色的像素在哪"可以直接按颜色数出来。
+        shift.setText("");
+        int dotColor = shift.dotColor();
+        Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        shift.draw(new Canvas(bitmap));
+
+        int count = 0;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                if (bitmap.getPixel(x, y) != dotColor) {
+                    continue;
+                }
+                count++;
+                assertTrue("标识色不该出现在左下角那一片（" + x + "," + y + "）",
+                        x > w / 2 && y < h / 2);
+            }
+        }
+        assertTrue("右上角该真的画出一块标识，实际 " + count + " 个像素", count >= 4);
     }
 
     // ------------------------------------------------------------ 联想 ----
@@ -2809,6 +3178,62 @@ public class PinyinImeAndroidTest {
                         android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
                         android.view.KeyEvent.KEYCODE_TAB),
                 codes);
+    }
+
+    /**
+     * 候选栏上那两个左右键要**跟着底部那条上的修饰键一起发出去**。
+     *
+     * 它们长在候选栏上、修饰键条就在下面一行，用户按住 Shift 再点 →，要的是"选中右边
+     * 一个字"。发一个不带修饰位的裸方向键，那个 Shift 就等于白按了 —— 还得回头去光标
+     * 面板里找那个"选择"开关。
+     *
+     * 点亮是用完即灭（和字母键一致），持续长按不会被一次按键用掉。
+     */
+    @Test
+    public void 候选栏的左右键会带上压着的修饰键() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> metas = new ArrayList<>();
+        final List<Integer> codes = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
+                    codes.add(event.getKeyCode());
+                    metas.add(event.getMetaState());
+                }
+                return true;
+            }
+        });
+
+        service.clickToolForTest("→");
+        assertEquals(1, metas.size());
+        assertEquals("没压修饰键时是裸方向键", 0, metas.get(0).intValue());
+
+        service.toggleModifierForTest(PinyinInputMethod.shiftForTest());
+        service.clickToolForTest("→");
+        assertEquals("按键还是右方向键", android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+                codes.get(1).intValue());
+        assertTrue("压着 Shift 时该带 Shift 位，实际 " + metas.get(1),
+                (metas.get(1) & android.view.KeyEvent.META_SHIFT_ON) != 0);
+        assertFalse("发完该自动熄灭（点亮是用完即灭）",
+                service.modifierActiveForTest(PinyinInputMethod.shiftForTest()));
+
+        // 持续长按（上滑打开）是"从现在起一直带上"，发一次不该把它用掉
+        service.swipeModifierForTest("Shift");
+        service.clickToolForTest("←");
+        assertEquals(android.view.KeyEvent.KEYCODE_DPAD_LEFT, codes.get(2).intValue());
+        assertTrue("持续长按时也该带 Shift 位，实际 " + metas.get(2),
+                (metas.get(2) & android.view.KeyEvent.META_SHIFT_ON) != 0);
+        assertTrue("持续长按不会被方向键用掉", service.modifierLockedForTest("Shift"));
+
+        // Ctrl + 方向键：位要拼在一起，不是一个盖掉另一个
+        service.toggleModifierForTest(PinyinInputMethod.ctrlForTest());
+        service.clickToolForTest("←");
+        int both = metas.get(3);
+        assertTrue("该带 Ctrl 位，实际 " + both,
+                (both & android.view.KeyEvent.META_CTRL_ON) != 0);
+        assertTrue("Shift 还在持续里，也该带上，实际 " + both,
+                (both & android.view.KeyEvent.META_SHIFT_ON) != 0);
     }
 
     @Test

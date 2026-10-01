@@ -88,6 +88,25 @@ public final class PinyinSyllables {
     }
 
     /**
+     * 整个输入串是不是"某个合法音节的前缀"（音节本身也算）。
+     *
+     * 用来区分"用户正在敲拼音"和"用户在敲英文"。判据只能是这个：
+     *
+     *   sh   → 是 shi 的前缀        → 在敲拼音（想打「是」）
+     *   shi  → 本身就是音节          → 在敲拼音
+     *   ap   → 没有音节以 ap 开头    → 不是拼音
+     *   py   → 没有音节以 py 开头    → 不是拼音（python 的开头）
+     *   dsh  → 没有音节以 dsh 开头   → 不是拼音（网络简称）
+     *
+     * 不能拿"能不能切成完整音节"来判断：`sh` 切不出完整音节，可它明明是
+     * 「是」打了一半 —— 按切分判会把 `sh` 认成英文词的开头，于是打 `sh` 时
+     * 一排英文词（she、should…）压住中文单字。
+     */
+    public static boolean isSyllablePrefix(String input) {
+        return input != null && !input.isEmpty() && PREFIXES.contains(input);
+    }
+
+    /**
      * 输入开头这一段"能念出来"的长度：最长的、同时是输入前缀和某个合法音节前缀的字符数。
      *
      * 这是拼音识别的基本单位。`lxygwqf` 里的 `l` 只能是一个音节的声母，长度 1；

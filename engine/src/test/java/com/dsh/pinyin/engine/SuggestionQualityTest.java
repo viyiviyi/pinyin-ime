@@ -116,20 +116,9 @@ public class SuggestionQualityTest {
         }
         List<String> corpusWords = readCorpusWords(known);
 
-        // 纯词频基线：模型权重压到 0，联想就退化成"把最高频的词摆出来"
-        engine.setSuggestModelWeight(0f);
-        Report plainIn = evaluate(engine, corpusWords, true);
-        Report plainOut = evaluate(engine, corpusWords, false);
-
-        float[] weights = {0.5f, 1f, 2f, 4f, 8f};
-        Report[] inVocab = new Report[weights.length];
-        Report[] outVocab = new Report[weights.length];
-        for (int i = 0; i < weights.length; i++) {
-            engine.setSuggestModelWeight(weights[i]);
-            inVocab[i] = evaluate(engine, corpusWords, true);
-            outVocab[i] = evaluate(engine, corpusWords, false);
-        }
-        engine.setSuggestModelWeight(ImeEngine.DEFAULT_SUGGEST_MODEL_WEIGHT);
+        // 联想是纯算法的一路（词频 + 应用偏好 + 词对账本），没有模型权重可扫。
+        // 这里量的是出厂状态下的基线：把最高频的词直接摆出来能做到什么程度。
+        Report plain = evaluate(engine, corpusWords);
 
         StringBuilder report = new StringBuilder();
         report.append("联想质量\n");
@@ -139,31 +128,19 @@ public class SuggestionQualityTest {
         report.append("语料：").append(CORPUS).append("\n");
         report.append("评估的是出厂模型（没有任何用户学习数据）\n\n");
 
-        report.append("【第一组】目标词在模型词表内（模型能给它打分）\n\n");
-        report.append(describe("纯词频（模型权重 0）", plainIn));
-        report.append('\n');
-        report.append(table(weights, inVocab));
-        report.append('\n');
-
-        report.append("【第二组】目标词不在模型词表内（只能靠词频和用户学习）\n\n");
-        report.append(describe("纯词频（模型权重 0）", plainOut));
-        report.append('\n');
-        report.append(table(weights, outVocab));
-        report.append('\n');
-        report.append("第二组全是 0 不是坏了，是这件事在这儿本来就做不到：出厂状态下，\n");
-        report.append("这些词既拿不到模型分（模型没见过它们），词频又排在几千名开外\n");
-        report.append("（词表本来就是按词频选的，它们在词表外说明词频更低），没有任何依据\n");
-        report.append("能把它们推上来。它们要靠用户自己打过才会出现 —— 见学习曲线那份报告。\n");
+        report.append("联想不走语言模型。模型管的是「有拼音输入时逐位选字」，联想是\n");
+        report.append("「没有任何输入时猜下一个词」，两者的输入根本不是一回事 —— 硬套过来\n");
+        report.append("等于拿一把按「上一个字是谁」刻的尺子去量「下一个词是谁」。\n");
+        report.append("真正让它变准的是词对账本：用户自己打过一次「今天 → 天气」，\n");
+        report.append("这件事就该被记住且立刻生效。见学习曲线那份报告。\n\n");
+        report.append(describe("出厂纯词频", plain));
 
         Path out = Paths.get("build", "suggestion-report.txt");
         Files.createDirectories(out.getParent());
         Files.write(out, report.toString().getBytes(StandardCharsets.UTF_8));
         System.out.println("=== 联想评估报告见 engine/build/suggestion-report.txt");
 
-        assertTrue("评估样本太少，说明语料或词表有问题", plainIn.total + plainOut.total > 100);
-        int best = indexOf(weights, ImeEngine.DEFAULT_SUGGEST_MODEL_WEIGHT);
-        assertTrue("默认权重下，词表内的联想不该比纯词频还差",
-                inVocab[best].top1 >= plainIn.top1);
+        assertTrue("评估样本太少，说明语料或词表有问题", plain.total > 100);
     }
 
     /**
@@ -186,7 +163,6 @@ public class SuggestionQualityTest {
 
         ImeEngine noLearning;
         ImeEngine byLedger;
-        ImeEngine byBoth;
         try (FileInputStream dictIn = new FileInputStream(DICT);
              FileInputStream modelIn = new FileInputStream(MODEL)) {
             noLearning = ImeEngine.create(dictIn, modelIn, false);
@@ -195,10 +171,6 @@ public class SuggestionQualityTest {
              FileInputStream modelIn = new FileInputStream(MODEL)) {
             byLedger = ImeEngine.create(dictIn, modelIn, false);
         }
-        try (FileInputStream dictIn = new FileInputStream(DICT);
-             FileInputStream modelIn = new FileInputStream(MODEL)) {
-            byBoth = ImeEngine.create(dictIn, modelIn, false);
-        }
 
         Set<String> known = new HashSet<>();
         for (PinyinDict.Entry entry : noLearning.dict().entries()) {
@@ -206,9 +178,8 @@ public class SuggestionQualityTest {
         }
         List<String[]> pairs = buildPairs(readCorpusWords(known), noLearning.vocabulary());
 
-        Curve baseline = simulate(noLearning, pairs, 0f, false);
-        Curve ledgerOnly = simulate(byLedger, pairs, 0f, true);
-        Curve withModel = simulate(byBoth, pairs, ImeEngine.DEFAULT_SUGGEST_MODEL_WEIGHT, true);
+        Curve baseline = simulate(noLearning, pairs, false);
+        Curve ledgerOnly = simulate(byLedger, pairs, true);
 
         StringBuilder report = new StringBuilder();
         report.append("连续联想的学习曲线\n");
@@ -220,11 +191,10 @@ public class SuggestionQualityTest {
         report.append("按顺序切段的话，段与段之间根本没法比 —— 一开始就是这么写的，结果最后一段\n");
         report.append("的命中率断崖式下跌，差点被当成学习机制出了问题。打乱之后各段难度一致，\n");
         report.append("曲线的涨落才真的反映学习效果。\n\n");
-        report.append(describeCurve("【对照】完全不学习", baseline));
+        report.append("【对照】完全不学习\n");
+        report.append(describeCurve("完全不学习", baseline));
         report.append('\n');
-        report.append(describeCurve("只用词频 + 硬账本（模型权重 0）", ledgerOnly));
-        report.append('\n');
-        report.append(describeCurve("词频 + 硬账本 + 在线模型", withModel));
+        report.append(describeCurve("词频 + 硬账本", ledgerOnly));
 
         Path out = Paths.get("build", "suggestion-curve-report.txt");
         Files.createDirectories(out.getParent());
@@ -237,10 +207,6 @@ public class SuggestionQualityTest {
                         "用得越久联想该越准（第 1 段 %.1f%% → 最后一段 %.1f%%）",
                         ledgerOnly.percentTop1(0), ledgerOnly.percentTop1(last)),
                 ledgerOnly.percentTop1(last) > ledgerOnly.percentTop1(0));
-        assertTrue(String.format(Locale.US,
-                        "加上在线模型之后不该比只用账本还差（%.1f%% vs %.1f%%）",
-                        withModel.percentTop1(last), ledgerOnly.percentTop1(last)),
-                withModel.percentTop1(last) >= ledgerOnly.percentTop1(last) - 2.0);
     }
 
     /** 把语料里相邻的词配成对，再打乱 —— 各段难度一致，才比得出学习效果。 */
@@ -274,9 +240,7 @@ public class SuggestionQualityTest {
         }
     }
 
-    private Curve simulate(ImeEngine engine, List<String[]> pairs, float modelWeight,
-                           boolean learn) {
-        engine.setSuggestModelWeight(modelWeight);
+    private Curve simulate(ImeEngine engine, List<String[]> pairs, boolean learn) {
         Curve curve = new Curve();
         int steps = 0;
 
@@ -320,34 +284,6 @@ public class SuggestionQualityTest {
         return sb.toString();
     }
 
-    private static String table(float[] weights, Report[] reports) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("模型权重扫描\n");
-        sb.append("  权重      第 1 名      前 3       前 5       前 10      未进前 10\n");
-        for (int i = 0; i < weights.length; i++) {
-            Report r = reports[i];
-            sb.append(String.format(Locale.US,
-                    "  %-5.1f   %7.1f%%   %7.1f%%   %7.1f%%   %7.1f%%   %8.1f%%%n",
-                    weights[i], r.percent(r.top1), r.percent(r.top3),
-                    r.percent(r.top5), r.percent(r.top10),
-                    100.0 * r.missed / Math.max(1, r.total)));
-        }
-        return sb.toString();
-    }
-
-    private static int indexOf(float[] values, float target) {
-        int best = 0;
-        float bestDiff = Float.MAX_VALUE;
-        for (int i = 0; i < values.length; i++) {
-            float diff = Math.abs(values[i] - target);
-            if (diff < bestDiff) {
-                bestDiff = diff;
-                best = i;
-            }
-        }
-        return best;
-    }
-
     private List<String> readCorpusWords(Set<String> known) throws IOException {
         List<String> words = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
@@ -375,22 +311,14 @@ public class SuggestionQualityTest {
         return words;
     }
 
-    /**
-     * @param targetInVocab true 只看"目标词在模型词表里"的样本，false 只看不在的
-     */
-    private Report evaluate(ImeEngine engine, List<String> words, boolean targetInVocab) {
+    private Report evaluate(ImeEngine engine, List<String> words) {
         Report report = new Report();
-        Vocabulary vocab = engine.vocabulary();
         double rankSum = 0;
 
-        // 上文得能拆成字表里的字，模型才有上下文可用 —— 这条两组都一样。
         for (int i = 1; i < words.size() && report.total < MAX_SAMPLES; i++) {
             String previous = words.get(i - 1);
             String target = words.get(i);
-            if (!vocab.covers(previous) || previous.equals(target)) {
-                continue;
-            }
-            if (vocab.covers(target) != targetInVocab) {
+            if (previous.equals(target)) {
                 continue;
             }
             engine.setPreviousWord(previous);

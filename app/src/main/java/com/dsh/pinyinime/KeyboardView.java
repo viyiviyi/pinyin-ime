@@ -58,6 +58,16 @@ public class KeyboardView extends View {
     private static final int CODE_ENTER = -3;
     private static final int CODE_SPACE = -4;
     private static final int CODE_LANGUAGE = -5;
+    /**
+     * 什么都不做的空白键。
+     *
+     * 底排最左边那个位置是块留白：键面上没有字符，按下去不产生任何输出，
+     * 也没有上滑（往上推到底什么都不发生）。它存在的意义只是**占住那一格** ——
+     * 完全不放东西的话，那一格会被别的键吃宽，整排的宽度就不齐了。
+     *
+     * 进数字/符号页的入口不在这儿，在**逗号键的上滑**上（见底排的键位表）。
+     */
+    private static final int CODE_BLANK = -9;
 
     /**
      * 这一次手势判成了哪一边。
@@ -260,7 +270,9 @@ public class KeyboardView extends View {
                     // 那两个字符：人民币号和省略号。它们猜不出来，所以键角上要写出来。
                     new KeySpec("f", "$", 'f').withDown("￥"),
                     new KeySpec("g", "%", 'g').withDown("……"),
-                    new KeySpec("h", "&", 'h'),
+                    // 下滑补的是中文排版里真正会用的那个字符 —— 中英两档都用「——」，
+                    // 它没有半角形，所以两个模式下都一样。
+                    new KeySpec("h", "&", 'h').withDown("——"),
                     // * 同理，下滑给 ^（上标）
                     new KeySpec("j", "*", 'j').withDown("^"),
                     new KeySpec("k", "（", 'k').withDown("（"),
@@ -272,9 +284,11 @@ public class KeyboardView extends View {
                     // 是最该宽的那一个。
                     new KeySpec("⇧", 1.0f, CODE_SHIFT),
                     // 上滑这一排是「+-'"：；、」，七个符号对七个键
-                    new KeySpec("z", "+", 'z'),
-                    // - 的全角形中文里不用，下滑给破折号
-                    new KeySpec("x", "-", 'x').withDown("——"),
+                    // 等号原来占着底排一格，现在挪到 z 的下滑（同 h 上的下划线）
+                    new KeySpec("z", "+", 'z').withDown("="),
+                    // 下划线从底排那一格搬到了 x 的下滑。它是打密码、写代码要用的
+                    // 半角 ASCII，两个模式下都一样，不给全角形。
+                    new KeySpec("x", "-", 'x').withDown("_"),
                     // 引号：中文那对分左右，两个手势交替给「‘ ’」/「“ ”」；
                     // 半角那一个在另一个方向。标签里写的是左引号，只为让"两张表、
                     // 有没有另一个宽度"那几条扫描测试能按普通键处理它。
@@ -289,19 +303,20 @@ public class KeyboardView extends View {
                     new KeySpec("⌫", 1.6f, CODE_BACKSPACE),
             },
             {
-                    // 底排：中/英、逗号、下划线、空格、斜杠、点号、句号、回车。
+                    // 底排：空白、中/英、逗号、空格、斜杠、点号、句号、回车。
                     //
                     // 注意：**这一排的权重表里写多少都不作数**。别的排是"行内按权重
-                    // 分"，这一排要的是"和外一排的键一样宽" —— 五个符号键和中/英都
-                    // 跟上一排的字母键对齐，空格比它宽一点点，剩下的全给回车。
-                    // 上一排是 9 个键、这一排是 8 个，两边的可用宽度和总权重都不
-                    // 一样，比例还随键盘高度系数轻微变化，权重表里凑不出精确值。
+                    // 分"，这一排要的是"和外一排的键一样宽" —— 逗号、符号键和中/英
+                    // 都跟上一排的字母键对齐，空格比它宽一点点，剩下的全给回车。
                     // 真正生效的是 bottomRowSpecs()，它按上一排的字母键反推像素宽。
+                    //
+                    // 最左边是**空白占位键**（见 CODE_BLANK）：键面上没有字符，按下去
+                    // 什么都不做，也没有上滑 —— 它只负责占住这一格，让整排宽度齐整。
+                    new KeySpec("", 1f, CODE_BLANK),
                     new KeySpec("中/英", 1f, CODE_LANGUAGE),
-                    // 逗号上滑开数字键盘
+                    // 逗号：按下去出「，」（英文模式转半角「,」），**上滑开数字/符号页**。
+                    // 那是从字母键盘进数字/符号页的唯一入口，丢了这个键盘就够不到数字。
                     new KeySpec("，", "123", 1f, 0, CODE_PAGE_NUMBERS),
-                    // 下划线键，上滑是等号（半角，和别的 ASCII 符号一样）
-                    new KeySpec("_", "=", 1f, 0),
                     new KeySpec("空格", 1f, CODE_SPACE),
                     // 斜杠键，上滑是反斜杠（同上）
                     new KeySpec("/", "\\", 1f, 0),
@@ -1765,6 +1780,10 @@ public class KeyboardView extends View {
                 if (listener != null) {
                     listener.onToggleLanguage();
                 }
+                break;
+            case CODE_BLANK:
+                // 空白占位键：按下去什么都不做，也没有上滑 —— 进数字/符号页的入口
+                // 在逗号键的上滑上（见底排的键位表）。
                 break;
             case CODE_PAGE_NUMBERS:
             case CODE_PAGE_SYMBOLS:

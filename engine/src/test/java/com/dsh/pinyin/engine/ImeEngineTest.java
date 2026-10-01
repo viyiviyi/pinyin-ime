@@ -373,28 +373,28 @@ public class ImeEngineTest {
         assertEquals("权重总体量级应当精确还原：" + original + " vs " + restored,
                 original, restored, 0.0);
 
-        // 同一组上下文下打分也应该完全一致
+        // 同一组上下文下，对同一个 token 的打分也应该完全一致
         int[] prev = engine.vocabulary().charsOf("实施");
-        NeuralRanker.Context a = engine.ranker().context(prev, 3);
-        NeuralRanker.Context b = reloaded.context(prev, 3);
-        for (String word : new String[]{"实施", "时间", "事实", "世界", "今天天气"}) {
-            int[] target = engine.vocabulary().charsOf(word);
-            float sa = engine.ranker().score(a, target);
-            float sb = reloaded.score(b, target);
-            assertEquals("「" + word + "」打分应当精确还原：" + sa + " vs " + sb, sa, sb, 0f);
+        NeuralRanker.Context a = engine.ranker().context(prev);
+        NeuralRanker.Context b = reloaded.context(prev);
+        for (String token : new String[]{"实", "施", "时", "间", "天", "q"}) {
+            int id = engine.vocabulary().idOf(token);
+            float sa = engine.ranker().score(a, id);
+            float sb = reloaded.score(b, id);
+            assertEquals("「" + token + "」打分应当精确还原：" + sa + " vs " + sb, sa, sb, 0f);
         }
     }
 
     @Test
-    public void 模型体积符合半兆参数的口径() {
+    public void 模型体积符合五兆参数的口径() {
         long params = ModelConfig.paramCount();
-        assertTrue("参数量应该在 0.45M ~ 0.55M 之间，实际 " + params,
-                params > 450_000 && params < 550_000);
+        assertTrue("参数量应该在 4.9M ~ 5.1M 之间，实际 " + params,
+                params > 4_900_000 && params < 5_100_000);
 
         // 参数量的意义是端侧前向反向跑得动，不是省磁盘 —— 所以权重按 float32
         // 原样存、不做量化。量化的那点体积换来的是"在线学习的小改动在存盘时被
         // 四舍五入抹掉"，不值得。
-        long bytes = ModelSerializer.estimatedSizeBytes(ModelConfig.CHARS);
+        long bytes = ModelSerializer.estimatedSizeBytes();
         assertTrue("float32 存下来应当是 参数量 × 4 字节，实际 " + bytes + " 字节",
                 bytes >= params * 4 && bytes < params * 4 + 64);
     }
@@ -424,15 +424,20 @@ public class ImeEngineTest {
             assertTrue("下标必须落在字表里：" + c, c >= 0 && c < vocab.size());
         }
 
+        // 模型一次只回答"下一个 token 是谁"，所以这里问的是：上文是「今天」的时候，
+        // 下一个字是「天」的分数。模型没有把「今天天气」当成一个词记下来，但它的
+        // 每个字都在表里，所以这个问题问得出来。
         int[] prev = vocab.charsOf("今天");
-        float before = engine.ranker().score(engine.ranker().context(prev, 0), chars);
-        assertTrue("新词该有一个有限的分数，实际 " + before, Float.isFinite(before));
+        int target = vocab.idOf("天");
+        float before = engine.ranker().score(engine.ranker().context(prev), target);
+        assertTrue("表外组合的下一步也该有个有限的分数，实际 " + before,
+                Float.isFinite(before));
 
         // 连着上屏四十次，模型该把它抬起来 —— 词级模型在这里是原地不动的
         for (int i = 0; i < 40; i++) {
             engine.commit("jintiantianqi", novel);
         }
-        float after = engine.ranker().score(engine.ranker().context(prev, 0), chars);
+        float after = engine.ranker().score(engine.ranker().context(prev), target);
         assertTrue("学了几十次之后分数该上升：" + before + " → " + after, after > before);
     }
 
@@ -752,7 +757,7 @@ public class ImeEngineTest {
         try (FileInputStream in = new FileInputStream(DICT_PATH)) {
             dict = PinyinDict.load(in);
         }
-        Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
+        Vocabulary vocab = Vocabulary.build(dict);
 
         // 两个引擎，只有模型权重不同（随机种子不一样）
         ImeEngine one = new ImeEngine(dict, vocab, new NeuralRanker(vocab.size(), 11L),
@@ -942,22 +947,6 @@ public class ImeEngineTest {
         for (ImeEngine.Suggestion suggestion : list) {
             assertFalse("不该联想它自己：" + suggestion.word, "你好".equals(suggestion.word));
         }
-    }
-
-    @Test
-    public void 模型会让联想结果不同于纯词频() throws IOException {
-        ImeEngine engine = newEngineWithModel();
-        engine.setPreviousWord("公司");
-
-        engine.setSuggestModelWeight(0f);
-        List<String> byFrequency = suggestionWords(engine.suggestions(8));
-
-        engine.setSuggestModelWeight(ImeEngine.DEFAULT_SUGGEST_MODEL_WEIGHT);
-        List<String> byModel = suggestionWords(engine.suggestions(8));
-
-        assertFalse("纯词频也该摆得出东西", byFrequency.isEmpty());
-        assertFalse("模型该真的参与排序，而不是摆设：" + byFrequency,
-                byFrequency.equals(byModel));
     }
 
     @Test
@@ -1711,5 +1700,198 @@ public class ImeEngineTest {
                 new java.io.FileOutputStream(file), java.nio.charset.StandardCharsets.UTF_8)) {
             out.write(sb.toString());
         }
+    }
+
+    // ------------------------------------------------------------ 英文 ----
+
+    private static final String ENGLISH_PATH = "../app/src/main/assets/english-words.txt";
+
+    private static ImeEngine newEngineWithEnglish() throws IOException {
+        Assume.assumeTrue("词库还没生成，跳过", dictExists());
+        Assume.assumeTrue("英文词表还没生成，跳过", new File(ENGLISH_PATH).exists());
+        try (FileInputStream dictIn = new FileInputStream(DICT_PATH);
+             FileInputStream englishIn = new FileInputStream(ENGLISH_PATH)) {
+            return ImeEngine.create(dictIn, null, englishIn, false);
+        }
+    }
+
+    private static ImeEngine newEngineFull() throws IOException {
+        Assume.assumeTrue("词库还没生成，跳过", dictExists());
+        Assume.assumeTrue("模型还没生成，跳过", new File(MODEL_PATH).exists());
+        Assume.assumeTrue("英文词表还没生成，跳过", new File(ENGLISH_PATH).exists());
+        try (FileInputStream dictIn = new FileInputStream(DICT_PATH);
+             FileInputStream modelIn = new FileInputStream(MODEL_PATH);
+             FileInputStream englishIn = new FileInputStream(ENGLISH_PATH)) {
+            return ImeEngine.create(dictIn, modelIn, englishIn, false);
+        }
+    }
+
+    /**
+     * 常规英文单词要能当候选打出来。
+     *
+     * `python` 不是普通话音节（py 不在音节表里），拼音那一路给不出像样的候选，
+     * 所以它排第一是稳的。
+     */
+    @Test
+    public void 英文单词能作为候选打出来() throws IOException {
+        ImeEngine engine = newEngineWithEnglish();
+        List<ImeEngine.Candidate> list = engine.candidates("python");
+        assertEquals("python 应该排第一，实际：" + list, "python", completeAt(list, 0));
+    }
+
+    /**
+     * 网络简称要能打出来 —— 这是用户点名的例子。
+     *
+     * `dsh` 比 `python` 难：它既是英文词表里的 dsh，又是「的时候」的简拼
+     * （d-s-h），而后者词频很高。这条测试盯的是**它必须出现在候选里**，
+     * 而且要在最前面 —— 两条路都说得通时，用户敲了三个字母而不是
+     * de'shi'hou，说明他要的就是 dsh。
+     */
+    @Test
+    public void 网络简称要能打出来() throws IOException {
+        ImeEngine engine = newEngineWithEnglish();
+        List<ImeEngine.Candidate> list = engine.candidates("dsh");
+        assertEquals("dsh 应该排第一，实际：" + list, "dsh", completeAt(list, 0));
+    }
+
+    /** 大小写不该影响英文候选的命中：输入法拿到的可能是大写。 */
+    @Test
+    public void 英文候选不区分大小写() throws IOException {
+        ImeEngine engine = newEngineWithEnglish();
+        for (String input : new String[]{"Python", "PYTHON", "DSH"}) {
+            List<ImeEngine.Candidate> list = engine.candidates(input);
+            assertTrue(input + " 应该能出英文候选，实际：" + list,
+                    list.stream().anyMatch(c -> c.word.equals(input.toLowerCase())));
+        }
+    }
+
+    /**
+     * 能切成合法音节的输入，不该被英文候选抢走。
+     *
+     * `nihao` 能切成 ni'hao，是清清楚楚的拼音；英文词表里也有以 ni 开头的词。
+     * 判据是"这串能不能切成合法音节"，能切就按拼音走。
+     */
+    @Test
+    public void 拼音串不会被英文候选抢走() throws IOException {
+        ImeEngine engine = newEngineWithEnglish();
+        List<ImeEngine.Candidate> list = engine.candidates("nihao");
+        assertEquals("「你好」不该被英文候选挤掉，实际：" + list, "你好", completeAt(list, 0));
+    }
+
+    /**
+     * 中英混排的长句要能整句解出来。
+     *
+     * 这是"在打长句时形成中英混合的句子"落地的地方：`woyongpythonxiechengxu`
+     * 里 python 只是一个片段，拼音那一路压根认不出它（它不以英文词开头），
+     * 要靠字格解码在句中认出英文词。
+     */
+    @Test
+    public void 中英混排的长句能解出整句() throws IOException {
+        ImeEngine engine = newEngineFull();
+        List<ImeEngine.Candidate> list = engine.candidates("woyongpythonxiechengxu", 20);
+        boolean hit = list.stream()
+                .anyMatch(c -> c.decoded && c.word.contains("python") && c.word.contains("用"));
+        assertTrue("应该解出含 python 的中英混排整句，实际：" + list, hit);
+    }
+
+    /**
+     * 正在打拼音时，英文词的**前缀展开**不能进候选。
+     *
+     * 这条是端到端跑出来的真回归：判据原本是"这串能不能切成完整音节"，于是
+     * `shi` 能切（走拼音，没问题），可 `sh` 切不出完整音节，整批英文前缀词
+     * （she、should、shipping…）就涌进来了 —— 而 `sh` 明明只是「是」打了一半。
+     * 修好之前，打 `shi` 的第 1 到第 7 位全是 shipping / ship / shirts。
+     *
+     * 判据改成"整串是不是某个合法音节的前缀"：`sh` 是 shi 的前缀（在打拼音），
+     * `py` 不是任何音节的前缀（在打 python）。
+     */
+    @Test
+    public void 打拼音时英文前缀候选不该挤掉中文() throws IOException {
+        ImeEngine engine = newEngineWithEnglish();
+
+        // 完整音节：英文词表里 ship / shirts / shipping 都以 shi 开头
+        List<ImeEngine.Candidate> full = engine.candidates("shi", 8);
+        assertEquals("打 shi 第一位该是「是」，实际：" + full, "是", completeAt(full, 0));
+        for (int i = 1; i < full.size(); i++) {
+            assertFalse("打 shi 时英文词不该挤进候选：" + full, isAsciiWord(full.get(i).word));
+        }
+
+        // 半截拼音：sh 不是完整音节，但它是 shi 的前缀
+        List<ImeEngine.Candidate> half = engine.candidates("sh", 8);
+        for (ImeEngine.Candidate candidate : half) {
+            assertFalse("打 sh 时英文词不该挤进候选：" + half, isAsciiWord(candidate.word));
+        }
+
+        // 反过来：真正不像拼音的串，英文候选照给
+        List<ImeEngine.Candidate> english = engine.candidates("python", 8);
+        assertTrue("python 该有英文候选，实际：" + english,
+                english.stream().anyMatch(c -> c.word.equals("python")));
+    }
+
+    /**
+     * 以中文为准：整串既是一个英文词、又读得出拼音时（an / me / he 这些两栖串），
+     * 中文候选要排在前面。
+     *
+     * 这条是用户报回来的。英文词频是 google-10000 的**排名换算**，中文词频是
+     * rime-essay 的**真实计数**，两张表的尺度根本不一样 —— 一个常见英文词折算
+     * 下来 log 有 9.2，而中文常用单字（「安」「河」这些）反而只有 1~2。
+     * 折扣给松一点，打 `an` 出来的第 0 位就是英文 `an` 而不是「安」。
+     */
+    @Test
+    public void 两栖串要以中文为准() throws IOException {
+        // 用带模型的引擎：这一组比的是"中文和英文谁排在前面"，而字格解码的顺序
+        // 由模型分决定 —— 拿随机初始化的模型去比，结果每次都不一样。
+        ImeEngine engine = newEngineFull();
+
+        List<ImeEngine.Candidate> an = engine.candidates("an", 8);
+        assertEquals("打 an 第一位该是「安」，实际：" + an, "安", completeAt(an, 0));
+        assertTrue("英文 an 仍该在候选里（只是往后排），实际：" + an,
+                an.stream().anyMatch(c -> c.word.equals("an")));
+
+        List<ImeEngine.Candidate> me = engine.candidates("me", 8);
+        assertFalse("打 me 时第一位不该是英文，实际：" + me,
+                isAsciiWord(completeAt(me, 0)));
+    }
+
+    /**
+     * 英文词**没打全**（只是前缀）时要往后排，不能顶掉中文。
+     *
+     * `py` 不是任何音节的前缀，所以它走英文那一路，python / pytorch 都会进候选 ——
+     * 但用户只打了两个字母，中文那边「平原」「配有」是更说得通的解释。
+     */
+    @Test
+    public void 英文前缀要排在中文后面() throws IOException {
+        ImeEngine engine = newEngineFull();
+        List<ImeEngine.Candidate> list = engine.candidates("py", 12);
+
+        int firstEnglish = -1;
+        int firstChinese = -1;
+        for (int i = 0; i < list.size(); i++) {
+            if (isAsciiWord(list.get(i).word)) {
+                if (firstEnglish < 0) {
+                    firstEnglish = i;
+                }
+            } else if (firstChinese < 0) {
+                firstChinese = i;
+            }
+        }
+        assertTrue("该有英文候选，实际：" + list, firstEnglish >= 0);
+        assertTrue("该有中文候选，实际：" + list, firstChinese >= 0);
+        assertTrue("英文前缀（第 " + firstEnglish + " 位）不该排在中文（第 "
+                + firstChinese + " 位）前面：" + list, firstEnglish > firstChinese);
+    }
+
+    /** 整串是纯 ASCII 字母的词。 */
+    private static boolean isAsciiWord(String word) {
+        if (word == null || word.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < word.length(); i++) {
+            char c = word.charAt(i);
+            if (c < 'a' || c > 'z') {
+                return false;
+            }
+        }
+        return true;
     }
 }

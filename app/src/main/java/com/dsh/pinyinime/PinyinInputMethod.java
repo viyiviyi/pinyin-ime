@@ -18,6 +18,7 @@ import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
@@ -25,6 +26,7 @@ import android.view.inputmethod.InputConnection;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
@@ -142,7 +144,24 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 候选区、工具排、状态"。面板打开时这条只剩"面板标题 + 返回键盘"，
      * 高度**不跟着变** —— 所以它和候选条永远是同一个高度，切换面板时那一行不跳。
      */
-    private static final int BAR_HEIGHT_DP = 46;
+    private static final int BAR_HEIGHT_DP = 37;
+
+    /**
+     * 拼音浮动条的高度。
+     *
+     * 取的是**压缩前**那一行（46dp）的 2/5。它不再占输入法窗口的高度 —— 见
+     * {@link #composingPopup}：拼音长了、折行了，窗口一点都不动。
+     */
+    private static final int COMPOSING_HEIGHT_DP = 18;
+
+    /**
+     * 拼音条最多折几行。
+     *
+     * 折行会让它朝屏幕上方长高 —— 这是能接受的，因为它浮在窗口外面，
+     * 不影响输入法窗口的高度。但也不能由着它长：打一整句四十个字母的拼音，
+     * 不封顶就会盖掉小半个屏幕。
+     */
+    private static final int COMPOSING_MAX_LINES = 3;
 
     /** 键盘区当前摆的是哪一块。 */
     private static final int PANEL_KEYBOARD = 0;
@@ -188,6 +207,33 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private KeyboardView keyboard;
     private TextView composingView;
     /**
+     * 拼音浮动条所在的弹层。
+     *
+     * 它**不是**根布局的子 View —— 这是这个字段存在的全部理由。早先拼音条是
+     * 根布局里的一行，有它没它输入法窗口的高度差一行：一敲字母窗口就长高、
+     * 拼音上屏窗口又缩回去，宿主应用的输入框跟着上下跳一次。做成弹层之后，
+     * 输入法窗口的高度由候选栏（{@link #BAR_HEIGHT_DP}）+ 键盘 + 底部条决定，
+     * 跟拼音有没有、有多长完全无关。
+     */
+    private PopupWindow composingPopup;
+    /**
+     * 拼音浮层此刻该不该露着。
+     *
+     * 跟 {@code composingPopup.isShowing()} 不是一回事：这里记的是**意图**，
+     * 而弹层真正显示还得等候选栏挂到窗口上（{@code getWindowToken()} 非空）。
+     * 单元测试跑在没有真实窗口的环境里，只能断言这个意图；实际弹出由真机验证。
+     */
+    private boolean composingShown;
+    /**
+     * 浮层宽度重新量过几次。
+     *
+     * 这个计数器存在的唯一目的是让"每次刷新都重新量宽度"这条可测。宽度值本身在
+     * 单元测试里量不准 —— Robolectric 没有真实字体，`measureText` 恒返回 0，
+     * 算出来的永远是兜底宽度，看不出变没变。"有没有重新量"才是那个 bug 的根因：
+     * 第一版只改文字不重新量，宽度就停在第 1 个字母上。
+     */
+    private int composingMeasureCount;
+    /**
      * 面板打开时顶栏左边那个标题。
      *
      * 它取代了原来长在面板内部的那一行标题（设置 / 剪贴板各顶一行，占掉 34dp 还不
@@ -200,10 +246,17 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private LinearLayout toolBar;
     private TextView statusView;
     private LinearLayout modifierBar;
-    private TextView ctrlKeyView;
-    private TextView altKeyView;
-    private TextView shiftKeyView;
-    private TextView clipboardKeyView;
+    /**
+     * 三个粘滞修饰键。类型是 {@link ModifierKeyView} 而不是普通的 TextView ——
+     * "持续长按"那个小圆点画在键的**右上角**，它不是文字的附属物，是键自己的一部分
+     * （见那个类的说明）。
+     */
+    private ModifierKeyView ctrlKeyView;
+    private ModifierKeyView altKeyView;
+    private ModifierKeyView shiftKeyView;
+    private ModifierKeyView clipboardKeyView;
+    /** 底部那一条最右边那个"粘贴"键。作用在输入框上，和剪贴板面板里那个同义。 */
+    private ModifierKeyView pasteKeyView;
 
     private int activePanel = PANEL_KEYBOARD;
 
@@ -225,6 +278,23 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private boolean ctrlSticky;
     private boolean altSticky;
     private boolean shiftSticky;
+    /**
+     * 三个修饰键的"持续长按"状态（上滑切换）。
+     *
+     * 和 {@link #ctrlSticky} 那组是**两回事**，这是这块唯一的复杂点：
+     *
+     *   点亮（点一下）  用完就灭 —— 按一个字母发一次组合键，然后自己复位
+     *   持续（上滑）    一直有效，按多少字母都带着它，直到再上滑一次解除
+     *
+     * 两者可以互相顶掉：点亮之后再上滑就进持续；已经在持续时，**点一下就是取消它**
+     * （见 {@link #toggleModifier}）—— 长按是个开关，"开"和"关"两个动作都该做得出来，
+     * 只让上滑关得掉的话，用户得先想起"这个键是上滑开的"才能把它关掉。
+     */
+    private boolean ctrlLocked;
+    private boolean altLocked;
+    private boolean shiftLocked;
+    /** 修饰键上滑的判定阈值（像素）：手指往上挪过这么多才算上滑。 */
+    private float modifierSwipeSlop;
     /** 光标面板里的"选择"：打开后方向键会按住 shift，用来划选文字。 */
     private boolean selectMode;
 
@@ -302,8 +372,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     @Override
     public void onDestroy() {
         handler.removeCallbacks(saveTask);
+        dismissComposingPopup();
         saveNow();
         super.onDestroy();
+    }
+
+    /**
+     * 输入法窗口被系统藏起来时，把拼音浮层一起收掉。
+     *
+     * 浮层是挂在输入法窗口上的子窗口，理论上父窗口一藏它也跟着藏；这一句是兜底 ——
+     * 万一某个厂商的实现在这一步没把子窗口带走，屏幕上就会留下一串没主的拼音。
+     * 这个方法 API 28 才有，低版本不会调到，那边的父子窗口机制本来也是可靠的。
+     */
+    @Override
+    public void onWindowHidden() {
+        dismissComposingPopup();
+        super.onWindowHidden();
     }
 
     @Override
@@ -317,15 +401,33 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(theme.barBackground);
 
+        // 拼音浮动条。它**不占输入法窗口的高度**，做成贴在上方的一层弹层
+        // （见 {@link #composingPopup}）。
+        //
+        // 早先它是根布局里的一个子 View，拼音一出现整块输入法就往上长一截。
+        // 而输入法窗口一变高，系统就会让宿主应用重新排版，用户正在打字的那个
+        // 输入框跟着上下跳一次 —— 还是每打一个字母跳一次。拼音条只是个提示，
+        // 不该有这个后果，所以它改成浮在候选栏上方、跟布局高度无关的一层。
         composingView = new TextView(this);
-        composingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        composingView.setTextColor(theme.barSubText);
-        composingView.setPadding(dp(12), dp(6), dp(6), dp(6));
-        composingView.setSingleLine(true);
-        composingView.setVisibility(View.GONE);
+        composingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        composingView.setTextColor(theme.barText);
+        composingView.setPadding(dp(12), 0, dp(12), 0);
+        // 折行、最多三行。**折行会让它变高，这没问题** —— 它是浮在窗口外面的
+        // 一层，长高只朝屏幕上方长，输入法窗口一个像素都不动，输入框不会跟着跳。
+        // （这一点和最早那版正好相反：那版它是根布局里的一行，折行就是撑高窗口。）
+        composingView.setMaxLines(COMPOSING_MAX_LINES);
+        composingView.setEllipsize(TextUtils.TruncateAt.START);
+        composingView.setBackgroundColor(theme.barBackground);
+        // 弹层的内容 View 也得有 LayoutParams：手动 measure 它的时候要用到，
+        // 没有就是一句 NullPointerException。
+        composingView.setLayoutParams(new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 面板标题。它和拼音串共用顶栏最左边那一格 —— 面板打开时拼音串收起来、
-        // 标题露出来（见 refreshComposing），两个不会同时占着这一格。
+        // 弹层本身不在这里建。它的宽度要按文字量出来，而文字是输入过程中一直在变的，
+        // 所以推迟到每次要显示的时候再建（见 showComposingPopup）——
+        // PopupWindow 一旦显示，尺寸就定住了，改文字不会让它重新测量。
+
+        // 面板标题。拼音搬走之后这一格就是它自己的了。
         panelTitleView = new TextView(this);
         panelTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         panelTitleView.setTextColor(theme.barText);
@@ -368,9 +470,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         toolBar.setBackgroundColor(theme.barBackground);
         buildToolButtons();
 
+        // 拼音条**不往 rootView 里加**。它挂在 composingPopup 上，浮在候选栏上方，
+        // 这样它占不到输入法窗口一个像素的高度（见 composingPopup 的说明）。
         topBar.addView(panelTitleView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        topBar.addView(composingView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         topBar.addView(scroll, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
@@ -396,10 +498,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         modifierBar = new LinearLayout(this);
         modifierBar.setOrientation(LinearLayout.HORIZONTAL);
         modifierBar.setGravity(Gravity.CENTER_VERTICAL);
-        ctrlKeyView = modifierKey("Ctrl", MOD_CTRL);
-        altKeyView = modifierKey("Alt", MOD_ALT);
-        shiftKeyView = modifierKey("Shift", MOD_SHIFT);
-        clipboardKeyView = modifierKey("剪贴板", -1);
+        modifierSwipeSlop = dp(14);
+        ctrlKeyView = modifierKey("Ctrl", "modifierCtrl", MOD_CTRL);
+        altKeyView = modifierKey("Alt", "modifierAlt", MOD_ALT);
+        shiftKeyView = modifierKey("Shift", "modifierShift", MOD_SHIFT);
+        clipboardKeyView = modifierKey("剪贴板", "clipboard", -1);
         clipboardKeyView.setOnClickListener(v -> {
             // 再点一次就关掉：剪贴板键是这一页唯一的开关，用户想收起来时
             // 伸手够到的还是同一个键 —— 让他先去顶栏找一个"返回键盘"，是白跑一趟
@@ -411,10 +514,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             captureClipboard();
             showPanel(PANEL_CLIPBOARD);
         });
+        // 粘贴：直接对输入框动手，和剪贴板面板 / 光标面板里那两个"粘贴"同义
+        pasteKeyView = modifierKey("粘贴", "paste", -1);
+        pasteKeyView.setOnClickListener(v -> contextMenu(android.R.id.paste));
+        // 五个键**同宽**。剪贴板原来是 1.3 倍宽（那时只有四个键，让它多一点方便点按），
+        // 加上粘贴之后五个同宽才齐整 —— 那点宽度差摆在一条上是看得出来的。
         addWithWeight(modifierBar, ctrlKeyView, 1f);
         addWithWeight(modifierBar, altKeyView, 1f);
         addWithWeight(modifierBar, shiftKeyView, 1f);
-        addWithWeight(modifierBar, clipboardKeyView, 1.3f);
+        addWithWeight(modifierBar, clipboardKeyView, 1f);
+        addWithWeight(modifierBar, pasteKeyView, 1f);
         // 每个键左右留条缝，不然圆角背景会连成一条
         for (int i = 0; i < modifierBar.getChildCount(); i++) {
             View child = modifierBar.getChildAt(i);
@@ -518,8 +627,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             ImeEngine created = null;
             String failure = null;
             try {
-                try (InputStream dictIn = getAssets().open("pinyin.dict")) {
-                    created = ImeEngine.create(dictIn, openModelInput(), readFuzzySetting());
+                try (InputStream dictIn = getAssets().open("pinyin.dict");
+                     InputStream englishIn = openEnglishInput()) {
+                    created = ImeEngine.create(dictIn, openModelInput(), englishIn,
+                            readFuzzySetting());
                 }
             } catch (Exception modelProblem) {
                 // 模型文件坏了、或者和词库对不上（改过词库没重训），绝不能因此
@@ -531,8 +642,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     Log.w(TAG, "旧的模型文件删不掉，下次启动可能还会失败一次");
                 }
                 try {
-                    try (InputStream dictIn = getAssets().open("pinyin.dict")) {
-                        created = ImeEngine.create(dictIn, null, readFuzzySetting());
+                    try (InputStream dictIn = getAssets().open("pinyin.dict");
+                         InputStream englishIn = openEnglishInput()) {
+                        created = ImeEngine.create(dictIn, null, englishIn, readFuzzySetting());
                     }
                 } catch (Exception fatal) {
                     failure = fatal.getMessage() == null
@@ -583,6 +695,19 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return getAssets().open("pinyin.model");
         } catch (IOException e) {
             Log.w(TAG, "没有内置模型，从零开始学", e);
+            return null;
+        }
+    }
+
+    /**
+     * 英文候选词表。没有它也照样能跑 —— 只是打 `python`、`dsh` 这些词的时候
+     * 没有英文候选，中文那一套不受影响。
+     */
+    private InputStream openEnglishInput() {
+        try {
+            return getAssets().open("english-words.txt");
+        } catch (IOException e) {
+            Log.w(TAG, "没有英文词表，英文候选这一路关掉", e);
             return null;
         }
     }
@@ -719,21 +844,109 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     private void refreshComposing() {
+        // 只看 composingView：弹层本身是延迟创建的（要按文字量宽度），
+        // 拿 composingPopup 当准入条件会让这里每次都提前返回，拼音一个字都设不进去。
         if (composingView == null) {
             return;
         }
         if (composing.isEmpty()) {
             editCursor = -1;
-        } else {
-            composingView.setText(markedComposing());
+            dismissComposingPopup();
+            return;
         }
-        // 面板打开时这一格让给面板标题（见 panelTitleText）：面板开着的时候候选栏
-        // 整个收起来了，拼音也选不了字；而顶栏右边此刻挂着"复制 / 粘贴 / 返回键盘"，
-        // 剪贴板面板那三个按钮已经把这一条占得紧，再塞一个拼音串进去就会把按钮压没。
-        // 拼音串本身不会丢，一回到键盘就原样露出来。
-        composingView.setVisibility(
-                activePanel == PANEL_KEYBOARD && !composing.isEmpty()
-                        ? View.VISIBLE : View.GONE);
+        composingView.setText(markedComposing());
+        // 面板打开时拼音照样露着。它在候选栏上方单独一层，跟面板标题不在同一格，
+        // 没有"让位"这回事；而用户在设置面板里调键盘高度、在剪贴板面板里翻条目时，
+        // 手底下那串拼音并没有消失，把它藏起来只会让人不知道当前在拼什么。
+        showComposingPopup();
+    }
+
+    /**
+     * 把拼音条浮到候选栏上方。
+     *
+     * 两处口径都要对，否则表现会很怪：
+     *
+     * 1. **位置**：`showAsDropDown` 是"弹层左上角 = 锚点左下角 + (xoff, yoff)"，
+     *    所以往上挪的距离是**候选栏高度 + 弹层高度** —— 少算候选栏那一截，
+     *    弹层就会压在候选词上。
+     *
+     * 2. **宽度**：弹层一旦显示出来，尺寸就定住了，之后改 TextView 的文字
+     *    **不会**让它重新测量。第一版就是这么坏的：第一次显示时只有一个字母，
+     *    宽度就按一个字母定死，后面打到两个字母以上，文字被
+     *    {@code TruncateAt.START} 整条省略，屏幕上什么都不剩。
+     *    所以每次刷新都要重新量一遍宽度，已经显示的话用 `update` 改尺寸
+     *    （只改尺寸不改位置，左边缘不动）。
+     */
+    private void showComposingPopup() {
+        composingShown = true;
+        if (composingView == null) {
+            return;
+        }
+        // 先把尺寸量出来。量尺寸不依赖窗口，所以放在窗口检查**前面** ——
+        // 反过来的话，没有窗口时连量都不量，尺寸就永远不会更新了。
+        int[] size = measureComposing();
+        int width = size[0];
+        int height = size[1];
+        if (topBar == null || topBar.getWindowToken() == null) {
+            return;
+        }
+        if (composingPopup != null && composingPopup.isShowing()) {
+            // 只改尺寸、不改位置：左边缘贴着候选栏，宽度和高度随文字增减
+            composingPopup.update(width, height);
+            return;
+        }
+        // 没在显示的时候得重建一个 —— PopupWindow 没有 setWidth，尺寸只能在
+        // 构造函数里给。重建很轻（就是一个窗口对象），而且只在"从没有拼音到有拼音"
+        // 这一步发生，不在每次按键上。
+        composingPopup = newComposingPopup(width, height);
+        // 往上挪"候选栏高度 + 弹层高度"：弹层的**底边**因此贴着候选栏的上边缘。
+        // 折行多出来的高度全部朝屏幕上方长，候选栏和键盘一动不动。
+        composingPopup.showAsDropDown(topBar, 0, -(dp(BAR_HEIGHT_DP) + height));
+    }
+
+    /** 建一个拼音浮层。尺寸只能从这里给，理由见 {@link #showComposingPopup}。 */
+    private PopupWindow newComposingPopup(int width, int height) {
+        PopupWindow popup = new PopupWindow(composingView, width, height);
+        // 弹层按定义就画在锚点之外，不关裁剪它根本露不出来
+        popup.setClippingEnabled(false);
+        popup.setFocusable(false);
+        popup.setTouchable(false);
+        popup.setBackgroundDrawable(null);
+        popup.setOutsideTouchable(false);
+        return popup;
+    }
+
+    /**
+     * 量一次拼音条的尺寸：宽度随文字走，宽到装不下就折行、高度朝上长。
+     *
+     * 宽度上限是必需的：整句拼音能有三四十个字母，不封顶就横着铺满整个屏幕。
+     * 到了上限就在那之内折行（最多 {@link #COMPOSING_MAX_LINES} 行），行数也满了
+     * 才从**开头**省略 —— 逐字输入时用户盯的是末尾那一段，留它比留开头有用。
+     *
+     * @return {宽, 高}，单位都是像素
+     */
+    private int[] measureComposing() {
+        composingMeasureCount++;
+        int cap = composingWidthCap();
+        composingView.setMaxWidth(cap);
+        composingView.measure(
+                View.MeasureSpec.makeMeasureSpec(cap, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int width = Math.max(dp(48), Math.min(composingView.getMeasuredWidth(), cap));
+        int height = Math.max(dp(COMPOSING_HEIGHT_DP), composingView.getMeasuredHeight());
+        return new int[]{width, height};
+    }
+
+    /** 拼音条宽度的上限：屏宽的九成。 */
+    private int composingWidthCap() {
+        return (int) (getResources().getDisplayMetrics().widthPixels * 0.9f);
+    }
+
+    private void dismissComposingPopup() {
+        composingShown = false;
+        if (composingPopup != null && composingPopup.isShowing()) {
+            composingPopup.dismiss();
+        }
     }
 
     /**
@@ -894,7 +1107,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setText(suggestion.word);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         view.setTextColor(theme.barText);
-        view.setPadding(dp(14), dp(9), dp(14), dp(9));
+        // 和候选词同一套尺寸：它们本来就该长得一样，见 makeCandidateView 的说明
+        view.setPadding(dp(14), dp(4), dp(14), dp(4));
         view.setTag(TAG_SUGGESTION);
         view.setOnClickListener(v -> commitSuggestion(suggestion.word));
         return view;
@@ -1082,7 +1296,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setText(candidate.fromCorrection ? "★" + candidate.word : candidate.word);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         view.setTextColor(candidate.fromCorrection ? theme.accent : theme.barText);
-        view.setPadding(dp(14), dp(9), dp(14), dp(9));
+        // 上下留 4dp 就够。原来是 9dp —— 那时候选栏还是 46dp，装得下
+        // "20sp 字（行高约 26dp）+ 18dp"；栏压到 37dp 之后这一条就超了，
+        // 候选词的下半截被裁掉。留白不能比内容还占地方。
+        view.setPadding(dp(14), dp(4), dp(14), dp(4));
         if (candidate.appPreferred) {
             // 在当前应用里特别常用的词，底色浅一点
             GradientDrawable bg = new GradientDrawable();
@@ -1146,7 +1363,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             candidateScroll.setBackgroundColor(theme.barBackground);
         }
         if (composingView != null) {
-            composingView.setTextColor(theme.barSubText);
+            composingView.setTextColor(theme.barText);
+            composingView.setBackgroundColor(theme.barBackground);
         }
         if (panelTitleView != null) {
             // 标题是这一条上的"屏名"，比旁边那些灰按钮重一档
@@ -1770,16 +1988,78 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     // ------------------------------------------------------ 修饰键条 ----
 
-    private TextView modifierKey(String label, int which) {
-        TextView view = new TextView(this);
+    private ModifierKeyView modifierKey(String label, String tag, int which) {
+        ModifierKeyView view = new ModifierKeyView(this);
         view.setText(label);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         view.setGravity(Gravity.CENTER);
-        view.setTag(which < 0 ? "clipboard" : modifierTag(which));
+        view.setTag(tag);
         if (which >= 0) {
-            view.setOnClickListener(v -> toggleModifier(which));
+            // 点一下 = 点亮（用完即灭），已经持续亮着的时候点一下 = 取消持续；
+            // 上滑 = 切换持续长按。见 ModifierTouch。
+            view.setOnTouchListener(new ModifierTouch(which));
+            // 右上角那个小圆点：平时淡着（"这个键能上滑"），持续长按时高亮。
+            // 离键角留得比圆角半径远一点，免得点落在被切掉的那个角上。
+            view.setDotMetrics(dp(2.5f), dp(7f));
+            view.setDotColors(idleDotColor(), activeTextColor());
         }
         return view;
+    }
+
+    /**
+     * 修饰键的触摸处理：上滑切换"持续长按"，其余算点击。
+     *
+     * 不能只挂个 OnClickListener 再补一个 OnTouchListener —— 后者返回 false 的话
+     * 后续的 MOVE / UP 根本收不到，认不出上滑；返回 true 又会把点击吃掉。
+     * 所以这一段整个接管：DOWN 记位置，MOVE 看有没有往上走，UP 决定是哪种。
+     */
+    private final class ModifierTouch implements View.OnTouchListener {
+        private final int which;
+        private float downY;
+        private boolean swiped;
+
+        ModifierTouch(int which) {
+            this.which = which;
+        }
+
+        @Override
+        public boolean onTouch(View v, MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downY = event.getY();
+                    swiped = false;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (downY - event.getY() > modifierSwipeSlop) {
+                        swiped = true;
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (swiped) {
+                        toggleModifierLock(which);
+                    } else {
+                        toggleModifier(which);
+                    }
+                    return true;
+                default:
+                    return true;
+            }
+        }
+    }
+
+    /**
+     * 上滑：切换"持续长按"。
+     *
+     * 进持续状态时把"点亮"清掉 —— 两个状态同时亮着没有意义，而持续的语义
+     * （一直带着这个修饰键）本来就包含点亮那个（这次按键带它）。
+     */
+    private void toggleModifierLock(int which) {
+        boolean locked = !isModifierLocked(which);
+        setModifierLocked(which, locked);
+        if (locked) {
+            setModifierSticky(which, false);
+        }
+        refreshModifiers();
     }
 
     private static String modifierTag(int which) {
@@ -1793,22 +2073,80 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
     }
 
+    /**
+     * 点一下。
+     *
+     * 平时是"点亮"（发完一个组合键就灭）；**已经处在持续长按里的时候，这一下是取消**。
+     *
+     * 持续长按是个开关，开和关两个动作都该做得出来。原来只有上滑关得掉，于是用户上滑
+     * 打开之后想关，得先想起"这个键是上滑开的" —— 而手在屏幕上最自然的动作是点一下。
+     * 点亮那个状态本身仍然是"再点一下灭掉"，两条路不冲突：先看有没有持续，没有才试点亮。
+     */
     private void toggleModifier(int which) {
-        switch (which) {
-            case MOD_CTRL:
-                ctrlSticky = !ctrlSticky;
-                break;
-            case MOD_ALT:
-                altSticky = !altSticky;
-                break;
-            default:
-                shiftSticky = !shiftSticky;
-                break;
+        if (isModifierLocked(which)) {
+            setModifierLocked(which, false);
+            setModifierSticky(which, false);
+        } else {
+            setModifierSticky(which, !isModifierSticky(which));
         }
         refreshModifiers();
     }
 
+    /** 这个修饰键此刻是不是"持续长按"。 */
+    private boolean isModifierLocked(int which) {
+        switch (which) {
+            case MOD_CTRL:
+                return ctrlLocked;
+            case MOD_ALT:
+                return altLocked;
+            default:
+                return shiftLocked;
+        }
+    }
+
+    private void setModifierLocked(int which, boolean locked) {
+        switch (which) {
+            case MOD_CTRL:
+                ctrlLocked = locked;
+                break;
+            case MOD_ALT:
+                altLocked = locked;
+                break;
+            default:
+                shiftLocked = locked;
+                break;
+        }
+    }
+
+    /** 这个修饰键此刻是不是"点亮"。 */
+    private boolean isModifierSticky(int which) {
+        switch (which) {
+            case MOD_CTRL:
+                return ctrlSticky;
+            case MOD_ALT:
+                return altSticky;
+            default:
+                return shiftSticky;
+        }
+    }
+
+    private void setModifierSticky(int which, boolean sticky) {
+        switch (which) {
+            case MOD_CTRL:
+                ctrlSticky = sticky;
+                break;
+            case MOD_ALT:
+                altSticky = sticky;
+                break;
+            default:
+                shiftSticky = sticky;
+                break;
+        }
+    }
+
     private void clearModifiers() {
+        // 只清"点亮"。**持续长按不清** —— 那是用户上滑明确定下来的状态，
+        // 要是按一个字母就没了，它和"点亮"就没有区别了。
         ctrlSticky = false;
         altSticky = false;
         shiftSticky = false;
@@ -1816,29 +2154,64 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     private boolean hasStickyModifier() {
-        return ctrlSticky || altSticky || shiftSticky;
+        return ctrlSticky || altSticky || shiftSticky
+                || ctrlLocked || altLocked || shiftLocked;
     }
 
     private void refreshModifiers() {
         if (modifierBar != null) {
             modifierBar.setBackgroundColor(theme.barBackground);
         }
-        styleModifierKey(ctrlKeyView, ctrlSticky);
-        styleModifierKey(altKeyView, altSticky);
-        styleModifierKey(shiftKeyView, shiftSticky);
-        // 剪贴板键不参与粘滞，但底色跟着主题走
-        styleModifierKey(clipboardKeyView, false);
+        styleModifierKey(ctrlKeyView, ctrlSticky, ctrlLocked);
+        styleModifierKey(altKeyView, altSticky, altLocked);
+        styleModifierKey(shiftKeyView, shiftSticky, shiftLocked);
+        // 剪贴板和粘贴不参与粘滞，就是两个普通按钮
+        stylePlainKey(clipboardKeyView);
+        stylePlainKey(pasteKeyView);
     }
 
-    private void styleModifierKey(TextView view, boolean active) {
+    /**
+     * 画一个修饰键。
+     *
+     * @param active 点亮（点一下，用完即灭）
+     * @param locked 持续长按（上滑切换，点一下取消）
+     */
+    private void styleModifierKey(ModifierKeyView view, boolean active, boolean locked) {
         if (view == null) {
             return;
         }
+        paintKey(view, active || locked);
+        // 右上角那个小圆点：持续长按时高亮。
+        //
+        // 点亮和持续用的都是同一个强调色底，光看底色分不出是哪种 —— 可这两种手感
+        // 完全不同（一个用完就灭、一个一直有效），必须有个东西能一眼分开。
+        // 它画在**键的右上角**，不是文字下面：位置按键自己的宽高算，文字有多长、
+        // 键有多宽都影响不到它（见 ModifierKeyView）。
+        view.setDotColors(idleDotColor(), activeTextColor());
+        view.setDotLocked(locked);
+    }
+
+    /** 剪贴板 / 粘贴这种不参与粘滞的普通键：只有一块底色，不带标记点。 */
+    private void stylePlainKey(ModifierKeyView view) {
+        if (view == null) {
+            return;
+        }
+        paintKey(view, false);
+        view.setDotMetrics(0f, 0f);
+        view.setDotLocked(false);
+    }
+
+    private void paintKey(TextView view, boolean highlighted) {
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(active ? theme.accent : theme.panelKey);
+        bg.setColor(highlighted ? theme.accent : theme.panelKey);
         bg.setCornerRadius(dp(6));
         view.setBackground(bg);
-        view.setTextColor(active ? activeTextColor() : theme.barSubText);
+        view.setTextColor(highlighted ? activeTextColor() : theme.barSubText);
+    }
+
+    /** 没在持续长按时那个点的颜色：留着形，但压得很淡，不至于抢眼。 */
+    private int idleDotColor() {
+        return (theme.barSubText & 0x00FFFFFF) | 0x40000000;
     }
 
     // ------------------------------------------------------------ 按键 ----
@@ -2053,23 +2426,76 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     // -------------------------------------------------- 光标与组合键 ----
 
-    /** 候选栏上的左右箭头：把光标挪一格。 */
+    /**
+     * 候选栏上的左右箭头：把光标挪一格。
+     *
+     * **底部那条上压着的 Ctrl / Alt / Shift 要跟着一起发出去**（见 {@link #modifierMeta}）。
+     * 这两个键长在候选栏上、修饰键条就在它们下面，用户按住 Shift 再点 →，要的是"选中
+     * 右边一个字"，而不是"光标往右走一格" —— 发一个不带修饰位的裸方向键，那个 Shift
+     * 就等于白按了，还得回头去用光标面板那个"选择"开关。
+     *
+     * 发完跟字母键一样把"点亮"清掉（持续长按不清，见 {@link #clearModifiers}）。
+     */
     private void moveCursor(int direction) {
-        sendKey(direction < 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT);
+        int keyCode = direction < 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
+        int meta = modifierMeta();
+        if (meta == 0) {
+            sendKey(keyCode);
+            return;
+        }
+        sendKeyWithMeta(keyCode, meta);
+        clearModifiers();
     }
 
     private void sendKey(int keyCode) {
         sendDownUpKeyEvents(keyCode);
     }
 
-    /** 方向键单独处理：光标面板的"选择"模式要给它们带上 shift。 */
+    /**
+     * 把底部那三个粘滞修饰键（点亮 + 持续长按，共六种状态）拼成一个 metaState。
+     *
+     * 拼法只有这一处：字母走 {@link #sendModifiedKey}、方向键走这里，两边的位定义
+     * 要是各写一份，迟早会出现"Ctrl+A 是组合键、Ctrl+← 不是"这种对不上的情况。
+     */
+    private int modifierMeta() {
+        int meta = 0;
+        if (ctrlSticky || ctrlLocked) {
+            meta |= KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
+        }
+        if (altSticky || altLocked) {
+            meta |= KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON;
+        }
+        if (shiftSticky || shiftLocked) {
+            meta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
+        }
+        return meta;
+    }
+
+    /** 发一个带修饰位的按键，按下和抬起都带上 —— 只给按下带，编辑器认不出来。 */
+    private void sendKeyWithMeta(int keyCode, int meta) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
+        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta));
+    }
+
+    /**
+     * 方向键单独处理：光标面板的"选择"模式要给它们带上 shift，
+     * 底部那三个修饰键（Ctrl / Alt / Shift）也一起算进去。
+     */
     private void sendArrow(int keyCode) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) {
             return;
         }
-        int meta = selectMode
-                ? (KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON) : 0;
+        // "选择"就是按住 shift 划选，它和用户自己按住的 Shift 是同一件事
+        int meta = modifierMeta();
+        if (selectMode) {
+            meta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
+        }
         long now = SystemClock.uptimeMillis();
         ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
         ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta));
@@ -2100,16 +2526,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             commitText(String.valueOf(c));
             return;
         }
-        int meta = 0;
-        if (ctrlSticky) {
-            meta |= KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
-        }
-        if (altSticky) {
-            meta |= KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON;
-        }
-        if (shiftSticky) {
-            meta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
-        }
+        int meta = modifierMeta();
         long now = SystemClock.uptimeMillis();
         ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
         ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta));
@@ -2275,6 +2692,61 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     String composingViewTextForTest() {
         return composingView == null || composingView.getText() == null
                 ? "" : composingView.getText().toString();
+    }
+
+    /** 拼音浮动条的内容 View。它挂在弹层上，**不是**根布局的子 View。 */
+    View composingBarForTest() {
+        return composingView;
+    }
+
+    /** 拼音浮层此刻该不该露着。真机上还要等候选栏挂上窗口才真的弹出来。 */
+    boolean composingShownForTest() {
+        return composingShown;
+    }
+
+    /** 拼音浮层的**最小**高度（像素）。折行时实际高度比它大。 */
+    int composingHeightForTest() {
+        return dp(COMPOSING_HEIGHT_DP);
+    }
+
+    /** 浮层最多折几行。 */
+    int composingMaxLinesForTest() {
+        return COMPOSING_MAX_LINES;
+    }
+
+    /** 浮层宽度重新量过几次。见 {@link #composingMeasureCount}。 */
+    int composingMeasureCountForTest() {
+        return composingMeasureCount;
+    }
+
+    /** 浮层宽度的上限（屏宽的九成）。 */
+    int composingWidthCapForTest() {
+        return composingWidthCap();
+    }
+
+    /**
+     * 候选词上下留白之和（像素）。
+     *
+     * 量留白而不是量高度：候选词的自然高度依赖字体度量，而单元测试跑在没有真实
+     * 字体的环境里，那个数不可信。留白是写死的，量得准，而且"留白比内容还占
+     * 地方"正是候选栏压缩之后把文字顶破的原因。
+     */
+    int candidateVerticalPaddingForTest() {
+        if (candidateBar == null) {
+            return -1;
+        }
+        for (int i = 0; i < candidateBar.getChildCount(); i++) {
+            View child = candidateBar.getChildAt(i);
+            if (TAG_CANDIDATE.equals(child.getTag())) {
+                return child.getPaddingTop() + child.getPaddingBottom();
+            }
+        }
+        return -1;
+    }
+
+    /** 候选栏那一条的高度（像素）。 */
+    int barHeightForTest() {
+        return dp(BAR_HEIGHT_DP);
     }
 
     /** 顶栏左边那个面板标题此刻的文字。没开面板时是空串。 */
@@ -2504,6 +2976,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return modifierBar == null ? null : modifierBar.findViewWithTag(tag);
     }
 
+    /** 底部条上某个修饰键的视图 —— 右上角那个标识要量它的位置。 */
+    ModifierKeyView modifierViewForTest(Object tag) {
+        View found = findInModifierBarForTest(tag);
+        return found instanceof ModifierKeyView ? (ModifierKeyView) found : null;
+    }
+
     /** 相当于点了键盘区面板上的某个键（按文字找）。 */
     void clickInKeyboardAreaForTest(String label) {
         if (keyboardArea == null) {
@@ -2659,7 +3137,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return MOD_SHIFT;
     }
 
-    /** 底部条上那四个键的文字。 */
+    /** 底部条上那五个键的文字。 */
     List<String> visibleModifiersForTest() {
         java.util.List<String> out = new java.util.ArrayList<>();
         if (modifierBar == null) {
@@ -2672,6 +3150,97 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             }
         }
         return out;
+    }
+
+    /**
+     * 底部条上每个键的**布局权重**，按文字索引。
+     *
+     * 不量像素宽：LinearLayout 里等权就是等宽，而像素宽要先 layout 过才有值，
+     * 单元测试里那一步不一定跑过。权重是写死的，量得准。
+     */
+    java.util.Map<String, Float> modifierWeightsForTest() {
+        java.util.Map<String, Float> out = new java.util.LinkedHashMap<>();
+        if (modifierBar == null) {
+            return out;
+        }
+        for (int i = 0; i < modifierBar.getChildCount(); i++) {
+            View child = modifierBar.getChildAt(i);
+            if (!(child instanceof TextView)) {
+                continue;
+            }
+            ViewGroup.LayoutParams raw = child.getLayoutParams();
+            if (raw instanceof LinearLayout.LayoutParams) {
+                out.put(((TextView) child).getText().toString(),
+                        ((LinearLayout.LayoutParams) raw).weight);
+            }
+        }
+        return out;
+    }
+
+    /** 上滑某个修饰键（测试用）：切换"持续长按"。 */
+    void swipeModifierForTest(String label) {
+        if (modifierBar == null) {
+            return;
+        }
+        for (int i = 0; i < modifierBar.getChildCount(); i++) {
+            View child = modifierBar.getChildAt(i);
+            if (!(child instanceof TextView)
+                    || !label.equals(((TextView) child).getText().toString())) {
+                continue;
+            }
+            long t = SystemClock.uptimeMillis();
+            float x = Math.max(1f, child.getWidth() / 2f);
+            float y = Math.max(1f, child.getHeight() / 2f);
+            child.dispatchTouchEvent(MotionEvent.obtain(
+                    t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+            child.dispatchTouchEvent(MotionEvent.obtain(
+                    t, t + 10, MotionEvent.ACTION_MOVE, x, y - modifierSwipeSlop - 1, 0));
+            child.dispatchTouchEvent(MotionEvent.obtain(
+                    t, t + 20, MotionEvent.ACTION_UP, x, y - modifierSwipeSlop - 1, 0));
+            return;
+        }
+    }
+
+    /** 点一下某个修饰键（测试用）：不滑动，走的就是"点亮 / 取消持续"那条路。 */
+    void tapModifierForTest(String label) {
+        View child = modifierChild(label);
+        if (child == null) {
+            return;
+        }
+        long t = SystemClock.uptimeMillis();
+        float x = Math.max(1f, child.getWidth() / 2f);
+        float y = Math.max(1f, child.getHeight() / 2f);
+        child.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        child.dispatchTouchEvent(MotionEvent.obtain(t, t + 20, MotionEvent.ACTION_UP, x, y, 0));
+    }
+
+    /** 底部那条里文字是 label 的那个键。 */
+    private View modifierChild(String label) {
+        if (modifierBar == null) {
+            return null;
+        }
+        for (int i = 0; i < modifierBar.getChildCount(); i++) {
+            View child = modifierBar.getChildAt(i);
+            if (child instanceof TextView
+                    && label.equals(((TextView) child).getText().toString())) {
+                return child;
+            }
+        }
+        return null;
+    }
+
+    /** 某个修饰键此刻是不是"持续长按"。 */
+    boolean modifierLockedForTest(String label) {
+        if ("Ctrl".equals(label)) {
+            return ctrlLocked;
+        }
+        if ("Alt".equals(label)) {
+            return altLocked;
+        }
+        if ("Shift".equals(label)) {
+            return shiftLocked;
+        }
+        return false;
     }
 
     void captureClipboardForTest() {

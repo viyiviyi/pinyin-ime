@@ -4,77 +4,76 @@ import java.util.Arrays;
 import java.util.Random;
 
 /**
- * 端侧可训练的语言模型（字级）。
+ * 端侧可训练的语言模型（token 级）。
  *
- * 任务：给定「上一个上屏的词 + 当前所在的应用」，给一个候选**词**打分。
- * 词不占输出层的行 —— 模型里只有字向量，词的向量由组成它的字拼出来：
+ * 任务：给定前面 WINDOW 个 token，给当前位置**每一个可能 token** 打分。
  *
- *     x    = concat( mean(E[c] for c in 上一个词), A[应用] )     48 维
- *     h    = tanh(W1 x + b1)                                     48 维
- *     s(w) = mean(O[c] for c in w) · h
+ *     x     = concat( E[t-K+1], ..., E[t-1] )      1152 维（K = 6，按位置拼接）
+ *     h     = tanh(W1 x + b1)                       448 维
+ *     s(tok) = O[tok] · h
  *
- * 这么做的直接好处是**词表外的词也能打分**：用户造出来的「今天天气」不在任何
- * 词表里，但它的每个字都在字表里，照样能拼出向量、拿到有意义的分数，还能跟着
- * 在线学习一起更新。词级输出层对这种词只能返回 0，学也学不到（正样本下标是 -1）。
+ * 这就是"读成一个句子"的能力：`因为` 后面该接什么、`今天` 后面是 `天气` 还是
+ * `气天`，全在这个 h 里。上一版的输入是"上一个词的字嵌入均值"，均值对字序
+ * 不敏感，「天气」和「气天」拿到同样的分数 —— 那是它做不到长句的根本原因。
  *
- * 两条学习线索都在这里落地：
- *   - 应用内词频：应用是被嵌入进模型的，同一个词在微信和在文档里会拿到不同的
- *     分数，而且这个差异是各自学出来的，不用手工写规则。
- *   - 输错纠正：用户退格重选时，拿"他最后真正想要的那个词"当正样本、
- *     拿"他刚刚否掉的那个词"当负样本，对同一个上下文做一次更新。
+ * 它**不产生候选**，也不决定"能打哪些字"。候选是解码器算的：拼音串切成音节
+ * 位置，每个位置给出候选字集合，模型只在这个集合里挑。所以这个类不需要知道
+ * 拼音的存在，它只管"读起来像不像话"。
  *
- * 训练用采样 softmax：只对正样本和少量负样本做归一化。输出层虽然只有 6000 行，
- * 但每敲一个词都把 6000 个字向量过一遍仍是浪费 —— 真正需要区分开的，只有同时
- * 摆在候选栏上的那几个词。
+ * 训练用采样 softmax：只对正样本和少量负样本做归一化。输出层有 7000 行，
+ * 而真正需要区分开的，只有同时摆在候选栏上的那几个字。
+ *
+ * 在线学习拿到的监督信号和上一版一样干净：用户选中的那个词是正样本，同时
+ * 摆在候选栏上却没被选中的那些是负样本；如果这次是一次纠错，被否掉的那个词
+ * 还要额外压一次。
  */
 public final class NeuralRanker {
 
-    /** 一次前向的结果，可以拿它给任意多个词打分。 */
+    /** 一次前向的结果。可以拿它给任意多个 token 打分。 */
     public static final class Context {
-        final float[] hidden;
+        /** 生成这个状态用的历史 token（可能比窗口长，前向只用最后 WINDOW 个）。 */
+        final int[] history;
+        /** 隐层输入：前 WINDOW 个 token 的嵌入拼接，历史不足时前面补零。 */
         final float[] input;
-        final int[] prevChars;
-        final int appSlot;
+        /** 隐层激活值。 */
+        final float[] hidden;
 
-        Context(int[] prevChars, int appSlot) {
-            this.hidden = new float[ModelConfig.HIDDEN];
+        Context(int[] history) {
+            this.history = history;
             this.input = new float[ModelConfig.INPUT];
-            this.prevChars = prevChars;
-            this.appSlot = appSlot;
+            this.hidden = new float[ModelConfig.HIDDEN];
         }
     }
 
-    private final int charCount;
+    private final int tokenCount;
     private final int unknown;
 
-    private final float[] embed;     // CHARS × EMBED   字输入嵌入
-    private final float[] outVec;    // CHARS × HIDDEN  字输出向量
-    private final float[] appEmbed;  // APP_SLOTS × APP_EMBED
-    private final float[] w1;        // HIDDEN × INPUT
-    private final float[] b1;        // HIDDEN
+    private final float[] embed;    // CHARS × EMBED   token 输入嵌入
+    private final float[] outVec;   // CHARS × HIDDEN  token 输出向量
+    private final float[] w1;       // HIDDEN × INPUT
+    private final float[] b1;       // HIDDEN
 
     // 训练用的临时缓冲，避免每次更新都分配数组
     private final float[] gradHidden = new float[ModelConfig.HIDDEN];
     private final float[] gradZ = new float[ModelConfig.HIDDEN];
     private final float[] gradInput = new float[ModelConfig.INPUT];
     private float[] sampleScores = new float[16];
-    private float[] sampleGrads = new float[16];
+    private float[] sampleTargets = new float[16];
 
-    /** 用默认字表大小随机初始化。 */
+    /** 用当前形状随机初始化。 */
     public NeuralRanker() {
         this(ModelConfig.CHARS, 20240101L);
     }
 
-    public NeuralRanker(int charCount, long seed) {
-        if (charCount < 2) {
-            throw new IllegalArgumentException("字表至少要有 2 个槽位：" + charCount);
+    public NeuralRanker(int tokenCount, long seed) {
+        if (tokenCount < 2) {
+            throw new IllegalArgumentException("token 表至少要有 2 个槽位：" + tokenCount);
         }
-        this.charCount = charCount;
-        this.unknown = charCount - 1;
+        this.tokenCount = tokenCount;
+        this.unknown = tokenCount - 1;
         Random rnd = new Random(seed);
-        this.embed = randomArray(charCount * ModelConfig.EMBED, 0.08f, rnd);
-        this.outVec = randomArray(charCount * ModelConfig.HIDDEN, 0.05f, rnd);
-        this.appEmbed = randomArray(ModelConfig.APP_SLOTS * ModelConfig.APP_EMBED, 0.08f, rnd);
+        this.embed = randomArray(tokenCount * ModelConfig.EMBED, 0.08f, rnd);
+        this.outVec = randomArray(tokenCount * ModelConfig.HIDDEN, 0.05f, rnd);
         // Xavier 初始化：输入维度越大，初始权重越小，否则激活值会饱和
         this.w1 = randomArray(ModelConfig.HIDDEN * ModelConfig.INPUT,
                 (float) Math.sqrt(2.0 / ModelConfig.INPUT), rnd);
@@ -89,40 +88,40 @@ public final class NeuralRanker {
         return out;
     }
 
-    /** 输出层的行数，也就是字表大小。 */
-    public int charCount() {
-        return charCount;
+    /** 输出层的行数，也就是 token 表大小。 */
+    public int tokenCount() {
+        return tokenCount;
     }
 
-    /** 把可能是越界的字下标收敛到合法范围。 */
-    private int valid(int c) {
-        return (c < 0 || c >= charCount) ? unknown : c;
+    /** 把可能是越界的 token 下标收敛到合法范围。 */
+    private int valid(int t) {
+        return (t < 0 || t >= tokenCount) ? unknown : t;
     }
 
     // ------------------------------------------------------------ 前向 ----
 
     /**
-     * 算出当前上下文的隐层表示。
+     * 算出"读过这段历史之后"的状态。
      *
-     * @param prevChars 上一个上屏的词的**字下标序列**；没有上文时传 null 或空数组
-     * @param appSlot   当前应用占用的槽位
+     * @param history 前面出现过的 token 序列；为空表示这是句子开头，
+     *                此时输入整段为零向量，模型只剩偏置 b1 —— 也就是
+     *                "一个句子最可能以什么字开头"这个先验。
      */
-    public Context context(int[] prevChars, int appSlot) {
-        Context ctx = new Context(prevChars, appSlot);
+    public Context context(int[] history) {
+        Context ctx = new Context(history);
+        int n = history == null ? 0 : history.length;
+        int take = Math.min(n, ModelConfig.WINDOW);
+        int start = n - take;
+        // 历史不足一个窗口时，靠前的槽位留零：位置是有意义的，
+        // 「刚才才说过」和「很久以前说过」不该被折成同一个输入。
+        int slot0 = ModelConfig.WINDOW - take;
+        for (int j = 0; j < take; j++) {
+            int t = valid(history[start + j]);
+            System.arraycopy(embed, t * ModelConfig.EMBED,
+                    ctx.input, (slot0 + j) * ModelConfig.EMBED, ModelConfig.EMBED);
+        }
+
         float[] x = ctx.input;
-        if (prevChars != null && prevChars.length > 0) {
-            float scale = 1f / prevChars.length;
-            for (int c : prevChars) {
-                int base = valid(c) * ModelConfig.EMBED;
-                for (int j = 0; j < ModelConfig.EMBED; j++) {
-                    x[j] += embed[base + j] * scale;
-                }
-            }
-        }
-        if (appSlot >= 0 && appSlot < ModelConfig.APP_SLOTS) {
-            System.arraycopy(appEmbed, appSlot * ModelConfig.APP_EMBED,
-                    x, ModelConfig.EMBED, ModelConfig.APP_EMBED);
-        }
         float[] h = ctx.hidden;
         for (int i = 0; i < ModelConfig.HIDDEN; i++) {
             int base = i * ModelConfig.INPUT;
@@ -135,98 +134,82 @@ public final class NeuralRanker {
         return ctx;
     }
 
-    /**
-     * 给一个词打分。词用它的字下标序列表示，长度不限。
-     *
-     * 取的是各个字输出向量与隐层的点积**均值**，不是求和 —— 求和的话长词天然
-     * 占便宜，跟"这条候选好不好"没关系。
-     */
-    public float score(Context ctx, int[] chars) {
-        if (chars == null || chars.length == 0) {
-            return 0f;
-        }
+    /** 给一个 token 打分：输出向量与隐层的点积。 */
+    public float score(Context ctx, int token) {
+        int base = valid(token) * ModelConfig.HIDDEN;
         float[] h = ctx.hidden;
         float sum = 0f;
-        for (int c : chars) {
-            int base = valid(c) * ModelConfig.HIDDEN;
-            for (int i = 0; i < ModelConfig.HIDDEN; i++) {
-                sum += outVec[base + i] * h[i];
-            }
+        for (int i = 0; i < ModelConfig.HIDDEN; i++) {
+            sum += outVec[base + i] * h[i];
         }
-        return sum / chars.length;
+        return sum;
     }
 
-    /** 批量打分。 */
-    public void score(Context ctx, int[][] words, float[] out) {
-        for (int i = 0; i < words.length; i++) {
-            out[i] = score(ctx, words[i]);
+    /** 批量打分。out 的长度不能小于 tokens 的长度。 */
+    public void scores(Context ctx, int[] tokens, float[] out) {
+        for (int i = 0; i < tokens.length; i++) {
+            out[i] = score(ctx, tokens[i]);
         }
-    }
-
-    /**
-     * 把每个字的分数一次算出来：g[c] = O[c] · h。
-     *
-     * 要给**很多**词打分时用这个 —— 联想要把整个候选池（几万个词）扫一遍，逐个词
-     * 调 {@link #score} 等于把字向量反复过一遍；先把每个字的分数算好，之后每个词
-     * 就只是查表求均值，快两个数量级。
-     *
-     * 传进来的字下标必须落在 [0, charCount)，也就是 {@link Vocabulary#charsOf}
-     * 产出的那种下标。
-     */
-    public float[] charScores(Context ctx) {
-        float[] out = new float[charCount];
-        float[] h = ctx.hidden;
-        for (int c = 0; c < charCount; c++) {
-            int base = c * ModelConfig.HIDDEN;
-            float sum = 0f;
-            for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-                sum += outVec[base + k] * h[k];
-            }
-            out[c] = sum;
-        }
-        return out;
     }
 
     // ------------------------------------------------------------ 训练 ----
 
     /**
-     * 采样 softmax 的一步梯度下降。
+     * 采样 softmax 的一步梯度下降：把 positive 抬起来，把 negatives 压下去。
      *
-     * @param positive  用户真正选中的词（字下标序列）
-     * @param negatives 同时被摆出来、但没被选中的词，用来把它往下压
+     * 单步只管**一个位置**的预测。一个词有几个字，调用方就对每个字调一次，
+     * 每次的上下文是"这个词前面已经出现的那几个字"。
+     *
+     * @param positive  用户真正选中的那个 token
+     * @param negatives 同时被摆出来、但没被选中的那些 token
      * @param lr        学习率
      */
-    public void learn(Context ctx, int[] positive, int[][] negatives, float lr) {
-        if (positive == null || positive.length == 0 || lr <= 0f) {
+    public void learn(Context ctx, int positive, int[] negatives, float lr) {
+        if (lr <= 0f) {
             return;
         }
+        int pos = valid(positive);
         int negCount = negatives == null ? 0 : negatives.length;
         int total = negCount + 1;
         if (sampleScores.length < total) {
             sampleScores = new float[total];
-            sampleGrads = new float[total];
+            sampleTargets = new float[total];
         }
+        int[] sampleTokens = new int[total];
         float[] scores = sampleScores;
-        float[] grads = sampleGrads;
+        float[] grads = sampleTargets;
 
-        scores[0] = score(ctx, positive);
+        sampleTokens[0] = pos;
+        scores[0] = score(ctx, pos);
         float max = scores[0];
+        int used = 1;
         for (int i = 0; i < negCount; i++) {
-            int[] w = negatives[i];
-            // 同一个词既当正样本又当负样本时直接跳过，否则梯度会自相抵消
-            scores[i + 1] = (w != null && w.length > 0 && !Arrays.equals(w, positive))
-                    ? score(ctx, w) : Float.NEGATIVE_INFINITY;
-            if (scores[i + 1] > max) {
-                max = scores[i + 1];
+            int t = valid(negatives[i]);
+            // 同一个 token 既当正样本又当负样本时直接跳过，否则梯度会自相抵消
+            if (t == pos) {
+                continue;
             }
+            boolean dup = false;
+            for (int j = 0; j < used; j++) {
+                if (sampleTokens[j] == t) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            sampleTokens[used] = t;
+            scores[used] = score(ctx, t);
+            if (scores[used] > max) {
+                max = scores[used];
+            }
+            used++;
         }
+        total = used;
 
         float sum = 0f;
         for (int i = 0; i < total; i++) {
-            if (scores[i] == Float.NEGATIVE_INFINITY) {
-                grads[i] = 0f;
-                continue;
-            }
             float e = (float) Math.exp(scores[i] - max);
             scores[i] = e;
             sum += e;
@@ -241,34 +224,28 @@ public final class NeuralRanker {
 
         float[] h = ctx.hidden;
 
-        // 隐层梯度：s(w) 对 h 的导数，是 w 里各个字输出向量的均值
+        // 隐层梯度：s(t) 对 h 的导数就是那个 token 的输出向量
         Arrays.fill(gradHidden, 0f);
         for (int i = 0; i < total; i++) {
-            int[] w = wordAt(positive, negatives, i);
-            if (w == null || w.length == 0 || grads[i] == 0f) {
+            float g = grads[i];
+            if (g == 0f) {
                 continue;
             }
-            float g = grads[i] / w.length;
-            for (int c : w) {
-                int base = valid(c) * ModelConfig.HIDDEN;
-                for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-                    gradHidden[k] += g * outVec[base + k];
-                }
+            int base = sampleTokens[i] * ModelConfig.HIDDEN;
+            for (int k = 0; k < ModelConfig.HIDDEN; k++) {
+                gradHidden[k] += g * outVec[base + k];
             }
         }
 
-        // 字输出向量：同一个字在一个词里出现几次就累加几次，和打分时的均值一致
+        // 输出向量：dL/dO[t] = (dL/ds) * h
         for (int i = 0; i < total; i++) {
-            int[] w = wordAt(positive, negatives, i);
-            if (w == null || w.length == 0 || grads[i] == 0f) {
+            float step = lr * grads[i];
+            if (step == 0f) {
                 continue;
             }
-            float step = lr * grads[i] / w.length;
-            for (int c : w) {
-                int base = valid(c) * ModelConfig.HIDDEN;
-                for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-                    outVec[base + k] -= step * h[k];
-                }
+            int base = sampleTokens[i] * ModelConfig.HIDDEN;
+            for (int k = 0; k < ModelConfig.HIDDEN; k++) {
+                outVec[base + k] -= step * h[k];
             }
         }
 
@@ -285,27 +262,23 @@ public final class NeuralRanker {
             }
             gradInput[j] = acc;
         }
-        int[] prev = ctx.prevChars;
-        if (prev != null && prev.length > 0) {
-            float scale = 1f / prev.length;
-            for (int c : prev) {
-                int base = valid(c) * ModelConfig.EMBED;
-                for (int j = 0; j < ModelConfig.EMBED; j++) {
-                    embed[base + j] -= lr * gradInput[j] * scale;
-                }
-            }
-        }
-        if (ctx.appSlot >= 0 && ctx.appSlot < ModelConfig.APP_SLOTS) {
-            int base = ctx.appSlot * ModelConfig.APP_EMBED;
-            for (int j = 0; j < ModelConfig.APP_EMBED; j++) {
-                appEmbed[base + j] -= lr * gradInput[ModelConfig.EMBED + j];
+        int[] history = ctx.history;
+        int n = history == null ? 0 : history.length;
+        int take = Math.min(n, ModelConfig.WINDOW);
+        int start = n - take;
+        int slot0 = ModelConfig.WINDOW - take;
+        for (int j = 0; j < take; j++) {
+            int t = valid(history[start + j]);
+            int base = t * ModelConfig.EMBED;
+            int offset = (slot0 + j) * ModelConfig.EMBED;
+            for (int e = 0; e < ModelConfig.EMBED; e++) {
+                embed[base + e] -= lr * gradInput[offset + e];
             }
         }
 
         for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-            float g = gradZ[k];
+            float step = lr * gradZ[k];
             int base = k * ModelConfig.INPUT;
-            float step = lr * g;
             for (int j = 0; j < ModelConfig.INPUT; j++) {
                 w1[base + j] -= step * x[j];
             }
@@ -313,27 +286,14 @@ public final class NeuralRanker {
         }
     }
 
-    /** 取第 i 个样本的词；i == 0 是正样本。 */
-    private static int[] wordAt(int[] positive, int[][] negatives, int i) {
-        if (i == 0) {
-            return positive;
-        }
-        int index = i - 1;
-        return (negatives == null || index >= negatives.length) ? null : negatives[index];
-    }
-
     // ------------------------------------------------- 给序列化用的视图 ----
 
-    float[] charEmbed() {
+    float[] tokenEmbed() {
         return embed;
     }
 
     float[] outputVectors() {
         return outVec;
-    }
-
-    float[] appEmbed() {
-        return appEmbed;
     }
 
     float[] hiddenWeights() {
@@ -351,9 +311,6 @@ public final class NeuralRanker {
             sum += Math.abs(v);
         }
         for (float v : outVec) {
-            sum += Math.abs(v);
-        }
-        for (float v : appEmbed) {
             sum += Math.abs(v);
         }
         for (float v : w1) {

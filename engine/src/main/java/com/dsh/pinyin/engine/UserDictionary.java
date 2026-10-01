@@ -10,8 +10,10 @@ import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 用户自己长出来的词条。
@@ -61,6 +63,23 @@ public final class UserDictionary {
     /** 拼音 → 词 → 次数。 */
     private final Map<String, Map<String, Integer>> byPinyin = new HashMap<>();
 
+    /**
+     * 全部词的集合，只为了 O(1) 回答"这个词是不是用户造过的"。
+     *
+     * 这个查询在每一次算候选时都要对几百条候选各问一遍（用户词条有一笔很重的
+     * 加成），逐条去遍历 byPinyin 是 O(词条数) —— 那是每次按键都要付的代价。
+     */
+    private final Set<String> words = new HashSet<>();
+
+    /**
+     * 词 → 它在任何拼音下最高的那个次数。
+     *
+     * 解码器的成词加成按"这个词有多常用"给分，用户词条也要参与 —— 不然用户
+     * 刚打完的短语，回头打首字母时在字格里拿不到任何加成，就还是出不来。
+     * 同一个词可能挂在多个拼音下（多音字），取次数最高的那个。
+     */
+    private final Map<String, Integer> bestCount = new HashMap<>();
+
     /** 次数换算成参与排序的词频。 */
     public static int freqFor(int count) {
         return BASE_FREQ + FREQ_STEP * Math.min(Math.max(count, 1), MAX_COUNT);
@@ -75,8 +94,13 @@ public final class UserDictionary {
         if (pinyin == null || pinyin.isEmpty() || word == null || word.isEmpty()) {
             return 0;
         }
-        Map<String, Integer> words = byPinyin.computeIfAbsent(pinyin, k -> new HashMap<>());
-        int count = words.merge(word, 1, Integer::sum);
+        Map<String, Integer> bucket = byPinyin.computeIfAbsent(pinyin, k -> new HashMap<>());
+        int count = bucket.merge(word, 1, Integer::sum);
+        words.add(word);
+        Integer old = bestCount.get(word);
+        if (old == null || count > old) {
+            bestCount.put(word, count);
+        }
         if (totalWords() > MAX_WORDS) {
             trim();
         }
@@ -110,6 +134,33 @@ public final class UserDictionary {
                 }
             }
         }
+        rebuildWordSet();
+    }
+
+    /** 淘汰之后重建"全部词"的索引。 */
+    private void rebuildWordSet() {
+        words.clear();
+        bestCount.clear();
+        for (Map<String, Integer> bucket : byPinyin.values()) {
+            for (Map.Entry<String, Integer> entry : bucket.entrySet()) {
+                words.add(entry.getKey());
+                Integer old = bestCount.get(entry.getKey());
+                if (old == null || entry.getValue() > old) {
+                    bestCount.put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+    }
+
+    /**
+     * 用户造过的这个词该按多少词频参与排序；没造过返回 null。
+     *
+     * 返回的是次数换算出来的**等效词频**，和内置词库的词频放在同一个尺度上比 ——
+     * 解码器的成词加成就是拿它去加分的。
+     */
+    public Integer freqOf(String word) {
+        Integer count = word == null ? null : bestCount.get(word);
+        return count == null ? null : freqFor(count);
     }
 
     /** 这个拼音下学到的词，按次数降序。 */
@@ -153,6 +204,13 @@ public final class UserDictionary {
 
     public void clear() {
         byPinyin.clear();
+        words.clear();
+        bestCount.clear();
+    }
+
+    /** 这个词是不是用户自己造过的（不关心它挂在哪个拼音下）。 */
+    public boolean containsWord(String word) {
+        return word != null && !word.isEmpty() && words.contains(word);
     }
 
     // ------------------------------------------------------------ 落盘 ----
@@ -202,6 +260,12 @@ public final class UserDictionary {
                 continue;
             }
             byPinyin.computeIfAbsent(pinyin, k -> new HashMap<>()).merge(word, count, Integer::sum);
+            words.add(word);
+            Integer merged = byPinyin.get(pinyin).get(word);
+            Integer old = bestCount.get(word);
+            if (old == null || merged > old) {
+                bestCount.put(word, merged);
+            }
         }
     }
 

@@ -79,7 +79,7 @@ public class RuntimeMemoryTest {
         }
         long afterDict = settle();
 
-        Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
+        Vocabulary vocab = Vocabulary.build(dict);
         long afterVocab = settle();
 
         NeuralRanker ranker;
@@ -128,14 +128,22 @@ public class RuntimeMemoryTest {
         chars = engine.vocabulary().size();
         long paramBytes = ModelConfig.paramCount() * 4L;
 
-        sb.append(String.format("① 词库（%d 条）                %6d KB%n",
-                entries, kb(stage[1] - stage[0])));
-        sb.append(String.format("② ＋字表（%d 字）               %6d KB%n",
-                chars, kb(stage[2] - stage[1])));
-        sb.append(String.format("③ ＋模型权重                    %6d KB%n", kb(stage[3] - stage[2])));
-        sb.append(String.format("   权重是 %d 个 float 参数；文件里只存 %d KB（int8），载入后展开是它的 %.1f 倍%n",
-                ModelConfig.paramCount(), kb(fileModel), (double) paramBytes / fileModel));
-        sb.append(String.format("④ ＋音节树、候选池、各种索引    %6d KB%n", kb(afterEngine - beforeEngine)));
+        long dictKb = kb(stage[1] - stage[0]);
+        long vocabKb = kb(stage[2] - stage[1]);
+        long modelKb = kb(stage[3] - stage[2]);
+        long engineKb = kb(afterEngine - beforeEngine);
+        // ④ 是"整个引擎"减去上面三件，剩下的才是音节树、联想池、各种索引。
+        // 以前这里直接用"整个引擎"的增量，等于把词库、字表、模型又算了一遍 ——
+        // 那一行写着"＋音节树、候选池、各种索引"，数字却是全部。
+        long indexKb = engineKb - dictKb - vocabKb - modelKb;
+
+        sb.append(String.format("① 词库（%d 条）                %6d KB%n", entries, dictKb));
+        sb.append(String.format("② ＋字表（%d 字）               %6d KB%n", chars, vocabKb));
+        sb.append(String.format("③ ＋模型权重                    %6d KB%n", modelKb));
+        sb.append(String.format("   权重是 %d 个 float32 参数，文件 %d KB，载入后 %d KB（%.2f 倍）%n",
+                ModelConfig.paramCount(), kb(fileModel), modelKb,
+                (double) modelKb / Math.max(1, kb(fileModel))));
+        sb.append(String.format("④ ＋音节树、候选池、各种索引    %6d KB%n", indexKb));
         sb.append(String.format("   ────────────────────────────────────%n"));
         sb.append(String.format("   常驻合计                      %6d KB  ≈ %.1f MB%n%n",
                 kb(afterEngine - base), (afterEngine - base) / 1048576.0));

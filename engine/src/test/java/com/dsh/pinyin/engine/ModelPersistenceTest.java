@@ -82,7 +82,7 @@ public class ModelPersistenceTest {
         Assume.assumeTrue("assets 还没生成，跳过", assetsExist());
 
         PinyinDict dict = loadDict();
-        Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
+        Vocabulary vocab = Vocabulary.build(dict);
         NeuralRanker model = loadModel(vocab);
 
         float[] first = model.outputVectors().clone();
@@ -116,22 +116,23 @@ public class ModelPersistenceTest {
         Assume.assumeTrue("assets 还没生成，跳过", assetsExist());
 
         PinyinDict dict = loadDict();
-        Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
+        Vocabulary vocab = Vocabulary.build(dict);
         NeuralRanker model = loadModel(vocab);
 
-        int[] positive = vocab.charsOf("一抖");
+        // 模型一次只回答"下一个 token 是谁"，所以正负样本都是**单个 token**
+        int positive = vocab.idOf("抖");
         int[] previous = vocab.charsOf("今天");
-        int[][] negatives = {vocab.charsOf("以后"), vocab.charsOf("也都"), vocab.charsOf("一口")};
+        int[] negatives = {vocab.idOf("后"), vocab.idOf("都"), vocab.idOf("口")};
 
         float[] beforeTrain = model.outputVectors().clone();
-        float[] beforeEmbed = model.charEmbed().clone();
+        float[] beforeEmbed = model.tokenEmbed().clone();
 
-        NeuralRanker.Context ctx = model.context(previous, 0);
+        NeuralRanker.Context ctx = model.context(previous);
         // App 里普通上屏用 0.05，纠错时 0.1。取小的那个，改动更小、更难存住。
         model.learn(ctx, positive, negatives, 0.05f);
 
         float[] afterTrain = model.outputVectors().clone();
-        float[] afterEmbedTrain = model.charEmbed().clone();
+        float[] afterEmbedTrain = model.tokenEmbed().clone();
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ModelSerializer.save(model, vocab, out);
@@ -140,7 +141,7 @@ public class ModelPersistenceTest {
         float trained = maxDiff(beforeTrain, afterTrain);
         float embedTrained = maxDiff(beforeEmbed, afterEmbedTrain);
         float modelLoss = maxDiff(afterTrain, reloaded.outputVectors());
-        float embedLoss = maxDiff(afterEmbedTrain, reloaded.charEmbed());
+        float embedLoss = maxDiff(afterEmbedTrain, reloaded.tokenEmbed());
 
         StringBuilder sb = new StringBuilder();
         sb.append("一次在线学习（学习率 0.05，3 个负样本）\n\n");

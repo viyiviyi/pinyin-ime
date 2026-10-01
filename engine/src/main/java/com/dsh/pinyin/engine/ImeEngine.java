@@ -6,6 +6,7 @@ import java.io.Reader;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -21,15 +22,22 @@ import java.util.TreeMap;
  * 输入法引擎的门面。Android 那边只跟这个类打交道。
  *
  * 一次输入的完整路径：
+ *
  *   键盘敲进来的字母
- *     → {@link PinyinSegmenter} 切成音节（"xian" 可能是 xian，也可能是 xi + an）
- *     → {@link PinyinDict} 按整词 / 前缀 / 首字母三条路捞出候选
- *     → 综合打分：词典词频 + 模型分 + 应用偏好 + 纠错记录
+ *     → {@link SentenceDecoder} 切成音节位置，每个位置给出候选字集合，
+ *       模型按上文逐位挑字，走成整句 / 词 / 单字
+ *     → 加上学习账本里的几笔加成（用户教过的、在这个应用里常用的、纠错记下的）
  *     → 候选栏
  *
  * 用户上屏一个词之后，同一个词还会回流到两处学习：
- *   {@link LearningStore} 记硬账（应用内词频、纠错对），
- *   {@link NeuralRanker} 做一次在线更新（把选中的抬高、把同屏落选的压低）。
+ *   {@link LearningStore} 记硬账（应用内词频、纠错对、词对），
+ *   {@link NeuralRanker} 做一次在线更新（把选中的抬起来、把同屏落选的压下去）。
+ *
+ * 和上一版最大的不同是**候选从哪来**。上一版是"词库匹配 + 模型给匹配到的词
+ * 重排"，模型只在一个已经定死的候选集合里调顺序。这一版是模型逐位选字：候选
+ * 集合由拼音约束（这个位置只可能是这些字），顺序由模型按上文决定。所以词库里
+ * 没有的词、用户自造的短语、中英混排，都不再需要专门的通路 —— 它们本来就在
+ * 字格里。
  */
 public final class ImeEngine {
 
@@ -44,11 +52,12 @@ public final class ImeEngine {
         public final boolean appPreferred;
         /**
          * 输入是否已经把这个词打完。
-         * 打「shi」的时候，「是」是打完了的，「实行」还差一个 xing —— 前者理应先出现。
+         * 打「nihao」的时候，「你好」是打完了的，「你」只吃掉了前面的 ni ——
+         * 前者理应先出现。
          */
         public final boolean complete;
         /**
-         * 是不是靠容错才匹配上的（字母打错、多打、少打）。
+         * 是不是靠容错才匹配上的（字母打错、多打）。
          * 打 konge 打出「空格」就属于这一种。
          */
         public final boolean fuzzy;
@@ -60,35 +69,38 @@ public final class ImeEngine {
          */
         public final int consumed;
         /**
-         * 是不是把几段拼起来凑出来的候选，而不是词典里真有的词。
+         * 这个候选是"把几段拼起来"凑出来的，而不是词库里真有的词。
          *
-         * 界面可以据此把它和真词区分开；排序上它也单独占一档，排在真词后面。
+         * 两条路都会给它置位：字格解码解出来的整句（{@link #decoded} 同时为真）、
+         * 以及 {@code addComposed} 那条按词接龙的兜底路。它们都要排在真词后面 ——
+         * 逐段拼出来的东西不该盖过词典里确实存在的词。
          */
         public final boolean composed;
+        /**
+         * 是不是**字格解码**解出来的整句（而不是按词接龙的组合候选）。
+         *
+         * 两条"拼出来的"路要分个先后。字格解码看见的是完整上下文，模型逐位选字，
+         * 而且它对每一段都做了拼音约束；按词接龙看见的只是"这一段有哪些同音词"，
+         * 把字切得越碎越占便宜。所以同一档里字格解要排在接龙解前面。
+         *
+         * 接龙解留着不是为了排序，是为了**可达性**：打 `yidou` 时「一抖」两个字
+         * 都常见、但都不是词，字格解会因为「一逗」「一都」的上下文分更高而把它
+         * 挤出候选名额。用户要的是"能选到"，不是"排第一"。
+         */
+        public final boolean decoded;
         /**
          * 用户**教过**这个输入串就是这个词（同一个输入串下他选过它，或者在这个
          * 上下文里纠正成过它）。
          *
          * 这一档排在所有默认规则之前：默认排序必须先是"正常人打正常拼音"的结果，
-         * 只有用户真教过之后，才允许他的习惯覆盖默认。见 {@code ranked.sort}。
+         * 只有用户真教过之后，才允许他的习惯覆盖默认。
          */
         public final boolean learnt;
 
         Candidate(String word, String pinyin, float score,
                   boolean fromCorrection, boolean appPreferred, boolean complete,
-                  boolean fuzzy, int consumed) {
-            this(word, pinyin, score, fromCorrection, appPreferred, complete, fuzzy, consumed, false, false);
-        }
-
-        Candidate(String word, String pinyin, float score,
-                  boolean fromCorrection, boolean appPreferred, boolean complete,
-                  boolean fuzzy, int consumed, boolean composed) {
-            this(word, pinyin, score, fromCorrection, appPreferred, complete, fuzzy, consumed, composed, false);
-        }
-
-        Candidate(String word, String pinyin, float score,
-                  boolean fromCorrection, boolean appPreferred, boolean complete,
-                  boolean fuzzy, int consumed, boolean composed, boolean learnt) {
+                  boolean fuzzy, int consumed, boolean composed, boolean decoded,
+                  boolean learnt) {
             this.word = word;
             this.pinyin = pinyin;
             this.score = score;
@@ -98,6 +110,7 @@ public final class ImeEngine {
             this.fuzzy = fuzzy;
             this.consumed = consumed;
             this.composed = composed;
+            this.decoded = decoded;
             this.learnt = learnt;
         }
 
@@ -107,21 +120,25 @@ public final class ImeEngine {
         }
     }
 
-    /** 各路分数在总分里的权重。调这几个数就是调输入法的手感。 */
-    private static final float W_DICT = 1.0f;
-    /** 模型分的默认权重。这个值是照着评估报告称出来的，不是拍脑袋。 */
-    public static final float DEFAULT_MODEL_WEIGHT = 0.5f;
+    /** 联想出来的下一个词。用户没敲键盘，所以它没有拼音、没有"打完了没有"。 */
+    public static final class Suggestion {
+        public final String word;
+        public final float score;
+
+        Suggestion(String word, float score) {
+            this.word = word;
+            this.score = score;
+        }
+    }
+
+    // ------------------------------------------------------------ 权重 ----
+
+    /** 应用内词频的权重。 */
     private static final float W_APP = 1.2f;
     /**
      * 用户自己词库里的词的加成 —— 给得比别的信号都大。
      *
      * 理由很直接：用户亲手打过这个词，这是最强的一条证据，比任何统计推断都硬。
-     *
-     * 不给足会怎样：用户词条的词频是个固定值（{@link UserDictionary#freqFor}），
-     * 全拼下它本来就排第一（同音的人少），可**简拼下完全出不来** —— 打 `yd` 的时候
-     * 光是"y 开头 + d 开头"的内置词就有两百个，用户新造的那个被埋在第一百九十位。
-     * 用户看到的就是"我明明打过这个词，下次打首字母还是出不来"，
-     * 而"打过一次下次就能用"正是这本用户词库存在的全部意义。
      */
     private static final float W_USER = 8.0f;
     /**
@@ -129,10 +146,7 @@ public final class ImeEngine {
      * 明确无误的表态，比"打过几次"这种统计信号可信得多，理应立刻见效。
      */
     private static final float W_CORRECTION = 2.0f;
-    /**
-     * "这个输入串以前拼错过、救回的就是它"的权重。
-     * 给得比纠错低一点：它只说明"上次这么打是要这个词"，不如"用户明确删了重选"那么硬。
-     */
+    /** "这个输入串以前拼错过、救回的就是它"的权重。 */
     private static final float W_FIX = 1.5f;
     /** 默认学习率。太大就会因为一次误触把某个词顶到天上去。 */
     private static final float LEARNING_RATE = 0.05f;
@@ -141,153 +155,76 @@ public final class ImeEngine {
     /** 一次在线更新最多带多少个负样本。 */
     private static final int MAX_NEGATIVES = 8;
 
-    // ---- 联想：上屏之后接着猜下一个词 ----
+    /** 一次解码最多产出多少条候选。界面最多摆 250 个，这里留点富余。 */
+    private static final int DECODE_LIMIT = 3000;
 
-    /**
-     * 联想的模型分权重。
-     *
-     * 比候选排序那边的 0.5 大得多，因为两件事的难度根本不同：候选排序是在
-     * 几十个**同音词**里挑，模型能给的区分度本来就有限；联想是在五千个词里挑
-     * "下一个" —— 而这恰恰是模型被训练出来要做的唯一一件事，它的判断该有分量。
-     */
-    public static final float DEFAULT_SUGGEST_MODEL_WEIGHT = 2.0f;
+    /** 音节树一次最多取多少条词候选。 */
+    private static final int TRIE_LIMIT = 400;
+    /** 容许几次拼写错误（打错/多打一个字母）。 */
+    private static final int MAX_FUZZY_ERRORS = 1;
+    /** 词级补充候选里，靠容错猜出来的额外扣多少分。 */
+    private static final float FUZZY_WORD_PENALTY = 3.0f;
+    /** 网络简称额外加多少分：它是人工挑进去的，明确表示"这个词要能打出来"。 */
+    private static final float SHORTCUT_BONUS = 3.0f;
+    /** 英文候选的基准代价，和中文两段路径的代价取同一个量级。 */
+    private static final float ENGLISH_COST = 10.0f;
+    /** 成词加成的权重，和解码器里的 W_WORD 取同一个值，两条路才对得齐。 */
+    private static final float W_WORD_BONUS = 0.6f;
+    /** 词级补充候选的整体覆盖率奖励，和解码器的 W_COVER 对齐。 */
+    private static final float WORD_COVER_BONUS = 8.0f;
+
+    // ------------------------------------------------------------ 联想 ----
 
     /** 联想里"词频"这一路的权重。 */
     private static final float W_SUGGEST_DICT = 1.0f;
-
     /**
-     * "用户在这个上文后面打过这个词"的权重。这里的分数是**条件概率**（0~1），
+     * "用户在这个上文后面打过这个词"的权重。分数是**条件概率**（0~1），
      * 所以这个权重实际是"概率满格时给多少分"。
      */
     private static final float W_PAIR = 10.0f;
-
     /**
      * 一个词对要被当成"确定证据"、享受置顶待遇，条件概率得到这个数。
      *
-     * 置顶不能给所有命中词对表的候选（试过，越用越差），也不能给"次数多"的
-     * 那些（高频上文的噪声次数也多）。得看比例：上文是「今天」的时候，
-     * 用户有一半以上的时候接着打「天气」，这才是证据。
+     * 看的是比例不是次数：高频上文后面跟过的词每个都出现过，但那不说明什么。
      */
     private static final float PAIR_CONFIDENCE = 0.4f;
-
-    /**
-     * 命中词对表的候选被抬到最前面的那个偏移。
-     *
-     * 取得很大是有意的：其他所有信号的分数都挤在几十的范围内，加一百等于直接
-     * 换一层。这看着粗暴，但它对应的判断一点都不粗暴 —— 用户在上文是「今天」
-     * 的时候，确实打过「天气」。
-     */
+    /** 命中确定词对的候选被抬到最前面的那个偏移。 */
     private static final float PAIR_PRIORITY = 100f;
-
-    /**
-     * 最多几个词对能享受"置顶"待遇。
-     *
-     * 这一条是实测逼出来的，不是拍脑袋。一开始所有命中词对表的候选都置顶，
-     * 结果联想**越用越差**：高频上文（「的」「是」这种）用不了多久就攒下几十个
-     * 后继，它们全被顶到最前面，真正该出现的那个反而被挤到看不见的地方。
-     * 模拟 4000 步的结果是第 1 段 30.0% 一路掉到最后一段 18.5%。
-     *
-     * 换成按条件概率筛选、并且只放最强的几个上去之后，噪声进不来了。
-     */
+    /** 最多几个词对能享受"置顶"待遇。 */
     private static final int TOP_PAIRS = 3;
-
-    /**
-     * 粗排留下多少个再精排。
-     *
-     * 粗排只算模型分和词频，纯算术；精排还要查应用内词频和用户词库，是哈希查找。
-     * 五千个词全查一遍没必要 —— 粗排排到一百名开外的词，靠应用词频也翻不上来。
-     */
-    private static final int SUGGEST_COARSE = 120;
-
     /**
      * 联想候选池的大小。
      *
-     * 池子开多大是权衡出来的。只放模型的那五千词表不行 —— 词表是按语料词频选的，
-     * 「天气」「世界」这种日常词连门都进不去，可它们恰恰是联想最该给的。全放开
-     * 也不行 —— 词库两万七千条，尾巴上全是只出现过两三次的长尾词，纯噪声，
-     * 实测冷启动的第 1 名命中率会从 5.5% 掉到 1.5%。
-     *
-     * 一万条覆盖到词频 30 上下，日常词基本都在里面，长尾的噪声还进不来。
+     * 池子开多大是权衡出来的：全放开的话词库尾巴上全是只出现过两三次的长尾词，
+     * 纯噪声；太小又够不到「天气」「世界」这种日常词。一万条覆盖到词频 30 上下。
      */
     private static final int SUGGEST_POOL = 10000;
-
     /** 精排时额外并进来的"用户在这个应用里最常打的词"有几个。 */
     private static final int USER_WORD_CANDIDATES = 30;
-    /** 候选池的容量上限，防止长输入把候选撑爆。 */
-    private static final int MAX_POOL = 1500;
-    /** 每一种切法最多取多少个整词命中 / 前缀命中，词库已经按词频排好序。 */
-    private static final int EXACT_PER_PATH = 30;
-    private static final int PREFIX_PER_PATH = 40;
-    /**
-     * 音节树匹配一次最多取多少条。
-     * 现在它连"只吃了一截输入"的词也收（打 nihao 时的「你」），命中面比以前宽得多。
-     */
-    private static final int TRIE_LIMIT = 400;
-    /**
-     * 容许几次拼写错误（打错/多打/少打一个字母）。
-     * 给 1 是权衡的结果：绝大多数拼错就是一个字母的事，放到 2 会让候选里
-     * 混进大量噪声，搜索量也会跟着涨一个量级。
-     */
-    private static final int MAX_FUZZY_ERRORS = 1;
-    /**
-     * 做键盘邻键纠错的最长输入。
-     *
-     * 每个字母都要换成它旁边的四五个键再试一遍，输入一长组合数就炸了。
-     * 而"按错旁边键"本来就是短输入里的手误，三个字母以内够用。
-     */
-    private static final int NEIGHBOR_EXPAND_MAX_LEN = 3;
-    /** 邻键纠错猜出来的候选，匹配质量再打一刀，让它排在直接匹配的后面。 */
-    private static final float NEIGHBOR_PENALTY = 0.5f;
-    private static final int PARTIAL_LIMIT = 60;
-    /** 一次输入最多试这么多条音节切法。 */
-    private static final int PATH_LIMIT = 24;
-
-    // ---- 组合候选 ----
-
-    /** 一个词最多几个音节（词库里最长的词是六个字）。 */
-    private static final int MAX_COMPOSE_SYLLABLES = 6;
-    /**
-     * 每一段音节最多取几个同音词去拼。
-     *
-     * 原来只取 8 个，本意是"别把想找的那个埋到几十名开外"。但它有个硬伤：
-     * 「落霞与孤鹜齐飞」里的「落」和「鹜」都是各自音节里的低频字，取前 8 个
-     * 根本轮不到 —— 而用户逐字拼一个词库外的短语时，恰恰需要那些低频字。
-     * 放宽到 14，让常用字和次常用字都能进组合；真正该压住的是拼接噪声，
-     * 那件事由 COMPOSE_PENALTY 的罚分负责，不该靠"少给候选"来解决。
-     */
-    private static final int COMPOSE_WORDS_PER_STEP = 14;
-    /** 每一个音节位置最多留几条链，超了就按分砍。 */
-    private static final int COMPOSE_BEAM = 400;
-    /**
-     * 组合出来的候选最多往候选池里放这么多条。
-     *
-     * 原来只有 30，用户要的那些组合常常排在三十名开外 —— 打 luoxia 时词频更高的
-     * 「咯下」「路下」把名额占满，「落霞」压根进不了池子。
-     *
-     * 但也不能放开了给：组合候选虽然排在真词后面（见排序里那五档），可它们数量
-     * 多起来照样会把"没打完的长词"挤出可见范围 —— 实测给到 150 时，打 nihao
-     * 时一整屏都是拼出来的东西。40 是这两头之间的折中。
-     */
-    private static final int COMPOSE_LIMIT = 40;
-    /**
-     * 拼接的罚分，按"用了几个词"扣。
-     *
-     * 这个罚分不是装饰品。不扣的话，「一」+「服」（log 词频 8.4 + 7.0）会把真正的
-     * 词「衣服」（约 8.5）挤下去 —— 两个高频字加起来当然比一个词"大"，可
-     * 「一服」根本不是词。按词数扣（两个词先扣 20），拼接就永远落在真词后面。
-     */
-    private static final float COMPOSE_PENALTY = 10.0f;
-    /** 组合出来的候选给的匹配质量比词典里的真词低一档。 */
-    private static final float COMPOSE_QUALITY = 0.85f;
 
     private final PinyinDict dict;
     private final Vocabulary vocab;
-    private final PinyinSegmenter segmenter;
     private final NeuralRanker ranker;
     private final AppSlots appSlots;
     private final LearningStore learning;
-    /** 音节树：负责把"半全拼、半简拼"的输入匹配到词上。 */
+    /** 英文候选词表，可以为 null（没有它只是打不出英文词）。 */
+    private final EnglishDictionary english;
+    /** 字格解码器：这一版候选的唯一来源。 */
+    private final SentenceDecoder decoder;
+    /**
+     * 音节树：负责"半全拼、半简拼"的词级匹配。
+     *
+     * 字格解码负责"整串输入的最优解释"，但它在一两个字母的**首字母串**上信噪比
+     * 很差：一个字母对应几百个字，逐位选字很容易选出「哇哇」而不是「往往」——
+     * 后者要求「往」字在 w 那一格里排进前几名，beam 早就把它剪掉了。可词库里
+     * 直接写着有「往往」这个词，绕那个弯干什么。
+     *
+     * 所以两条路并排跑：字格给整句，音节树给词（含半截、容错、邻键），最后在
+     * 同一个候选池里按同一套分数比高低。
+     */
     private final PinyinTrie trie = new PinyinTrie();
+    /** 音节切分：全拼查词和组合候选要靠它拿到全部合法切法。 */
+    private final PinyinSegmenter segmenter;
     /** 用户自己长出来的词条。 */
     private final UserDictionary userDict = new UserDictionary();
 
@@ -309,41 +246,35 @@ public final class ImeEngine {
      * "摆出来了却没被选"是模型最容易拿到的监督信号，两种来源该一视同仁。
      */
     private List<String> lastShownWords = Collections.emptyList();
-    /**
-     * 联想的候选池：词库里词频最高的那些词，按词频降序。
-     *
-     * 为什么要另开一个池子、而不是直接用模型的字表：字表只有几千个**字**，联想要
-     * 给的是**词**。池子按词频取前几万个词，日常词都在里面。
-     */
+
+    /** 联想的候选池：词库里词频最高的那些词，按词频降序。 */
     private final String[] allWords;
     /** 上面每个词的 log(1+词频)，构造时算好，联想时不必反复取对数。 */
     private final float[] allWordLogFreq;
-    /**
-     * 上面每个词的字下标序列，构造时算好。
-     *
-     * 字级模型下一个词的分数是"组成它的字的分数均值"，而联想每上屏一次就要把
-     * 整个池子扫一遍 —— 现场拆字等于白白多做几万次字符查找。
-     */
-    private final int[][] allWordChars;
     /** 联想的缓存键和结果。刷新界面会连着问好几次，同一个上文不必重算。 */
     private String suggestCacheKey;
     private List<Suggestion> suggestCache = Collections.emptyList();
     private boolean dirty;
-    /** 模型分的权重。调成 0 就是"纯词频"的基线，评估排序时用得上。 */
-    private float modelWeight = DEFAULT_MODEL_WEIGHT;
-    /** 联想里模型分的权重。同上，调成 0 就是联想的纯词频基线。 */
-    private float suggestModelWeight = DEFAULT_SUGGEST_MODEL_WEIGHT;
 
     public ImeEngine(PinyinDict dict, Vocabulary vocab, NeuralRanker ranker,
                      AppSlots appSlots, LearningStore learning, boolean fuzzy) {
+        this(dict, vocab, ranker, appSlots, learning, null, fuzzy);
+    }
+
+    public ImeEngine(PinyinDict dict, Vocabulary vocab, NeuralRanker ranker,
+                     AppSlots appSlots, LearningStore learning,
+                     EnglishDictionary english, boolean fuzzy) {
         this.dict = dict;
         this.vocab = vocab;
         this.ranker = ranker;
         this.appSlots = appSlots;
         this.learning = learning;
+        this.english = english;
         this.segmenter = new PinyinSegmenter(fuzzy);
-        // 把候选池摊平成三个并排的数组：词、它的 log 词频、它在模型词表里的下标。
-        // 联想每上屏一次就要把池子整个扫一遍，逐次查哈希表是不行的。
+        this.decoder = new SentenceDecoder(dict, vocab, ranker, trie, english);
+        this.decoder.setUserDictionary(userDict);
+        // 把候选池摊平成两个并排的数组：词、它的 log 词频。联想每上屏一次
+        // 就要把池子整个扫一遍，逐次查哈希表是不行的。
         Map<String, Integer> freqByWord = new HashMap<>();
         for (PinyinDict.Entry entry : dict.entries()) {
             Integer old = freqByWord.get(entry.word);
@@ -359,12 +290,10 @@ public final class ImeEngine {
         int poolSize = Math.min(SUGGEST_POOL, ranked.size());
         this.allWords = new String[poolSize];
         this.allWordLogFreq = new float[poolSize];
-        this.allWordChars = new int[poolSize][];
         for (int i = 0; i < poolSize; i++) {
             Map.Entry<String, Integer> entry = ranked.get(i);
             allWords[i] = entry.getKey();
             allWordLogFreq[i] = (float) Math.log(1 + Math.max(1, entry.getValue()));
-            allWordChars[i] = vocab.charsOf(entry.getKey());
         }
         rebuildTrie();
     }
@@ -387,21 +316,36 @@ public final class ImeEngine {
      * 从流里组装一个引擎。
      *
      * @param dictIn  词库，必须有
-     * @param modelIn 预训练权重，传 null 就用随机初始化的模型（首次启动就是这个情况）
+     * @param modelIn 预训练权重，传 null 就用随机初始化的模型
      */
     public static ImeEngine create(InputStream dictIn, InputStream modelIn, boolean fuzzy)
             throws IOException {
+        return create(dictIn, modelIn, null, fuzzy);
+    }
+
+    /**
+     * 从流里组装一个引擎。
+     *
+     * @param dictIn    词库，必须有
+     * @param modelIn   预训练权重，传 null 就用随机初始化的模型
+     * @param englishIn 英文词表，传 null 就打不出英文候选
+     */
+    public static ImeEngine create(InputStream dictIn, InputStream modelIn,
+                                   InputStream englishIn, boolean fuzzy)
+            throws IOException {
         PinyinDict dict = PinyinDict.load(dictIn);
-        Vocabulary vocab = Vocabulary.build(dict, ModelConfig.CHARS);
+        Vocabulary vocab = Vocabulary.build(dict);
         NeuralRanker ranker = modelIn == null
-                ? new NeuralRanker(vocab.size(), 20240101L)
+                ? new NeuralRanker(ModelConfig.CHARS, 20240101L)
                 : ModelSerializer.load(modelIn, vocab);
-        return new ImeEngine(dict, vocab, ranker, new AppSlots(), new LearningStore(), fuzzy);
+        EnglishDictionary english = englishIn == null ? null : EnglishDictionary.load(englishIn);
+        return new ImeEngine(dict, vocab, ranker, new AppSlots(), new LearningStore(),
+                english, fuzzy);
     }
 
     // ------------------------------------------------------------ 状态 ----
 
-    /** 告诉引擎现在在哪个应用里，模型的应用偏好是按这个分的。 */
+    /** 告诉引擎现在在哪个应用里，应用偏好的账是按这个分的。 */
     public void setPackage(String pkg) {
         String next = pkg == null ? "" : pkg;
         if (!next.equals(packageName)) {
@@ -409,6 +353,7 @@ public final class ImeEngine {
             // 换了应用，上一个应用里的"刚删掉的词"不该再参与判断
             editTracker.reset();
             lastCommittedWord = null;
+            decoder.invalidate();
         }
     }
 
@@ -430,6 +375,7 @@ public final class ImeEngine {
     public void setPreviousWord(String word) {
         lastCommittedWord = word;
         suggestCacheKey = null;
+        decoder.invalidate();
     }
 
     /** 当前的上文词，也就是上一个上屏的词。联想就是照着它猜的。 */
@@ -442,38 +388,13 @@ public final class ImeEngine {
      *
      * 用户把刚上屏的那个词删掉了，它就不再是"上一个词" —— 联想该跟着收起来，
      * 不然会对着一个已经被删掉的词继续往下猜。
-     *
-     * 注意纠错识别不受影响：{@link EditTracker} 自己记着"刚上屏的词"，
-     * 用的是它那份状态，不读这里的字段。
      */
     public void forgetPreviousWord() {
         lastCommittedWord = null;
         suggestCacheKey = null;
         suggestCache = Collections.emptyList();
         lastShownWords = Collections.emptyList();
-    }
-
-    /** 调模型分的权重。评估时调成 0 就能看出"没有模型"的基线长什么样。 */
-    public void setModelWeight(float weight) {
-        this.modelWeight = Math.max(0f, weight);
-    }
-
-    public float modelWeight() {
-        return modelWeight;
-    }
-
-    /** 调联想里模型分的权重。评估联想质量时调成 0 就是纯词频的基线。 */
-    public void setSuggestModelWeight(float weight) {
-        this.suggestModelWeight = Math.max(0f, weight);
-        suggestCacheKey = null;
-    }
-
-    public float suggestModelWeight() {
-        return suggestModelWeight;
-    }
-
-    public String precedingText() {
-        return precedingText;
+        decoder.invalidate();
     }
 
     public LearningStore learning() {
@@ -489,6 +410,7 @@ public final class ImeEngine {
     public void importUserDictionary(Reader reader) throws IOException {
         userDict.load(reader);
         rebuildTrie();
+        decoder.invalidate();
     }
 
     /** 音节树，给测试和诊断用。 */
@@ -512,6 +434,23 @@ public final class ImeEngine {
         return dict;
     }
 
+    /** 字格解码器，给测试和诊断用。 */
+    public SentenceDecoder decoder() {
+        return decoder;
+    }
+
+    /** 模型分的默认权重。评估排序质量时用它当基准。 */
+    public static final float DEFAULT_MODEL_WEIGHT = SentenceDecoder.DEFAULT_MODEL_WEIGHT;
+
+    /** 调模型分的权重。调成 0 就是"纯词频"的基线，评估排序时用得上。 */
+    public void setModelWeight(float weight) {
+        decoder.setModelWeight(weight);
+    }
+
+    public float modelWeight() {
+        return decoder.modelWeight();
+    }
+
     /** 自上次落盘以来有没有学到新东西。 */
     public boolean isDirty() {
         return dirty;
@@ -526,27 +465,11 @@ public final class ImeEngine {
         return lastCandidates;
     }
 
-    /**
-     * 联想出来的下一个词。
-     *
-     * 和 {@link Candidate} 不是一回事：它没有拼音、"打完了没有"这些属性，
-     * 因为用户压根没敲键盘 —— 这纯粹是照着上一个上屏的词猜的。
-     */
-    public static final class Suggestion {
-        public final String word;
-        public final float score;
-
-        Suggestion(String word, float score) {
-            this.word = word;
-            this.score = score;
-        }
-    }
-
     // ------------------------------------------------------------ 查询 ----
 
     /** 按默认上限取候选。 */
     public List<Candidate> candidates(String input) {
-        return candidates(input, 40);
+        return candidates(input, 200);
     }
 
     /** 算候选。input 是用户敲进来的原始字母串。 */
@@ -556,8 +479,24 @@ public final class ImeEngine {
             return lastCandidates;
         }
         String normalized = input.toLowerCase(Locale.ROOT);
+        int[] seed = lastCommittedWord == null || lastCommittedWord.isEmpty()
+                ? null : vocab.charsOf(lastCommittedWord);
+
         Map<String, Match> pool = new LinkedHashMap<>();
         List<List<String>> paths = segmenter.segment(normalized, PATH_LIMIT);
+
+        // 英文候选**最先入池**，顺序不能挪到后面去。
+        //
+        // 它曾经摆在拼音那几条路之后，结果打 `dsh` 一个候选都看不见：dsh 作为
+        // 首字母简拼（d-s-h）能匹配到上千个中文词，池子先被它们填满到 MAX_POOL，
+        // 轮到英文时 `pool.size() >= MAX_POOL` 直接返回，dsh 根本没进去。
+        // 而 `yyds` 一直是好的 —— 它切不出合法音节，拼音那条路一个候选都没有，
+        // 池子是空的，英文自然进得去。同一段代码两种表现，差别全在池满不满。
+        //
+        // 英文命中最多 ENGLISH_LIMIT 条，先占位对拼音候选的影响可以忽略。
+        if (english != null && isAsciiLetters(normalized)) {
+            addEnglish(pool, normalized);
+        }
 
         // 全拼：每一种切法都试一遍。同一个词被多种切法命中时留匹配质量高的那个。
         for (List<String> way : paths) {
@@ -593,23 +532,33 @@ public final class ImeEngine {
                     // 用户真正敲的那串输入来说并没有。标成 true 的话，打 ww 时
                     // 猜出来的「为」会排到直接匹配的「我」前面去。
                     addToPool(pool, match.word, match.pinyin, match.freq,
-                            match.quality * NEIGHBOR_PENALTY,
-                            false, true, match.consumed);
+                            match.quality * NEIGHBOR_PENALTY, false, true, match.consumed);
                 }
             }
         }
 
-        // 组合：把几个词接起来凑满整串输入。
+        // 组合：把几个词接起来凑满整串输入 —— **只作为可达性兜底**。
         //
-        // 这里原来有一道"只有一条精确完整匹配都没有时才组合"的闸门，本意是别让
-        // 拼出来的东西搅乱真词的排序。但它有个说不过去的副作用：只要词典里存在
-        // **任何一个**精确词，整条路就被掐掉。打 luoxia 时词典里有「落下」，于是
-        // 「落霞」这个组合根本不进池子 —— 而用户想逐字拼出「落霞与孤鹜齐飞」时，
-        // 每个位置上的组合都必须有候选，这是"任何拼音都能出字"的下限。
+        // 它和字格解码解释的是同一串输入，但两条路的分数不是一把尺子：组合那套是
+        // "各段词频之和减罚分"，落在 +6 上下；字格的是对数概率，落在 -20 上下。
+        // 摆在同一个池子里按分数比大小，"名天我要去公司"会压住解码器辛苦挑出来的
+        // 「明天我要去公司」—— 这正是上一版实测到的现象，当时的选择是把组合整个
+        // 关掉，但那又走到另一个极端：打 `yidou` 时「一抖」两个字都常见、都不是词，
+        // 字格解会因为「一逗」「一都」的上下文分更高而把它挤出候选名额，用户
+        // 想要的那条就此消失。
         //
-        // 所以改成一律参与。噪声由排序去管：真词本来就在池子里且词频更高，
-        // 组合候选拿的是扣过罚分的等效词频（见 Chain.effectiveLog），排在后面。
+        // 现在的分工：字格解码负责"排得对不对"（decoded 标记，同档里排在前面），
+        // 组合负责"有没有"（排在字格解之后，但仍然在半截候选之前）。
         addComposed(pool, paths, normalized);
+
+        // 字格整句解码：把整串输入解释成一个字序列。
+        //
+        // 这是长句的来源 —— `wysdshzge` 这种情况词级路径给不出一整句，只能给一串
+        // 半截候选，用户得逐字选；字格直接把「我要说的是这个」摆出来。
+        //
+        // 只在输入够长时启用：一两个字母上字格和词级解释的是同一批单字，而字格
+        // 在首字母串上的信噪比明显更差（见 trie 字段的说明）。
+        addDecoded(pool, normalized, seed);
 
         // 一条都没匹配上，说明拼音还没打完（"niha" 这种），
         // 就把所有能从它凑出音节的词按词频兜出来
@@ -620,32 +569,31 @@ public final class ImeEngine {
             }
         }
 
+        // 英文候选已经在最前面入过池了（见上面的说明）。
+
         if (pool.isEmpty()) {
             lastCandidates = Collections.emptyList();
             return lastCandidates;
         }
 
         int slot = appSlots.slotFor(packageName);
-        int[] prevChars = lastCommittedWord == null ? null : vocab.charsOf(lastCommittedWord);
-        NeuralRanker.Context ctx = ranker.context(prevChars, slot);
+        int[] prevTokens = lastCommittedWord == null || lastCommittedWord.isEmpty()
+                ? new int[0] : vocab.charsOf(lastCommittedWord);
+        NeuralRanker.Context ctx = ranker.context(prevTokens);
 
         List<Match> ordered = new ArrayList<>(pool.values());
         int count = ordered.size();
 
         // 模型分先算成原始 logits，再**在候选集合内**做一次 softmax 归一化。
         //
-        // 这一步很关键。模型训练时学的是"在全部字里下一个是谁"，可这里要在同音
+        // 这一步很关键。模型训练时学的是"在全部 token 里下一个是谁"，可这里要在
         // 候选那几十个词之间排序 —— 直接把全局 logits 加进总分，等于拿一把按全局
-        // 分布刻的尺子去量一小撮候选，会把词频信号搅乱。实测过：不做归一化时，
-        // 模型在没有上下文的情况下反而让第 1 名命中率从 72.9% 掉到 65.8%；
-        // 归一化之后它才只影响候选之间的相对次序。
-        //
-        // 字级模型下每个候选都能算出分数，包括词库里没有的词（用户自造的那些）——
-        // 它们的字都在字表里。这正是"新词也能被排序"落地的地方。
+        // 分布刻的尺子去量一小撮候选，会把词频信号搅乱。归一化之后它才只影响
+        // 候选之间的相对次序。
         float[] logits = new float[count];
         float maxLogit = Float.NEGATIVE_INFINITY;
         for (int i = 0; i < count; i++) {
-            logits[i] = ranker.score(ctx, vocab.charsOf(ordered.get(i).word));
+            logits[i] = scoreWord(ctx, ordered.get(i).word);
             if (logits[i] > maxLogit) {
                 maxLogit = logits[i];
             }
@@ -656,23 +604,22 @@ public final class ImeEngine {
         }
         boolean usableLogits = sumExp > 0f;
         float logSumExp = usableLogits ? maxLogit + (float) Math.log(sumExp) : 0f;
-
-        // 字级模型学的是"这个词本身像不像常用词"，这件事跟有没有上文无关，
-        // 所以不再按上下文的有无来开关它。
-        //
-        // 词级模型的年代这里必须判空：那时没有上文，模型就退化成粗糙的全局词频
-        // 估计，比词典里数出来的次数差得多（实测第 1 名命中率 72.9% → 63%）。
-        // 改成字级之后，模型分在有无上文时都是"这个词有多常见"的有效估计。
-        float effectiveModelWeight = modelWeight;
+        float effectiveModelWeight = decoder.modelWeight();
 
         List<Candidate> scored = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             Match match = ordered.get(i);
+            // 组合候选和整句候选的"词频"不是查出来的一次次数，而是等效 log 值，
+            // 由各自那条路算好塞在 logScoreOverride 里（见 Match 的说明）。
             float dictScore = W_DICT * (Float.isNaN(match.logScoreOverride)
                     ? (float) Math.log(1 + match.freq) : match.logScoreOverride);
             float modelScore = 0f;
-            if (usableLogits) {
+            if (usableLogits && !match.english) {
                 // log-softmax：候选集合内的对数概率，范围大致是 [-log(候选数), 0]
+                //
+                // 英文候选跳过这一项：模型对 dsh 这种字母序列没有可靠估计，
+                // 硬加进去会把它的分数拉低十几分、直接掉出候选栏
+                // （见 Match.english 的说明）。
                 modelScore = effectiveModelWeight * (logits[i] - logSumExp);
             }
             float appBoost = learning.appBoost(packageName, match.word);
@@ -681,7 +628,7 @@ public final class ImeEngine {
             // 这个输入串以前就拼错过、而且救回的就是这个词 —— 直接给一笔加成，
             // 不必再靠容错的折扣价去和精确候选抢位置
             float fixBoost = learning.inputFixBoost(normalized, match.word);
-            float userBoost = userDict.contains(match.pinyin, match.word) ? 1f : 0f;
+            float userBoost = userDict.containsWord(match.word) ? 1f : 0f;
 
             float total = dictScore + modelScore
                     + W_APP * appBoost
@@ -691,50 +638,11 @@ public final class ImeEngine {
                     + (float) Math.log(match.quality);
             scored.add(new Candidate(match.word, match.pinyin, total,
                     corrBoost > 0f, appBoost > 0.5f, match.complete, match.fuzzy,
-                    match.consumed, match.composed, corrBoost > 0f || fixBoost > 0f));
+                    match.consumed, match.composed, match.decoded,
+                    corrBoost > 0f || fixBoost > 0f));
         }
 
-        scored.sort((a, b) -> {
-            // 分层，从上到下依次降低可信度：
-            //
-            //   1. 用户教过的（同一个输入串下他选过、或在这个上下文里纠正成过）
-            //   2. 拼音已经打完（打 nihao 时的「你好」）
-            //   3. 拼音还没打完（同一次输入里的「你」），逐字选要靠它们
-            //
-            // 层内先比"读法对不对"，再比"是真词还是拼出来的"，最后才比分数。
-            if (a.learnt != b.learnt) {
-                return a.learnt ? -1 : 1;
-            }
-            if (a.complete != b.complete) {
-                return a.complete ? -1 : 1;
-            }
-            // **层内的先后有两股力在拉扯，这里的选择是明确的：真词 > 拼出来的词，
-            // 然后才是"读法精确 > 读法靠猜"。**
-            //
-            // 用户的诉求是"读法正确的应该排前面，而不是把无关内容塞插到前面来"。
-            // 但"无关内容"的真正来源是容错规则没有边界（见 PinyinTrie 的说明：
-            // 任意差一个字母都算打错、任意多一个字母都算多敲），那才是要修的地方，
-            // 已经收窄成"只认真的挨着的键""只认连击"。
-            //
-            // 剩下的那股力是：**用户把拼音打错时，靠猜救回来的真词要不要排在
-            // 字面读法前面？** 「空格」（kong'e 少个 g）、「银行」（yin'han 少个 g）
-            // 就属于这一类，它们的字面读法是一串拼出来的词（kong'e →「空哦」
-            // 「空额」…）。这里是"先当个正常可用的输入法"：**真词优先**，猜出来的
-            // 真词排在字面拼出来的词前面，否则打 konge 时前几十个位置全是
-            // 「空哦」「空阿」这种拼出来的东西，「空格」要翻很久才看得到。
-            //
-            // 字面读法里那些真正的真词（比如 kong'e 的「空额」）不受影响，它们在
-            // 上面那一档里，本来就排在这些拼出来的词前面。
-            int byComposed = Boolean.compare(a.composed, b.composed);
-            if (byComposed != 0) {
-                return byComposed;
-            }
-            int byFuzzy = Boolean.compare(a.fuzzy, b.fuzzy);
-            if (byFuzzy != 0) {
-                return byFuzzy;
-            }
-            return Float.compare(b.score, a.score);
-        });
+        scored.sort(candidateOrder(PinyinSyllables.firstSegmentLength(normalized)));
         if (scored.size() > limit) {
             scored = new ArrayList<>(scored.subList(0, limit));
         }
@@ -743,178 +651,96 @@ public final class ImeEngine {
         return scored;
     }
 
-    // ------------------------------------------------------------ 联想 ----
-
     /**
-     * 联想：照着上一个上屏的词，猜接下来要打什么。
+     * 候选的分层。从上到下依次降低可信度：
      *
-     * 模型本来就是个"给定上一个词，预测下一个词"的语言模型。在这之前它只被拿去
-     * 给同音候选排序 —— 那其实是委屈它了：几十个同音词之间，模型能说的本来就不多。
-     * 这里才是它本来的用武之地：在**全部五千个词**里挑下一个。
+     *   1. 用户教过的（同一个输入串下他选过、或在这个上下文里纠正成过）
+     *   2. 拼音已经打完（打 nihao 时的「你好」）
+     *   3. 拼音还没打完（同一次输入里的「你」），逐字选要靠它们
      *
-     * 分数由三部分合成：
-     *   · 模型给的对数概率。在**全词表**上归一化，所以它是真正意义上的
-     *     "下一个词是它的概率"的对数，而不是候选集内那种相对分；
-     *   · 词频。模型再准也架不住预训练语料没覆盖，词频兜个底；
-     *   · 应用内词频。你在微信里老打「收到」，那在这个应用里它就该先冒出来。
+     * 层内先比"读法对不对"（全拼 > 半截），最后才比分数。
+     *
+     * 第 1 层是唯一允许"越层"的东西，因为它是用户真的教出来的，不是猜的 ——
+     * 这正是"默认状态下先当一个正常可用的拼音输入法，用户用过之后才变成一个
+     * 会学的输入法"里的后半句。
      */
-    public List<Suggestion> suggestions(int limit) {
-        String previous = lastCommittedWord;
-        if (limit <= 0 || previous == null || previous.isEmpty()) {
-            suggestCache = Collections.emptyList();
-            suggestCacheKey = null;
-            lastShownWords = Collections.emptyList();
-            return suggestCache;
+    /**
+     * 候选的分层。从上到下依次降低可信度：
+     *
+     *   1. 用户教过的（同一个输入串下他选过、或在这个上下文里纠正成过）
+     *   2. 拼音已经打完（打 nihao 时的「你好」）
+     *   3. 拼音还没打完（同一次输入里的「你」），逐字选要靠它们
+     *
+     * 层内先比"是真词还是拼出来的"，再比"读法精确 > 读法靠猜"，最后才比分数。
+     *
+     * 后两条**曾经被换成"用分数惩罚代替分层"**（靠 FUZZY_WORD_PENALTY 之类的
+     * 扣分把猜出来的压下去），实测证明不行：词频的差距能轻松盖过那点折扣。
+     * 打 `a` 的时候「吧」（把 ba 少打个 b 猜出来的，词频比「啊」高得多）直接
+     * 窜到第一位；打 `e` 的时候第一位变成「的」。用户打对了拼音却拿到别的音节，
+     * 这是最不能忍的一类错。分数只能表达"多可信"，表达不了"是不是一类东西"。
+     */
+    /**
+     * @param firstSegment 开头那一段能念出来的长度（{@link PinyinSyllables#firstSegmentLength}）。
+     *                     半截候选要靠它判断"第一个字该吃掉几个字母"。
+     */
+    private static Comparator<Candidate> candidateOrder(int firstSegment) {
+        return (a, b) -> {
+        if (a.learnt != b.learnt) {
+            return a.learnt ? -1 : 1;
         }
-        int slot = appSlots.slotFor(packageName);
-        String key = previous + '\u0001' + slot + '\u0001' + modelWeight
-                + '\u0001' + suggestModelWeight;
-        if (key.equals(suggestCacheKey)) {
-            // 缓存命中也要把"摆出来的词"重新指回来 —— 中间可能打过一次拼音，
-            // lastShownWords 已经被候选列表覆盖过了。负样本取错了，学到的
-            // 就是把不相干的词往下压。
-            lastShownWords = wordListOfSuggestions(suggestCache);
-            return suggestCache;
+        if (a.complete != b.complete) {
+            return a.complete ? -1 : 1;
         }
-
-        int[] prevChars = vocab.charsOf(previous);
-        NeuralRanker.Context ctx = ranker.context(prevChars, slot);
-
-        // 模型分：字级模型下一个词的分数是"组成它的字的分数均值"。整库几万个词
-        // 逐个走一遍字向量太贵，所以先把**每个字**的分数一次算出来（六千次），
-        // 之后每个词就只是查表求和。
-        float[] charScores = ranker.charScores(ctx);
-
-        // 再在这张字表上做 softmax，得到"每个字的对数概率"。
+        int byComposed = Boolean.compare(a.composed, b.composed);
+        if (byComposed != 0) {
+            return byComposed;
+        }
+        // 同一档"拼出来的"里，字格解排在按词接龙的组合解前面：它看得见完整上下文，
+        // 而且每一段都受过拼音约束。接龙解只是保证"能选到"。
+        int byDecoded = Boolean.compare(b.decoded, a.decoded);
+        if (byDecoded != 0) {
+            return byDecoded;
+        }
+        int byFuzzy = Boolean.compare(a.fuzzy, b.fuzzy);
+        if (byFuzzy != 0) {
+            return byFuzzy;
+        }
+        // 半截候选之间，**吃掉的长度离"开头那一段"越近越靠前**。
         //
-        // 归一化不能省：模型学的是"在全部字里下一个是谁"，直接拿原始分数去比，
-        // 等于用一把按全局分布刻的尺子量一小撮候选。归一化之后模型项只管相对次序。
-        float maxScore = Float.NEGATIVE_INFINITY;
-        for (float value : charScores) {
-            if (value > maxScore) {
-                maxScore = value;
-            }
-        }
-        double sumExp = 0;
-        for (float value : charScores) {
-            sumExp += Math.exp(value - maxScore);
-        }
-        float logSumExp = maxScore + (float) Math.log(sumExp);
-        float[] charLogProb = new float[charScores.length];
-        for (int i = 0; i < charScores.length; i++) {
-            charLogProb[i] = charScores[i] - logSumExp;
-        }
-
-        // 拆不出字（上一个词是空的）时上下文嵌入是空的，模型只剩下应用先验 ——
-        // 那点信息不值钱，干脆别听它的，退回纯词频。
-        float effectiveWeight = prevChars.length > 0 ? suggestModelWeight : 0f;
-
-        // 粗排：模型 + 词频，插入式取前 SUGGEST_COARSE 个。
-        // 这一步刻意不查任何哈希表、不取对数 —— 整库几万个词个个都过一遍，
-        // 预计算好的东西直接用。填充期之后，绝大多数词在第一次比较就被挡住了。
-        int coarse = Math.min(SUGGEST_COARSE, allWords.length);
-        float[] bestScore = new float[coarse];
-        int[] bestIndex = new int[coarse];
-        int size = 0;
-        for (int i = 0; i < allWords.length; i++) {
-            float modelPart = meanOf(charLogProb, allWordChars[i]);
-            float score = W_SUGGEST_DICT * allWordLogFreq[i] + effectiveWeight * modelPart;
-            if (size == coarse && score <= bestScore[coarse - 1]) {
-                continue;
-            }
-            int pos = size < coarse ? size : coarse - 1;
-            while (pos > 0 && bestScore[pos - 1] < score) {
-                bestScore[pos] = bestScore[pos - 1];
-                bestIndex[pos] = bestIndex[pos - 1];
-                pos--;
-            }
-            bestScore[pos] = score;
-            bestIndex[pos] = i;
-            if (size < coarse) {
-                size++;
-            }
-        }
-
-        // 精排：把粗排取出来的这些，和"用户在这个应用里最常打的词"并起来。
+        // 逐字输入总是从第一个字开始，而"第一个字该吃掉几个字母"是能算出来的
+        // （PinyinSyllables.firstSegmentLength）：`xygwqf` 的 `xy` 不是任何音节的
+        // 开头，所以第一段只能是 `x`，想吃「霞」就该看吃掉 1 个字母的候选；
+        // `luoxygwqf` 的 `luo` 本身就是音节，想吃「落」就该看吃掉 3 个字母的。
         //
-        // 后者才是联想真正的长尾价值：用户自造的词（「今天天气」这种）压根不在
-        // 内置词库里，粗排那一轮够不着它，可它偏偏最可能是下一个词。它没有词频
-        // 可依靠，全靠应用内词频这一路往上抬。
-        Map<String, Float> coarseScore = new HashMap<>(size * 2);
-        LinkedHashSet<String> pool = new LinkedHashSet<>();
-        for (int i = 0; i < size; i++) {
-            String word = allWords[bestIndex[i]];
-            pool.add(word);
-            coarseScore.put(word, bestScore[i]);
-        }
-        pool.addAll(learning.topWords(packageName, USER_WORD_CANDIDATES));
-        // 用户在这个上文后面打过的词，一个都不能漏在池子外面 —— 它们可能压根
-        // 不在内置词库里，粗排那一轮够不着
-        pool.addAll(learning.nextWords(previous, USER_WORD_CANDIDATES));
-        // 哪些词对算"确定证据"。看的是条件概率，不是出现次数 ——
-        // 高频上文后面跟过的词每个都出现过，但那不说明什么。
-        List<String> decisive = new ArrayList<>();
-        for (String word : learning.nextWords(previous, USER_WORD_CANDIDATES)) {
-            if (learning.pairBoost(previous, word) >= PAIR_CONFIDENCE) {
-                decisive.add(word);
+        // 这条判断的两种错法都实测过，各错一头：
+        //   · 不管它，全按分数排 —— `xygwqf` 里吃两三个字母的简拼（`xyg` → 「下一个」）
+        //     把只吃一个字母的字整体压下去，「霞」掉到第 327 位，候选栏只显示
+        //     250 个，用户在第一个字上就选不到它，逐字输入当场断掉。
+        //   · 一律"吃得少的排前面" —— 反过来把 `luoxygwqf` 的「落」挤出去，
+        //     `l` 开头的单字有一千多个，全排在吃掉 3 个字母的「落」前面。
+        // 按"离第一段有多远"排，两头都顾上：两种情况下的正确答案都是距离 0。
+        if (!a.complete && !b.complete && a.consumed != b.consumed) {
+            int da = Math.abs(a.consumed - firstSegment);
+            int db = Math.abs(b.consumed - firstSegment);
+            if (da != db) {
+                return Integer.compare(da, db);
             }
         }
-        decisive.sort((a, b) -> Float.compare(
-                learning.pairBoost(previous, b), learning.pairBoost(previous, a)));
-        if (decisive.size() > TOP_PAIRS) {
-            decisive = new ArrayList<>(decisive.subList(0, TOP_PAIRS));
-        }
-        Set<String> topPairs = new LinkedHashSet<>(decisive);
-
-        List<Suggestion> ranked = new ArrayList<>(pool.size());
-        for (String word : pool) {
-            if (word == null || word.equals(previous)) {
-                // 不联想它自己 —— 连着打两个同样的词是极少数情况，
-                // 让它占一个位置不如让给别的
-                continue;
-            }
-            Float base = coarseScore.get(word);
-            if (base == null) {
-                // 粗排没够着它：词频太低，或者压根不在内置词库里。字级模型照样
-                // 能给它算分 —— 用它的字拼出来就是，不需要"词必须在表里"。
-                base = W_SUGGEST_DICT * (float) Math.log(2)
-                        + effectiveWeight * meanOf(charLogProb, vocab.charsOf(word));
-            }
-            float score = base + W_APP * learning.appBoost(packageName, word);
-            float pair = learning.pairBoost(previous, word);
-            if (pair > 0f) {
-                score += W_PAIR * pair;
-                if (topPairs.contains(word)) {
-                    score += PAIR_PRIORITY;
-                }
-            }
-            ranked.add(new Suggestion(word, score));
-        }
-        ranked.sort((a, b) -> Float.compare(b.score, a.score));
-        if (ranked.size() > limit) {
-            ranked = new ArrayList<>(ranked.subList(0, limit));
-        }
-        suggestCache = ranked;
-        suggestCacheKey = key;
-        lastShownWords = wordListOfSuggestions(ranked);
-        return ranked;
+        return Float.compare(b.score, a.score);
+        };
     }
 
-    /** 上一次算出来的联想候选。 */
-    public List<Suggestion> lastSuggestions() {
-        return suggestCache;
-    }
+    /** 一次最多给几条英文候选。 */
+    private static final int ENGLISH_LIMIT = 20;
 
-    /** 一组字下标上的字分均值 —— 也就是字级模型给这个词打的分。 */
-    private static float meanOf(float[] byChar, int[] chars) {
-        if (chars == null || chars.length == 0) {
-            return 0f;
+    private static boolean isAsciiLetters(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 'a' || c > 'z') {
+                return false;
+            }
         }
-        float sum = 0f;
-        for (int c : chars) {
-            sum += byChar[c];
-        }
-        return sum / chars.length;
+        return !s.isEmpty();
     }
 
     private static List<String> wordListOfCandidates(List<Candidate> list) {
@@ -933,14 +759,87 @@ public final class ImeEngine {
         return out;
     }
 
-    private static boolean isAsciiLetters(String s) {
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c < 'a' || c > 'z') {
-                return false;
-            }
+    // ------------------------------------------------------------ 候选生成 ----
+
+    /** 词典词频这一路的权重。 */
+    private static final float W_DICT = 1.0f;
+    /** 每一种切法最多取多少个整词命中 / 前缀命中，词库已经按词频排好序。 */
+    private static final int EXACT_PER_PATH = 30;
+    private static final int PREFIX_PER_PATH = 40;
+    /** 候选池的容量上限，防止长输入把候选撑爆。 */
+    private static final int MAX_POOL = 1500;
+    /** 一次输入最多试这么多条音节切法。 */
+    private static final int PATH_LIMIT = 24;
+    private static final int PARTIAL_LIMIT = 60;
+    /**
+     * 做键盘邻键纠错的最长输入。
+     *
+     * 每个字母都要换成它旁边的四五个键再试一遍，输入一长组合数就炸了。
+     * 而"按错旁边键"本来就是短输入里的手误，三个字母以内够用。
+     */
+    private static final int NEIGHBOR_EXPAND_MAX_LEN = 3;
+    /** 邻键纠错猜出来的候选，匹配质量再打一刀，让它排在直接匹配的后面。 */
+    private static final float NEIGHBOR_PENALTY = 0.5f;
+
+    /**
+     * 输入短到这个长度以下就不跑字格解码。
+     *
+     * 一个字母上字格和词级解释的是同一批单字（打 `a` 就是「啊」那一族），
+     * 而字格在这么点信息上的信噪比明显更差。
+     */
+    private static final int DECODE_MIN_LEN = 2;
+    /**
+     * 一次最多收几条字格整句。
+     *
+     * 不能放开：整句候选虽然排在真词后面（见 addDecoded），可它们数量一多，
+     * 照样会把"半截候选"（打 nihao 时那个只吃了 ni 的「你」）挤到候选栏的
+     * 250 名之外 —— 逐字选就是靠那些半截候选走通的，挤掉它们等于把逐字输入废了。
+     */
+    private static final int DECODED_LIMIT = 16;
+    /** 字格整句里查不到字频的字按这个算，只为了让平均下来有个数。 */
+    private static final int DECODED_FALLBACK_FREQ = 1;
+
+    // ---- 组合候选 ----
+
+    /** 一个词最多几个音节（词库里最长的词是六个字）。 */
+    private static final int MAX_COMPOSE_SYLLABLES = 6;
+    /**
+     * 每一段音节最多取几个同音词去拼。
+     *
+     * 取前 8 个时「落霞与孤鹜齐飞」里的「落」「鹜」根本轮不到 —— 它们都是各自
+     * 音节里的低频字，而用户逐字拼词库外的短语时恰恰需要那些字。真正该压住的
+     * 是拼接噪声，那件事由 COMPOSE_PENALTY 负责，不该靠"少给候选"来解决。
+     */
+    private static final int COMPOSE_WORDS_PER_STEP = 14;
+    /** 每一个音节位置最多留几条链，超了就按分砍。 */
+    private static final int COMPOSE_BEAM = 400;
+    /** 组合出来的候选最多往候选池里放这么多条。放开了会把"没打完的长词"挤出可见范围。 */
+    private static final int COMPOSE_LIMIT = 40;
+    /**
+     * 拼接的罚分，按"用了几个词"扣。
+     *
+     * 不扣的话，「一」+「服」（log 词频 8.4 + 7.0）会把真正的词「衣服」（约 8.5）
+     * 挤下去 —— 两个高频字加起来当然比一个词"大"，可「一服」根本不是词。
+     */
+    private static final float COMPOSE_PENALTY = 10.0f;
+    /** 组合出来的候选给的匹配质量比词典里的真词低一档。 */
+    private static final float COMPOSE_QUALITY = 0.85f;
+
+    /**
+     * 给一个词打模型分：模型是 token 级的（回答"下一个 token 是谁"），
+     * 所以一个词的分取它各个 token 分数的**均值** —— 取和的话长词天然占便宜，
+     * 跟"这个词好不好"没关系。
+     */
+    private float scoreWord(NeuralRanker.Context ctx, String word) {
+        int[] tokens = vocab.charsOf(word);
+        if (tokens.length == 0) {
+            return 0f;
         }
-        return true;
+        float sum = 0f;
+        for (int token : tokens) {
+            sum += ranker.score(ctx, token);
+        }
+        return sum / tokens.length;
     }
 
     /**
@@ -995,16 +894,14 @@ public final class ImeEngine {
             } else if (complete == existing.complete && !fuzzy) {
                 // 同样是精确路径 —— 它说了算。注意这里要分两种情况，因为音节树
                 // 把半截候选按"吃掉多少字母"从大到小排，**容错的那条会先到**：
-                // 打 luoxygwqf 时「落」的到达顺序是 consumed=4(容错，"luo 后面多了
-                // 个 x")、consumed=3(精确的 luo)、…… 先来的容错把它标成 4，
-                // 精确的那条必须能把它改回来，否则用户选「落」会连下一段的 x
-                // 一起吃掉，剩下的拼音就成了 ygwqf。
+                // 打 luoxygwqf 时「落」的到达顺序是 consumed=4(容错)、consumed=3
+                // (精确的 luo)、…… 先来的容错把它标成 4，精确的那条必须能把它
+                // 改回来，否则用户选「落」会连下一段的 x 一起吃掉。
                 if (existing.fuzzy) {
                     // 旧的是猜的、新的是准的：直接以准的为准，哪怕数字更小
                     existing.consumed = consumed;
                 } else if (consumed > existing.consumed) {
-                    // 两条都是准的：取吃掉更多的那个。打 luoxygwqf 时「落」
-                    // 既靠单字母 l 进来（1），又靠完整的 luo 进来（3）。
+                    // 两条都是准的：取吃掉更多的那个。
                     existing.consumed = consumed;
                 }
                 existing.fuzzy = false;
@@ -1023,11 +920,11 @@ public final class ImeEngine {
         final String pinyin;
         final int freq;
         /**
-         * 组合候选专用的词频项（已经扣掉拼接罚分的 log 值）；普通候选是 NaN。
+         * 那几条"词频不是查出来的"通路专用的等效 log 词频；普通候选是 NaN。
          *
-         * 为什么不直接塞进 freq：打分那一步是 {@code log(1 + freq)}，而组合候选的
-         * 等效 log 词频常常是负的（罚分扣下来就没了），负值指数回去再取对数还原不
-         * 出来，排序信息会丢掉一大截。
+         * 为什么不直接塞进 freq：打分那一步是 {@code log(1 + freq)}，而组合候选、
+         * 整句候选的等效 log 值常常是负的或非整数的，塞进 freq 再取一次对数
+         * 会把排序信息丢掉一大截。
          */
         final float logScoreOverride;
         float quality;
@@ -1039,10 +936,21 @@ public final class ImeEngine {
          *
          * 它必须单独占一档：组合候选虽然也把整串输入消化完了（complete = true），
          * 但它是**拼**出来的，可信度低于词典里真实存在的词。不分开的话，
-         * 打 luoxia 时「咯下」「路下」这些拼出来的东西会盖过「落下」这样的真词
-         * —— 实测就是这么把十几个测试打挂的。
+         * 打 luoxia 时「咯下」「路下」这些拼出来的东西会盖过「落下」这样的真词。
          */
         boolean composed;
+        /** 是不是字格解码解出来的整句（区别于按词接龙的组合候选）。 */
+        boolean decoded;
+        /**
+         * 是不是英文候选（来自 {@link EnglishDictionary}）。
+         *
+         * 它要单独标出来，是因为**模型分对它不适用**。模型是在中英混合语料上
+         * 按字/词预测下一个 token 训出来的，对"dsh 三个字母"这种序列没有可靠
+         * 估计 —— 实测把模型分加进去，dsh 的分数会被拉低十几分，直接掉出候选栏，
+         * 用户打 dsh 一个候选都看不见。英文这一路本来就是纯查表的算法路线，
+         * 不欠模型什么，所以打分时把模型项跳过。
+         */
+        boolean english;
 
         Match(String word, String pinyin, int freq, float quality,
               boolean complete, boolean fuzzy, int consumed) {
@@ -1067,7 +975,7 @@ public final class ImeEngine {
     /**
      * 把一条切法里的音节**串成若干个词**，拼满整串输入。
      *
-     * 这是"任何拼音都能出字"的兜底。词库里没有「一抖一抖」这个词，但「一」和「抖」
+     * 这是"任何拼音都能出字"的兜底。词库里没有「一抖」这个词，但「一」和「抖」
      * 都在，那就把它们接起来当候选 —— 用户打的很多是词组、口语、临时搭配，词典里
      * 不可能都有，而"打得出字"是输入法的底线。
      *
@@ -1089,9 +997,8 @@ public final class ImeEngine {
         //
         // 分层这一步是必须的。拼接的分数就是把各部分的词频加起来再扣罚分，而罚分
         // 按段数扣 —— 可段数一多，多出来的那个高频词往往比罚分还值钱。打 luoxia：
-        // 「路哦下」（lu + o + xia 三段，词频和约 29，扣掉 30 的罚分还剩 -1.4）
-        // 会排在「落霞」（两段，-3.7）**前面**，前四十个名额全被这种三段垃圾占满，
-        // 用户真正想要的二段组合反而进不了池子。
+        // 「路哦下」（三段，词频和约 29，扣掉 30 的罚分还剩 -1.4）会排在「落霞」
+        // （两段，-3.7）**前面**，前四十个名额全被这种三段垃圾占满。
         //
         // 各层的先后不再比大小：段数少不代表更该排在前面（打七个字的短语时，
         // 恰恰是段数多的那个才是正解），所以让每种段数轮流露一面。
@@ -1142,10 +1049,7 @@ public final class ImeEngine {
      * 拼接本来就没有可靠的排序依据：纯粹把各部分的词频加起来，最高频的那个音
      * （yidou 里的「都」）会把前面几十个位置全占满。可「一都」是不是比「一抖」
      * 更该排在前面，词典数据根本答不上来。既然排不准，那就不让任何一个音霸榜 ——
-     * 按尾字轮着取，每个音都露一面。实测「一抖」因此从第 18 位提到第 6 位。
-     *
-     * 排第一的那条仍然是分最高的那条（它是第一个分组的队首），只是后面不再
-     * 按分一条道走到黑。
+     * 按尾字轮着取，每个音都露一面。
      */
     private static List<Chain> spreadByLastPart(List<Chain> chains) {
         Map<String, ArrayDeque<Chain>> byLastPart = new LinkedHashMap<>();
@@ -1252,6 +1156,273 @@ public final class ImeEngine {
         }
     }
 
+    // ------------------------------------------------------------ 字格整句 ----
+
+    /**
+     * 把整串输入解释成一个**字序列**，作为候选放进来。
+     *
+     * 这是长句的来源。`wysdshzge` 这种输入词级路径给不出一整句（音节都切不出来），
+     * 只能给一串半截候选让用户逐字选；字格按"每个拼音位置出一批候选字、模型按
+     * 上文逐位选"解出「我要说的是这个」，用户一次就能上屏。
+     *
+     * **已经在池子里的词一律跳过。** 词级路径能给出这个词，说明它是词库里真实
+     * 存在的条目，那它的词频比字格估出来的等效词频可信得多 —— 这条规则同时保证了
+     * 「打 nihao 仍然出你好」这类老行为一点没变。
+     *
+     * 整句的"等效词频"取组成它的每个字在词库里的次数，按字平均。这样它和词级
+     * 候选的 {@code log(1+词频)} 落在同一把尺子上：整句不会因为字多就在求和上
+     * 占便宜（旧版的组合候选正是栽在这个求和上）。
+     */
+    private void addDecoded(Map<String, Match> pool, String input, int[] seed) {
+        if (input.length() < DECODE_MIN_LEN) {
+            return;
+        }
+        int added = 0;
+        for (SentenceDecoder.Candidate item : decoder.decode(input, seed, DECODE_LIMIT)) {
+            // 只收**完整解**。部分解（吃到一半的）对候选没有价值 —— 那个位置上的
+            // 单字，词级路径已经用"只吃一个字母"的方式给出来了，而且给出的
+            // consumed 才是对的。放进来只会把单字的 consumed 带偏。
+            if (!item.complete || item.text.isEmpty()) {
+                continue;
+            }
+            Match existing = pool.get(item.text);
+            if (existing != null && !existing.composed) {
+                // 词库里真有这个词（整词/前缀/音节树命中）—— 那条路说了算，
+                // 「打 nihao 出你好」不受影响。
+                //
+                // 但**组合候选要让位**：它和解码器解释的是同一串输入，而组合的
+                // 分数是"各段词频之和减罚分"，看不见字序、也看不见上下文。
+                // 不让位会怎样：`mingtianwoyaoqugongsi` 里，「名天我要去公司」先被
+                // 组合路径收下（「名」的字频比「明」高），解码器算出的
+                // 「明天我要去公司」因为重名被整个跳过 —— 解码器白算一场。
+                continue;
+            }
+            if (added >= DECODED_LIMIT || pool.size() >= MAX_POOL) {
+                return;
+            }
+            // **整句是拼出来的，不是词典里真有的词。** 它必须和组合候选同一档，
+            // 排在真词后面 —— 不这么做，打 nihao 时字格会给出「你好哦」（三个都是
+            // 高频字，按字平均的等效词频比「你好」还高），把真词挤到后面去；
+            // 打 konge 时会给出「空虐」压掉「空格」。字序列"每个字都常见"和
+            // "这几个字连起来是个词"是两回事，前者撑不起一条候选。
+            // **分数用解码器自己算出来的那个。** 这里曾经拿"各字的平均词频"重算
+            // 一遍，想让它和词级候选落在同一把尺子上 —— 结果是解码器辛苦选出来的
+            // 字序被整条抹掉：解码器说「明天我要去公司」优于「名天我要去公司」，
+            // 而按平均字频算，「名」比「明」常见，于是「名天…」又反超回去。
+            // 字格解出来的东西，好坏只有它自己的分数知道。
+            Match match = new Match(item.text, input, 1, COMPOSE_QUALITY,
+                    true, false, item.consumed, item.score);
+            match.composed = true;
+            match.decoded = true;
+            pool.put(item.text, match);
+            added++;
+        }
+    }
+
+    /** 一个字符串里各字在词库中的 log(1+词频) 的平均值。 */
+    private float averageCharLogFreq(String text) {
+        float sum = 0f;
+        for (int i = 0; i < text.length(); i++) {
+            String ch = String.valueOf(text.charAt(i));
+            int freq = DECODED_FALLBACK_FREQ;
+            String pinyin = dict.charPinyin(ch);
+            if (pinyin != null) {
+                for (PinyinDict.Entry entry : dict.exact(pinyin)) {
+                    if (entry.word.equals(ch)) {
+                        freq = entry.freq;
+                        break;
+                    }
+                }
+            }
+            sum += (float) Math.log(1 + Math.max(1, freq));
+        }
+        return text.isEmpty() ? 0f : sum / text.length();
+    }
+
+    // ------------------------------------------------------------ 英文 ----
+
+    /**
+     * 英文候选的分数怎么折算。
+     *
+     * 英文词表的频次（google-10000 的排名换算，2~10001）和中文词频（1~几十万）
+     * 根本不是一个口径上的数，直接拿来比就是比谁的表大。所以折算成"等效 log 词频"
+     * 时要乘一个折扣，**把"以中文为准"写进规则里** —— 而不是让英文词顶着一个固定
+     * 的高分常年霸在候选栏最前面。
+     *
+     * 三档折扣，对应三种匹配程度：
+     *
+     *   整串正好是一个英文词       × 0.85   正常参与排序，但比同频的中文词低一档
+     *   整串还读得出拼音           × 0.12   让位给中文（he / an / me 这些两栖串）
+     *   只是英文词的前缀、没打全   × 0.15   往后排
+     *
+     * 后两档给得这么低是实测出来的，不是拍脑袋。英文词频是 google-10000 的**排名
+     * 换算**（the 约 10000），而中文词频是 rime-essay 的**真实计数**，两张表的
+     * 尺度根本不一样 —— 一个常见英文词折算下来 log 有 9.2，而中文常用单字
+     * （「安」「河」这些）反而只有 1~2。第一版后两档给的是 0.45 / 0.35，
+     * 结果打 `an` / `me` / `no` 时英文词稳稳压着中文单字排第 0。
+     *
+     * 早先还有三个固定值（25 / 9 / 6.5）。25 那个是专门给 `dsh` 的：它既是英文词，
+     * 又是「的时候」的简拼，不给高一点就会被压到候选栏外面、用户一个候选都看不见。
+     * 代价是**所有**切不出音节的串都拿 25，压过一切中文，英文候选于是常年占着第 0 位。
+     *
+     * 现在不这么干了：dsh 在词表里的频次本来就是人工给的高值（30000），按词频折算
+     * 下来 log ≈ 8.8，够排进候选栏，但不再是无条件置顶 —— 它要和「的时候」这些
+     * 简拼词真刀真枪比一比。
+     */
+    private static final float ENGLISH_EXACT_FACTOR = 0.85f;
+    /** 整串读得出拼音时的英文词：让位给中文。 */
+    private static final float ENGLISH_PINYIN_EXACT_FACTOR = 0.12f;
+    /** 只是英文词前缀、没打全：往后排。 */
+    private static final float ENGLISH_PREFIX_FACTOR = 0.15f;
+
+    /**
+     * 英文候选。
+     *
+     * 打长句时中英混排是常态（「我用python写的」），而拼音那套音节切分对 `python`
+     * 这种串本来就无能为力 —— `py` 不是普通话音节。所以这一路不参与解码，它就是
+     * 在输入串里找"以它开头的英文词"，直接作为候选摆出来。
+     *
+     * 词频折成一个固定的等效 log 值，而不是拿英文词表的频次去和中文词频比 ——
+     * 两个来源的计数口径完全不同，直接比就是比谁的表大。整串正好是一个英文词
+     * 时给高一点，让它压过"只是前缀"的那些。
+     */
+    private void addEnglish(Map<String, Match> pool, String input) {
+        // 输入看起来是在敲拼音（整串是某个合法音节的前缀）时，**只收"整串正好就是
+        // 一个英文词"的那一个**，不收前缀展开的那一批。
+        //
+        // 这条是实测逼出来的：原来的判断是"能不能切成完整音节"，而 `sh` 切不出完整
+        // 音节、`shi` 切得出 —— 于是打 `shi` 时前缀匹配把 shipping / ship / shirts
+        // 一起塞进候选，它们正好压过「时」「使」「事」这些中频字，候选栏第 1 到
+        // 第 7 位全是英文词。打 `sh` 更糟：它切不出音节，整批英文前缀全进来，
+        // 中文单字一个都看不见。
+        //
+        // `sh` 和 `py` 用"能不能切分"分不开，用"是不是某个音节的前缀"一眼就分开：
+        // sh 是 shi 的前缀（在打拼音），py 不是任何音节的前缀（在打 python）。
+        boolean looksLikePinyin = PinyinSyllables.isSyllablePrefix(input);
+        for (EnglishDictionary.Entry entry : english.matching(input, ENGLISH_LIMIT)) {
+            boolean exact = entry.word.equals(input);
+            if (!exact && looksLikePinyin) {
+                continue;
+            }
+            // 三档折扣见 ENGLISH_EXACT_FACTOR 的说明：打全了正常参与排序，
+            // 没打全的明显往后排，两栖串让位给中文。
+            float factor = !exact ? ENGLISH_PREFIX_FACTOR
+                    : (looksLikePinyin ? ENGLISH_PINYIN_EXACT_FACTOR : ENGLISH_EXACT_FACTOR);
+            float logFreq = (float) Math.log(1 + entry.freq) * factor;
+            Match existing = pool.get(entry.word);
+            if (existing != null) {
+                if (Float.isNaN(existing.logScoreOverride)
+                        || existing.logScoreOverride >= logFreq) {
+                    continue;
+                }
+                Match better = new Match(entry.word, input, 1,
+                        exact ? 1.0f : 0.8f, true, false, input.length(), logFreq);
+                better.english = true;
+                pool.put(entry.word, better);
+                continue;
+            }
+            if (pool.size() >= MAX_POOL) {
+                return;
+            }
+            Match fresh = new Match(entry.word, input, 1,
+                    exact ? 1.0f : 0.8f, true, false, input.length(), logFreq);
+            fresh.english = true;
+            pool.put(entry.word, fresh);
+        }
+    }
+
+    // ------------------------------------------------------------ 联想 ----
+
+    /**
+     * 联想：照着上一个上屏的词，猜接下来要打什么。
+     *
+     * **这一路是纯算法的，不走模型。** 模型管的是"有拼音输入时逐位选字"，联想
+     * 是"没有任何输入时猜下一个词"，两者的输入根本不同 —— 把模型硬套过来，
+     * 等于拿一把按"上一个字是谁"刻的尺子去量"下一个词是谁"。
+     *
+     * 分数由三部分合成：词频、应用内词频、词对条件概率。真正让它变准的是
+     * 最后一项：用户自己打过一次「今天 → 天气」，这件事就该被记住且立刻生效。
+     */
+    public List<Suggestion> suggestions(int limit) {
+        String previous = lastCommittedWord;
+        if (limit <= 0 || previous == null || previous.isEmpty()) {
+            suggestCache = Collections.emptyList();
+            suggestCacheKey = null;
+            lastShownWords = Collections.emptyList();
+            return suggestCache;
+        }
+        int slot = appSlots.slotFor(packageName);
+        String key = previous + '\u0001' + slot + '\u0001' + limit;
+        if (key.equals(suggestCacheKey)) {
+            // 缓存命中也要把"摆出来的词"重新指回来 —— 中间可能打过一次拼音，
+            // lastShownWords 已经被候选列表覆盖过了。负样本取错了，学到的
+            // 就是把不相干的词往下压。
+            lastShownWords = wordListOfSuggestions(suggestCache);
+            return suggestCache;
+        }
+
+        LinkedHashSet<String> pool = new LinkedHashSet<>();
+        for (String word : allWords) {
+            pool.add(word);
+        }
+        // 用户在这个应用里最常打的词，以及在这个上文后面打过的词 —— 后者可能
+        // 压根不在内置词库里，可它偏偏最可能是下一个词
+        pool.addAll(learning.topWords(packageName, USER_WORD_CANDIDATES));
+        pool.addAll(learning.nextWords(previous, USER_WORD_CANDIDATES));
+
+        List<String> decisive = new ArrayList<>();
+        for (String word : learning.nextWords(previous, USER_WORD_CANDIDATES)) {
+            if (learning.pairBoost(previous, word) >= PAIR_CONFIDENCE) {
+                decisive.add(word);
+            }
+        }
+        decisive.sort((a, b) -> Float.compare(
+                learning.pairBoost(previous, b), learning.pairBoost(previous, a)));
+        if (decisive.size() > TOP_PAIRS) {
+            decisive = new ArrayList<>(decisive.subList(0, TOP_PAIRS));
+        }
+        Set<String> topPairs = new LinkedHashSet<>(decisive);
+
+        Map<String, Float> baseScore = new HashMap<>(pool.size() * 2);
+        for (int i = 0; i < allWords.length; i++) {
+            baseScore.put(allWords[i], W_SUGGEST_DICT * allWordLogFreq[i]);
+        }
+
+        List<Suggestion> ranked = new ArrayList<>(pool.size());
+        for (String word : pool) {
+            if (word == null || word.equals(previous) || word.isEmpty()) {
+                // 不联想它自己 —— 连着打两个同样的词是极少数情况
+                continue;
+            }
+            Float base = baseScore.get(word);
+            if (base == null) {
+                base = W_SUGGEST_DICT * (float) Math.log(2);
+            }
+            float score = base + W_APP * learning.appBoost(packageName, word);
+            float pair = learning.pairBoost(previous, word);
+            if (pair > 0f) {
+                score += W_PAIR * pair;
+                if (topPairs.contains(word)) {
+                    score += PAIR_PRIORITY;
+                }
+            }
+            ranked.add(new Suggestion(word, score));
+        }
+        ranked.sort((a, b) -> Float.compare(b.score, a.score));
+        if (ranked.size() > limit) {
+            ranked = new ArrayList<>(ranked.subList(0, limit));
+        }
+        suggestCache = ranked;
+        suggestCacheKey = key;
+        lastShownWords = wordListOfSuggestions(ranked);
+        return ranked;
+    }
+
+    /** 上一次算出来的联想候选。 */
+    public List<Suggestion> lastSuggestions() {
+        return suggestCache;
+    }
+
     // ------------------------------------------------------------ 学习 ----
 
     /**
@@ -1271,13 +1442,12 @@ public final class ImeEngine {
         if (fix != null) {
             learning.recordCorrection(fix.precedingText, fix.pinyin, fix.rejected, fix.accepted);
         }
-        // 这次选中的词是靠容错猜出来的（他少打/多打/打错了一个字母）。
+        // 这次选中的词是靠容错猜出来的（他多打/打错了一个字母）。
         // 把这个"输入串 → 词"记下来，下次同样的输入就不用再猜一遍了。
         if (isFuzzySelection(word)) {
             learning.recordInputFix(input, word);
         }
-        // 连着打的时候记一笔"上一个词 → 这个词"。联想的准确度主要靠它：
-        // 内置模型学的是法律语料的词序，用户自己习惯的说法只有这里记得住。
+        // 连着打的时候记一笔"上一个词 → 这个词"。联想的准确度主要靠它。
         // 隔得久了就不记 —— 那是新的一句话，两个词之间没有关系。
         if (lastCommittedWord != null && !lastCommittedWord.isEmpty()
                 && now - lastCommitTime <= COMPOUND_WINDOW_MS) {
@@ -1288,6 +1458,7 @@ public final class ImeEngine {
 
         precedingText = precedingText + word;
         lastCommittedWord = word;
+        decoder.invalidate();
         dirty = true;
     }
 
@@ -1296,23 +1467,13 @@ public final class ImeEngine {
      *
      * 和 {@link #commit} 的区别在于没有拼音输入，所以不存在"打错了"这回事：
      * 不去碰纠错账本，也不记"输入串 → 词"的补救表。
-     *
-     * 但"摆在候选栏上却没被选中的那些联想词"依然是有效的负样本 —— 用户明明
-     * 看见「收到」摆在第二个还是选了第一个，这个偏好模型该记住。这就是联想
-     * 反过来训练模型、让下一次联想更准的地方。
      */
     public void commitSuggestion(String word) {
         if (word == null || word.isEmpty()) {
             return;
         }
-        // 走一遍 tracker 只是为了让它的状态跟着往前走：把「上一个上屏的词」
-        // 更新成它，顺带清掉可能挂着的待确认纠错。拼音那一栏故意填词本身
-        // （汉字），和任何真实拼音串都不相等 —— 从联想里选词不可能是
-        // "对上一个上屏词的纠正"。
         editTracker.commit(word, word, precedingText, System.currentTimeMillis());
 
-        // 这里记词对尤其重要：连续联想就是一路点下去，用户点出来的每一对
-        // 都是"他确实想这么打"的直接证据，比什么信号都干净。
         long now = System.currentTimeMillis();
         if (lastCommittedWord != null && !lastCommittedWord.isEmpty()
                 && now - lastCommitTime <= COMPOUND_WINDOW_MS) {
@@ -1325,6 +1486,7 @@ public final class ImeEngine {
 
         precedingText = precedingText + word;
         lastCommittedWord = word;
+        decoder.invalidate();
         dirty = true;
     }
 
@@ -1342,8 +1504,8 @@ public final class ImeEngine {
      * 把刚上屏的词和前面几个词拼起来，看看能不能凑出一个内置词库里没有的新词。
      *
      * 用户打「这个是」的时候，词库里没有这个词，他只能先选「这个」再选「是」。
-     * 这两次上屏一拼就是「这个是」，连同它的完整拼音 zhe'ge'shi 一起记下来，
-     * 下次不管打 zgs、zhegs、zges 还是 zhegeshi，它都会出现在候选里。
+     * 这两次上屏一拼就是「这个是」，连同它的完整拼音一起记下来，下次不管打
+     * zgs、zhegs、zges 还是 zhegeshi，它都会出现在候选里。
      *
      * 三道闸门防止记下一堆没意义的组合：两次上屏之间不能隔太久（跨句不算连着打）、
      * 组合后不能太长、内置词库里已经有的不记。
@@ -1395,6 +1557,9 @@ public final class ImeEngine {
             int count = userDict.record(newPinyin, newWord);
             if (count == 1) {
                 trie.insert(newPinyin, newWord, UserDictionary.freqFor(count));
+                // 新词条必须**当场**能用：解码器的成词加成是查用户词库的，
+                // 这一步不做，用户会看到"刚打完的词，回头打首字母还是出不来"。
+                decoder.invalidate();
                 dirty = true;
             }
         }
@@ -1439,25 +1604,21 @@ public final class ImeEngine {
     /**
      * 一次在线更新：把用户选中的词抬起来，把同时摆在候选栏上却没被选中的压下去。
      *
+     * 模型是 token 级的（预测下一个 token），所以一个词要**逐字**学一遍：每学一个
+     * 字，上下文就把它接上去。这样学到的正是"在这个上文之后，下一个字应该是谁"，
+     * 和推理时模型被问到的问题是同一个。
+     *
      * 如果这次是纠错，被否掉的那个词会被额外当成负样本 —— 这就是"从上下文里
-     * 学用户到底想要什么"落地的地方：同样的上文、同样的拼音，他选了 B 而不是 A，
-     * 那么下次在这个上文下，B 就该排在 A 前面。
+     * 学用户到底想要什么"落地的地方。
      */
     private void train(String word, EditTracker.Correction fix) {
-        int[] positive = vocab.charsOf(word);
-        if (positive.length == 0) {
+        int[] chars = vocab.charsOf(word);
+        if (chars.length == 0) {
             return;
         }
-        int[] prevChars = lastCommittedWord == null ? null : vocab.charsOf(lastCommittedWord);
-        int slot = appSlots.slotFor(packageName);
-        NeuralRanker.Context ctx = ranker.context(prevChars, slot);
 
         // 负样本 = 刚才摆在候选栏上、却没被选中的那些词。拼音候选和联想候选
         // 都算：两种情况下"摆出来了却没选"都是同样干净的监督信号。
-        //
-        // 字级模型下这里不再要求"词必须在词表里" —— 任何词都能拆成字下标，
-        // 所以用户自造的「今天天气」也能当正样本学进去。词级模型做不到这一点：
-        // 那时表外词的下标是 -1，只能直接返回。
         List<int[]> negatives = new ArrayList<>();
         LinkedHashSet<String> seen = new LinkedHashSet<>();
         seen.add(word);
@@ -1482,21 +1643,66 @@ public final class ImeEngine {
             }
             int index = negativeSampler.nextInt(allWords.length);
             if (seen.add(allWords[index])) {
-                negatives.add(allWordChars[index]);
+                negatives.add(vocab.charsOf(allWords[index]));
             }
         }
 
         float lr = fix == null ? LEARNING_RATE : LEARNING_RATE * CORRECTION_LR_MULTIPLIER;
-        ranker.learn(ctx, positive, negatives.toArray(new int[0][]), lr);
+        int[] history = lastCommittedWord == null || lastCommittedWord.isEmpty()
+                ? new int[0] : vocab.charsOf(lastCommittedWord);
+        for (int c : chars) {
+            int[] negAtStep = negativesAt(negatives, chars, c);
+            if (negAtStep.length == 0) {
+                break;
+            }
+            ranker.learn(ranker.context(history), c, negAtStep, lr);
+            history = append(history, c);
+        }
+    }
+
+    /**
+     * 取负样本词在**当前这一步**该预测的那个字。
+     *
+     * 第 0 步学的是"这个词的第一个字"，负样本就该拿它们的第一个字；第 2 步同理。
+     * 拿整条词当负样本是不行的 —— 模型一次只回答"下一个字是谁"。
+     */
+    private static int[] negativesAt(List<int[]> negatives, int[] positive, int token) {
+        List<Integer> out = new ArrayList<>(negatives.size());
+        for (int[] chars : negatives) {
+            for (int c : chars) {
+                if (c != token && !out.contains(c)) {
+                    out.add(c);
+                    break;
+                }
+            }
+        }
+        int[] result = new int[out.size()];
+        for (int i = 0; i < out.size(); i++) {
+            result[i] = out.get(i);
+        }
+        return result;
+    }
+
+    /** 把 token 接到历史上，只保留最近 WINDOW 个。 */
+    private static int[] append(int[] history, int token) {
+        int size = Math.min(history.length + 1, ModelConfig.WINDOW);
+        int[] next = new int[size];
+        if (history.length + 1 <= ModelConfig.WINDOW) {
+            System.arraycopy(history, 0, next, 0, history.length);
+            next[history.length] = token;
+        } else {
+            System.arraycopy(history, history.length - ModelConfig.WINDOW + 1,
+                    next, 0, ModelConfig.WINDOW - 1);
+            next[ModelConfig.WINDOW - 1] = token;
+        }
+        return next;
     }
 
     /**
      * 自动造词时最多往回看几个词。
      *
-     * 原来是 3，结果是「落霞与孤鹜齐飞」这种七个字的短语永远建不出来 ——
-     * 用户一个字一个字把它选完，回头一看只记下了最后三个字。用户的原话是
-     * "选完一次后自动生成新词或短语"，而自动建词正是逐字输入唯一的意义：
-     * 第一次靠手选，第二次就该直接出来。所以放到 8，够覆盖常见诗句和短语。
+     * 用户的原话是"选完一次后自动生成新词或短语"，而自动建词正是逐字输入唯一的
+     * 意义：第一次靠手选，第二次就该直接出来。所以放到 8，够覆盖常见诗句和短语。
      */
     private static final int MAX_COMPOUND_WORDS = 8;
     /** 自动造出来的词条最长几个字。跟着上面一起放，不然回看得再远也拼不出来。 */
@@ -1513,6 +1719,7 @@ public final class ImeEngine {
         recentPinyin.clear();
         lastCommittedWord = null;
         rebuildTrie();
+        decoder.invalidate();
         dirty = true;
     }
 }

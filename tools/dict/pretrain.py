@@ -1,41 +1,59 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-预训练内置模型，导出 assets/pinyin.model。
+预训练内置语言模型，导出 assets/pinyin.model。
 
-架构和 Java 侧的 NeuralRanker 完全一致（字输入嵌入 + 应用嵌入 + 单隐层 tanh +
-字输出向量），**一个词不占输出层的行**，它的向量由组成它的字拼出来：
+模型是什么
+----------
+**token 级语言模型**：给定前面 WINDOW 个 token，预测下一个 token 是谁。
 
-    x    = concat(mean(E[c] for c in 上一个词), A[应用槽位])   48 维
-    h    = tanh(W1 x + b1)                                     48 维
-    s(w) = mean(O[c] for c in w) · h
+    x      = concat(E[t-K+1], ..., E[t-1])     1152 维
+    h      = tanh(W1 x + b1)                    448 维
+    s(tok) = O[tok] · h
 
-为什么必须字级：词级模型是"一个词一行"，词表定死之后，表外的词永远拿不到分数。
-用户却会造出「今天天气」这种词 —— 词级模型对它只能返回 0，也学不进去。字级
-没有这个问题：生词的每个字都在字表里，拼出来就是有意义的向量。
+它不产生候选，也不认识拼音。候选是解码器算的：拼音串切成音节位置，每个位置
+给出"这个拼音可能是哪些字"，模型只在这个集合里挑。所以模型要学的只有一件事 ——
+**读起来像不像话**。打 `jintian` 的时候，`tian` 底下有「天」「田」「填」…，
+模型该把「天」挑出来，因为前面是「今」。
 
-训练目标是"真词 vs 随机字拼出来的伪词"：按词频的平方根加权采样真实词条当正
-样本，从字表里随机取字拼成伪词当负样本，用采样 softmax 拉开。学到的效果是
-"由常见字组成的词分数高"，于是没见过的词也能凭自己的字拿到有意义的分数 ——
-这就是"新词也能排序"的来源。
+这跟上一版的根本区别在这里：上一版的输入是"上一个词的字嵌入均值"，均值把字序
+抹平了 —— README 的「模型的边界」里如实写着「天气」和「气天」拿到同样的分数。
+这一版按位置拼接，顺序不同就是不同的输入，长句才有可能成立。
 
-两处踩过的坑，都写在对应代码旁边：
-  · 负样本用"另一个真实词"不行 —— 真词之间大量共享字，正负梯度在同一个字上
-    互相抵消，损失从 2.20 只降到 2.17（等于均匀分布）。必须用随机字。
-  · 上下文不能塞随机的词 —— 没有真实语料就学不到词序，随机上下文只会灌噪声。
-    留空之后 h 是常数，模型专心学"哪些字凑起来像词"。
+为什么用 torch 而不是 numpy
+---------------------------
+第一版是纯 numpy 手写的反向传播。它能跑，但慢到没法用：4.7 步/秒，跑 1.6 万步
+只覆盖了 3192 万 token 语料的 **13% 一遍**。结果是模型只学到"常见字搭配"，
+长句解码出来是一堆高频字堆出来的垃圾 —— 打 `luoxia` 出「罗下」而不是「落霞」，
+打 `wysdshzge` 出「我也是的说知个」而不是「我要说的是这个」。
 
-这里**不使用任何外部语料**。"上一个词 → 下一个词"的词序完全交给在线学习积累
-（见 LearningStore 的词对表）；出厂模型只提供"这个词本身像不像话"这一层先验。
-预训练只跑通用槽位（槽位 0）—— 应用偏好是用户在自己手机上用出来的。
+问题不在架构，在**训练量**。同一台机器上 torch + GPU(RTX 3050) 跑到
+1000+ 步/秒，一万倍以上的差距，一次能把语料过好几遍。
 
-用法：
-  python tools/dict/pretrain.py
-  python tools/dict/pretrain.py --steps 300     # 快速试跑
+另外三处一起改了：
+  · 全 softmax 取代采样 softmax。7000 类 × batch 1024 只有 28MB logits，
+    没必要再采样；采样会让"没被抽到的字"永远拿不到负梯度。
+  · 学习率带 warmup + 余弦衰减。定值 3e-3 跑到底会让损失先降后升
+    （上一版实测 0.81 回升到 1.07）—— 那是后期步长太大在训练集上震荡。
+  · 留出验证集、按验证损失存**最佳**检查点，而不是导出最后一步。
+
+训练数据
+--------
+tools/dict/data/corpus-mixed.txt —— 由 build_corpus.py 合成，中英混排。
+每一行是一句。**不跨句**取上下文：句号两边是两个话题，把它们接起来只会让模型
+学到"上一个句子结尾的字"和"下一个句子开头的字"之间并不存在的关联。
+
+用法
+----
+  python tools/dict/pretrain.py                      # 默认 12 万步，约 10 分钟
+  python tools/dict/pretrain.py --steps 2000         # 快速试跑
+  python tools/dict/pretrain.py --device cpu         # 没有 GPU 时
 """
 import argparse
 import hashlib
+import io
 import os
+import re
 import struct
 import time
 
@@ -44,19 +62,63 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 
+CONFIG_JAVA = os.path.join(ROOT, 'engine', 'src', 'main', 'java', 'com', 'dsh',
+                           'pinyin', 'engine', 'ModelConfig.java')
+VOCAB_JAVA = os.path.join(ROOT, 'engine', 'src', 'main', 'java', 'com', 'dsh',
+                          'pinyin', 'engine', 'Vocabulary.java')
 DICT_PATH = os.path.join(ROOT, 'app', 'src', 'main', 'assets', 'pinyin.dict')
+CORPUS_PATH = os.path.join(HERE, 'data', 'corpus-mixed.txt')
 OUT_PATH = os.path.join(ROOT, 'app', 'src', 'main', 'assets', 'pinyin.model')
 
-# 必须和 Java 的 ModelConfig 保持一致
-CHARS = 6000
-EMBED = 32
-APP_SLOTS = 64
-APP_EMBED = 16
-HIDDEN = 48
-INPUT = EMBED + APP_EMBED
+# 占位槽位的前缀字符，必须和 Vocabulary.java 的 PLACEHOLDER 一致
+PLACEHOLDER = '\ue000'
 
-# 训练时一个词最多看几个字。词库里的词条不超过 6 个字。
-MAX_WORD_LEN = 6
+
+# ------------------------------------------------- 从 Java 源码读形状 ----
+# 形状只允许有一个出处。两个语言各写一份常量、靠人去同步，迟早会出现
+# "改了 Java 忘了改 Python"，而那种错误的症状是"模型好像变笨了"，
+# 不是报错 —— 是最难查的一类。
+
+def java_int(src, name):
+    m = re.search(r'\b' + name + r'\s*=\s*(\d+)\s*;', src)
+    if not m:
+        raise SystemExit('没能从 Java 源码里解析出 ' + name)
+    return int(m.group(1))
+
+
+def java_string(src, name):
+    m = re.search(r'\b' + name + r'\s*=\s*"((?:[^"\\]|\\.)*)"\s*;', src)
+    if not m:
+        raise SystemExit('没能从 Java 源码里解析出 ' + name)
+    raw = m.group(1)
+    out = []
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == '\\' and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            out.append({'n': '\n', 't': '\t', '"': '"', '\\': '\\'}.get(nxt, nxt))
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def read_config():
+    with io.open(CONFIG_JAVA, encoding='utf-8') as f:
+        cfg = f.read()
+    with io.open(VOCAB_JAVA, encoding='utf-8') as f:
+        voc = f.read()
+    return {
+        'CHARS': java_int(cfg, 'CHARS'),
+        'EMBED': java_int(cfg, 'EMBED'),
+        'HIDDEN': java_int(cfg, 'HIDDEN'),
+        'WINDOW': java_int(cfg, 'WINDOW'),
+        'LETTERS': java_string(voc, 'LETTERS'),
+        'DIGITS': java_string(voc, 'DIGITS'),
+        'PUNCT': java_string(voc, 'PUNCT'),
+    }
 
 
 # ----------------------------------------------------------- 读词库 ----
@@ -85,188 +147,288 @@ def read_dict(path):
     return rows
 
 
-def build_chars(rows, size):
+def build_tokens(rows, cfg):
     """
-    建字表。规则必须和 Java 的 Vocabulary.build 完全一样：只取单字条目，同一个字
-    取最高词频，按词频降序、词频相同按字典序，取前 size-1 个，最后一个槽位留给
-    "字表里没有的字"。
+    建 token 表。规则必须和 Java 的 Vocabulary.build 完全一样：
+    汉字按（词频降序, 字典序），后面依次接字母、数字、标点，不足的用占位槽位补满。
+    最后一个槽位留给未知字符。
 
-    顺序对不上，模型权重的下标就和推理端错位了 —— 而且不报错，只是所有分数都
-    变成乱的。
+    顺序对不上，模型权重的下标就和推理端错位了 —— 而且不报错，只是所有分数
+    都变成乱的。
     """
-    best = {}
-    for _pinyin, word, freq in rows:
-        if len(word) != 1:
-            continue
-        if word not in best or freq > best[word]:
-            best[word] = freq
-    ranked = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))
-    chars = [w for w, _ in ranked[:size - 1]]
-    return chars, {c: i for i, c in enumerate(chars)}
-
-
-def build_word_table(rows, char_ids, unknown, max_len):
-    """
-    把词条整理成张量：每个词的字下标序列（补零到 max_len）加一个有效位掩码。
-
-    掩码是必需的：Java 那边 s(w) 取的是各个字得分的**均值**，补零会让长度不同的
-    词被稀释，训练出来的权重和推理端就对不上了。
-    """
-    best = {}
-    for _pinyin, word, freq in rows:
-        if not (1 <= len(word) <= max_len):
-            continue
-        if word not in best or freq > best[word]:
-            best[word] = freq
-
-    words = list(best.keys())
-    freqs = np.array([max(1, best[w]) for w in words], dtype=np.float64)
-    chars = np.zeros((len(words), max_len), dtype=np.int32)
-    mask = np.zeros((len(words), max_len), dtype=np.float32)
-    for i, word in enumerate(words):
-        for j, ch in enumerate(word):
-            chars[i, j] = char_ids.get(ch, unknown)
-            mask[i, j] = 1.0
-    return words, freqs, chars, mask
-
-
-# ----------------------------------------------------------- 训练 ----
-def init_params(rng):
-    return {
-        'E': (rng.random((CHARS, EMBED)) * 2 - 1) * 0.08,
-        'O': (rng.random((CHARS, HIDDEN)) * 2 - 1) * 0.05,
-        'A': (rng.random((APP_SLOTS, APP_EMBED)) * 2 - 1) * 0.08,
-        'W1': (rng.random((HIDDEN, INPUT)) * 2 - 1) * np.sqrt(2.0 / INPUT),
-        'b1': np.zeros(HIDDEN),
-    }
-
-
-def train(params, word_chars, word_mask, weights,
-          steps, batch, negatives, lr, seed=7, report_every=500):
-    rng = np.random.default_rng(seed)
-    n = len(word_chars)
-    O, A, W1, b1 = params['O'], params['A'], params['W1'], params['b1']
-
-    m = {k: np.zeros_like(v) for k, v in params.items()}
-    v = {k: np.zeros_like(v2) for k, v2 in params.items()}
-    beta1, beta2, eps = 0.9, 0.999, 1e-8
-
-    def word_scores(h, chars_idx, mask):
-        """chars_idx / mask: (B, K, L) → (B, K)，取各字得分的均值。"""
-        dots = np.einsum('bkld,bd->bkl', O[chars_idx], h)
-        return (dots * mask).sum(axis=2) / mask.sum(axis=2)
-
-    loss_sum = 0.0
-    for step in range(1, steps + 1):
-        pos = rng.choice(n, size=batch, p=weights)
-
-        # 负样本：从字表里随机取字拼出来的伪词，长度也随机。
-        #
-        # 早先用"另一个真实词"当负样本，训练损失几乎不降（2.20 → 2.17，等于均匀
-        # 分布）：真词之间大量共享字，正样本抬高的那个字紧接着又被负样本压下去，
-        # 梯度自己抵消了。换成随机字之后，模型要区分的是"这些字凑起来像词"和
-        # "这些字纯属乱凑"，这才是字级模型学得动的东西。
-        neg_len = rng.integers(1, MAX_WORD_LEN + 1, size=(batch, negatives))
-        neg = rng.integers(0, CHARS, size=(batch, negatives, MAX_WORD_LEN))
-        neg_mask = (np.arange(MAX_WORD_LEN)[None, None, :]
-                    < neg_len[:, :, None]).astype(np.float32)
-
-        # ---- 前向 ----
-        #
-        # 上下文一律留空。没有真实语料就学不到"上一个词 → 下一个词"，硬塞一个随机
-        # 上下文只会往梯度里灌噪声。留空之后 h 是个常数，模型专心学"哪些字组合起来
-        # 更像常用词"，而这正是字级模型能给新词打分的依据。
-        #
-        # 上下文那一路（E 和 W1）出厂时是随机初值，交给在线学习去长 ——
-        # 诚实一点，不假装知道词序。
-        x = np.zeros((batch, INPUT), dtype=np.float32)
-        x[:, EMBED:] = A[0]                            # 预训练只用通用槽位
-
-        h = np.tanh(x @ W1.T + b1)
-
-        pc = word_chars[pos][:, None, :]
-        pm = word_mask[pos][:, None, :]
-        s_pos = word_scores(h, pc, pm)[:, 0]
-        s_neg = word_scores(h, neg, neg_mask)
-        scores = np.concatenate([s_pos[:, None], s_neg], axis=1)
-        scores = scores - scores.max(axis=1, keepdims=True)
-        exp = np.exp(scores)
-        prob = exp / exp.sum(axis=1, keepdims=True)
-        loss_sum += float(-np.log(np.maximum(prob[:, 0], 1e-9)).mean())
-
-        g = prob.copy()
-        g[:, 0] -= 1.0
-
-        # ---- 反向 ----
-        pw = pm / pm.sum(axis=2, keepdims=True)
-        nw = neg_mask / neg_mask.sum(axis=2, keepdims=True)
-
-        # s(w) 对 h 的导数：w 里各个字输出向量的均值
-        grad_h = np.einsum('bk,bklh->bh', g[:, 0:1], O[pc] * pw[:, :, :, None])
-        grad_h += np.einsum('bk,bklh->bh', g[:, 1:], O[neg] * nw[:, :, :, None])
-
-        # s(w) 对字输出向量的导数：h 乘上这个字在词里的权重
-        grad_O = np.zeros_like(O)
-        pc_contrib = (g[:, 0:1, None, None] * pw[:, :, :, None]) * h[:, None, None, :]
-        np.add.at(grad_O, pc.reshape(-1), pc_contrib.reshape(-1, HIDDEN))
-        nc_contrib = (g[:, 1:, None, None] * nw[:, :, :, None]) * h[:, None, None, :]
-        np.add.at(grad_O, neg.reshape(-1), nc_contrib.reshape(-1, HIDDEN))
-
-        dz = grad_h * (1 - h * h)
-        grad_W1 = dz.T @ x
-        grad_b1 = dz.sum(axis=0)
-        dx = dz @ W1
-
-        grad_A = np.zeros_like(A)
-        grad_A[0] = dx[:, EMBED:].sum(axis=0)
-
-        # 上下文留空，E 拿不到梯度，让它留在初值
-        grads = {'E': None, 'O': grad_O, 'A': grad_A, 'W1': grad_W1, 'b1': grad_b1}
-
-        for key in params:
-            if grads.get(key) is None:
+    freq = {}
+    for _pinyin, word, value in rows:
+        single = len(word) == 1
+        for ch in word:
+            if not ('\u4e00' <= ch <= '\u9fff'):
                 continue
-            gr = grads[key] / batch
-            m[key] = beta1 * m[key] + (1 - beta1) * gr
-            v[key] = beta2 * v[key] + (1 - beta2) * gr * gr
-            mh = m[key] / (1 - beta1 ** step)
-            vh = v[key] / (1 - beta2 ** step)
-            params[key] -= lr * mh / (np.sqrt(vh) + eps)
+            v = value if single else 0
+            if ch not in freq or v > freq[ch]:
+                freq[ch] = v
+    ranked = sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))
 
-        if step % report_every == 0 or step == steps:
-            print('  第 %d/%d 步  最近平均损失 %.4f' % (step, steps, loss_sum / report_every))
-            loss_sum = 0.0
+    room = cfg['CHARS'] - 1 - len(cfg['LETTERS']) - len(cfg['DIGITS']) - len(cfg['PUNCT'])
+    tokens = [ch for ch, _ in ranked[:room]]
+    tokens += list(cfg['LETTERS'])
+    tokens += list(cfg['DIGITS'])
+    tokens += list(cfg['PUNCT'])
+    n = 0
+    while len(tokens) < cfg['CHARS'] - 1:
+        tokens.append(PLACEHOLDER + str(n))
+        n += 1
+    return tokens
 
 
-# ----------------------------------------------------------- 导出 ----
-def chars_hash(chars):
+def tokens_hash(tokens, window):
     """
-    字表的校验和，算法必须和 Java 的 ModelSerializer.vocabHash 完全一致：
-    每个字按顺序接上 '\\n' 后取 SHA-256，取前 8 字节。
+    token 表的校验和，算法必须和 Java 的 ModelSerializer.vocabHash 完全一致：
+    每个 token 按顺序接上 '\\n' 后取 SHA-256，最后再混一个窗口长度，取前 8 字节。
 
     注意是按**有符号**大端解释的 —— Java 那边是一个 long 累加出来的（同样的
     位模式）。当成无符号的话，哈希值超过 2^63 时 struct.pack('>q') 会直接报错，
     而且这是随机的、跑十次可能才撞上一次。
-
-    它的作用是防止"改了词库忘了重训模型"—— 那种情况下权重会整体错位，
-    而且不报错，是最难查的一类 bug。
     """
     h = hashlib.sha256()
-    for ch in chars:
-        h.update(ch.encode('utf-8'))
+    for token in tokens:
+        h.update(token.encode('utf-8'))
         h.update(b'\n')
+    h.update(bytes([window & 0xFF]))
     return int.from_bytes(h.digest()[:8], 'big', signed=True)
 
 
-def write_model(path, params, chars):
+# ----------------------------------------------------------- 读语料 ----
+def load_corpus(path, ids, unknown):
+    """
+    把语料编码成一维 token 流，并记下每一句的起止下标。
+
+    存成一整条流而不是"每句一个数组"，是为了采样时能用一次随机数批量取
+    (句子, 位置)。句子的边界单独记，取上下文时不许越过它。
+    """
+    stream = []
+    starts = []
+    ends = []
+    unknown_hits = 0
+    with io.open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.rstrip('\n')
+            if len(line) < 2:
+                continue
+            ids_line = []
+            for ch in line:
+                tid = ids.get(ch)
+                if tid is None:
+                    tid = unknown
+                    unknown_hits += 1
+                ids_line.append(tid)
+            starts.append(len(stream))
+            stream.extend(ids_line)
+            ends.append(len(stream))
+    return (np.asarray(stream, dtype=np.int64),
+            np.asarray(starts, dtype=np.int64),
+            np.asarray(ends, dtype=np.int64),
+            unknown_hits)
+
+
+# ----------------------------------------------------------- 训练 ----
+def batch_indices(starts, ends, window, batch, rng, stream_len):
+    """
+    取一批 (上下文窗口, 目标) 的下标。
+
+    上下文**不跨句**：越过句首的位置用 0 号哨兵填掉，训练时按 valid 掩码置零
+    （和 Java 的 NeuralNetwork.context() 一致 —— 它把"历史不足"当成"这里什么
+    都没说过"，而不是当成某个具体的字）。
+    """
+    s = rng.integers(0, len(starts), size=batch)
+    lo = starts[s] + 1
+    hi = ends[s]
+    # span 至少为 1：短句（token 数正好等于 2）的 hi - lo 会等于 1，这里没问题；
+    # 但句子长度只有 1 时 hi - lo 会是 0，p 就落到 ends 上 —— 那是**下一句的开头**，
+    # 也是最后一句的越界位置。上游已经过滤了长度 <2 的行，这里再兜一道。
+    span = np.maximum(hi - lo, 1)
+    p = np.minimum(lo + (rng.random(batch) * span).astype(np.int64), hi - 1)
+    rel = np.arange(-window, 0)
+    idx = p[:, None] + rel[None, :]
+    valid = idx >= starts[s][:, None]
+    idx = np.clip(idx, 0, None)
+    # token 下标必须落在 [0, CHARS)：越界一个就是 CUDA 上的 device-side assert，
+    # 而且报的位置和真正的原因差着十万八千里。宁可在这里当场炸掉。
+    if idx.size and (idx.min() < 0 or idx.max() >= stream_len or p.max() >= stream_len):
+        raise SystemExit('采样越界：idx 落在 [%d, %d]，pos 最大 %d，流长 %d'
+                         % (idx.min(), idx.max(), p.max(), stream_len))
+    return idx, valid, p
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--steps', type=int, default=120000)
+    parser.add_argument('--batch', type=int, default=1024)
+    parser.add_argument('--lr', type=float, default=6e-3)
+    parser.add_argument('--min-lr-ratio', type=float, default=0.05)
+    parser.add_argument('--warmup', type=int, default=2000)
+    parser.add_argument('--seed', type=int, default=7)
+    parser.add_argument('--report-every', type=int, default=2000)
+    parser.add_argument('--val-every', type=int, default=4000)
+    parser.add_argument('--val-batches', type=int, default=40)
+    parser.add_argument('--val-fraction', type=float, default=0.01)
+    parser.add_argument('--device', default=None)
+    args = parser.parse_args()
+
+    import torch
+
+    device = args.device or ('cuda' if torch.cuda.is_available() else 'cpu')
+    torch.manual_seed(args.seed)
+
+    started = time.time()
+    cfg = read_config()
+    print('== 1/6 模型形状 ==')
+    print('  CHARS=%d EMBED=%d HIDDEN=%d WINDOW=%d  设备=%s'
+          % (cfg['CHARS'], cfg['EMBED'], cfg['HIDDEN'], cfg['WINDOW'], device))
+
+    print('== 2/6 词库与 token 表 ==')
+    rows = read_dict(DICT_PATH)
+    tokens = build_tokens(rows, cfg)
+    ids = {t: i for i, t in enumerate(tokens)}
+    unknown = len(tokens)
+    print('  词条 %d，token 表 %d 个（含未知槽位共 %d）'
+          % (len(rows), len(tokens), cfg['CHARS']))
+
+    print('== 3/6 读语料 ==')
+    if not os.path.exists(CORPUS_PATH):
+        raise SystemExit('缺少语料：%s\n先跑 build_corpus.py' % CORPUS_PATH)
+    stream, starts, ends, unknown_hits = load_corpus(CORPUS_PATH, ids, unknown)
+    print('  句子 %d，token %d，其中落到未知槽位的 %d (%.2f%%)'
+          % (len(starts), len(stream), unknown_hits,
+             unknown_hits * 100.0 / max(1, len(stream))))
+
+    # 按**句子**切验证集，不能按 token 切 —— 同一句的前半段在训练集、后半段在
+    # 验证集的话，验证损失会被"它见过这几句话"压得虚低。
+    rng = np.random.default_rng(args.seed)
+    perm = rng.permutation(len(starts))
+    val_n = max(1, int(len(starts) * args.val_fraction))
+    val_idx = np.sort(perm[:val_n])
+    train_idx = np.sort(perm[val_n:])
+    tr_starts, tr_ends = starts[train_idx], ends[train_idx]
+    va_starts, va_ends = starts[val_idx], ends[val_idx]
+    print('  训练句 %d，验证句 %d' % (len(tr_starts), len(va_starts)))
+
+    print('== 4/6 建模型 ==')
+    chars, embed, hidden, window = cfg['CHARS'], cfg['EMBED'], cfg['HIDDEN'], cfg['WINDOW']
+    inp = window * embed
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # 初始化和旧版一致：小随机数，W1 走 Xavier
+            self.E = torch.nn.Parameter(torch.empty(chars, embed).uniform_(-0.08, 0.08))
+            self.O = torch.nn.Parameter(torch.empty(chars, hidden).uniform_(-0.05, 0.05))
+            self.W1 = torch.nn.Parameter(
+                torch.empty(hidden, inp).uniform_(-1, 1) * (2.0 / inp) ** 0.5)
+            self.b1 = torch.nn.Parameter(torch.zeros(hidden))
+
+        def forward(self, idx, valid):
+            # 越界位置整块置零 —— 与 Java 的 context() 对齐
+            emb = self.E[idx] * valid[:, :, None]
+            x = emb.reshape(idx.shape[0], inp)
+            h = torch.tanh(x @ self.W1.t() + self.b1)
+            return h @ self.O.t()
+
+    model = Model().to(device)
+    param_count = sum(p.numel() for p in model.parameters())
+    print('  参数量 %d（%.3f M）' % (param_count, param_count / 1e6))
+
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0,
+                            betas=(0.9, 0.999), eps=1e-8)
+
+    def lr_at(step):
+        if step < args.warmup:
+            return args.lr * (step + 1) / args.warmup
+        t = (step - args.warmup) / max(1, args.steps - args.warmup)
+        t = min(1.0, max(0.0, t))
+        cos = 0.5 * (1 + np.cos(np.pi * t))
+        return args.lr * (args.min_lr_ratio + (1 - args.min_lr_ratio) * cos)
+
+    def make_batch(st, en, batch, rng_):
+        idx, valid, pos = batch_indices(st, en, window, batch, rng_, len(stream))
+        # idx / pos 是**流里的位置**，不是 token 下标 —— 先查流拿到 token 再送进
+        # 模型。直接把位置当 token 用会拿 400 多万去索引 7000 行的嵌入表。
+        tok = stream[idx]
+        target = stream[pos]
+        return (torch.from_numpy(tok).to(device),
+                torch.from_numpy(valid.astype(np.float32)).to(device),
+                torch.from_numpy(target).to(device))
+
+    @torch.no_grad()
+    def validate(rng_):
+        model.eval()
+        total = 0.0
+        for _ in range(args.val_batches):
+            idx, valid, pos = make_batch(va_starts, va_ends, args.batch, rng_)
+            logits = model(idx, valid)
+            loss = torch.nn.functional.cross_entropy(logits, pos)
+            total += float(loss)
+        model.train()
+        return total / args.val_batches
+
+    def snapshot():
+        return {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    print('== 5/6 训练（全 softmax + warmup + 余弦衰减）==')
+    tr_rng = np.random.default_rng(args.seed + 1)
+    va_rng = np.random.default_rng(args.seed + 2)
+    loss_sum = 0.0
+    show = 0
+    best_val = float('inf')
+    best_state = snapshot()
+    best_step = 0
+    started_train = time.time()
+
+    for step in range(1, args.steps + 1):
+        for group in opt.param_groups:
+            group['lr'] = lr_at(step - 1)
+        idx, valid, pos = make_batch(tr_starts, tr_ends, args.batch, tr_rng)
+        logits = model(idx, valid)
+        loss = torch.nn.functional.cross_entropy(logits, pos)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        # 梯度裁剪：warmup 期偶发的大梯度会把 E 里几行推飞，之后再也拉不回来
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        opt.step()
+
+        loss_sum += float(loss)
+        show += 1
+
+        if step % args.report_every == 0 or step == args.steps:
+            speed = step / max(1e-9, time.time() - started_train)
+            print('  第 %d/%d 步  训练损失 %.4f  学习率 %.2e  (%.0f 步/秒)'
+                  % (step, args.steps, loss_sum / show, lr_at(step - 1), speed))
+            loss_sum = 0.0
+            show = 0
+
+        if step % args.val_every == 0 or step == args.steps:
+            vloss = validate(va_rng)
+            mark = ''
+            if vloss < best_val:
+                best_val = vloss
+                best_state = snapshot()
+                best_step = step
+                mark = '  ← 最佳'
+            print('    验证损失 %.4f%s' % (vloss, mark))
+
+    model.load_state_dict(best_state)
+    print('  用第 %d 步的检查点，验证损失 %.4f' % (best_step, best_val))
+
+    print('== 6/6 导出 ==')
+    params = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
+    size = write_model(OUT_PATH, params, tokens, cfg['WINDOW'])
+    print('  参数量：%d（%.3f M）' % (param_count, param_count / 1e6))
+    print('  %s  (%.1f MB)' % (OUT_PATH, size / 1048576.0))
+    print('  用时 %.0f 秒' % (time.time() - started))
+
+
+# ----------------------------------------------------------- 导出 ----
+def write_model(path, params, tokens, window):
     """
     格式必须和 Java 的 ModelSerializer 一致（大端 float32）。
-
-    权重按 float32 原样存，**不量化**。早先是按行 int8 量化存成 519 KB 的，但那时
-    每行只有 127 级，一行动态范围越大、一个量化格越粗，而在线学习每次挪动的幅度
-    并不随行缩放 —— 实测超高频字那一行一次梯度下降只挪了 0.27 个格，存盘一
-    四舍五入就全抹掉了，训练看起来在跑、其实什么也没留下。改成 float32 之后这个
-    洞没有了，代价是文件约 1.8 MB。参数量的意义是端侧跑得动，不是省磁盘。
 
     先写到临时文件、成功了再改名覆盖。不然中途出错就会留下一个几十字节的
     半成品，输入法加载它直接报错 —— 那比没有模型还糟。
@@ -275,62 +437,13 @@ def write_model(path, params, chars):
     tmp = path + '.tmp'
     with open(tmp, 'wb') as f:
         f.write(b'PYM1')
-        f.write(struct.pack('>H', 4))
-        f.write(struct.pack('>i', CHARS))
-        f.write(struct.pack('>q', chars_hash(chars)))
-
-        # 大端 float32，和 Java 的 ByteOrder.BIG_ENDIAN 对齐
-        for key in ('E', 'O', 'A', 'W1', 'b1'):
+        f.write(struct.pack('>H', 5))
+        f.write(struct.pack('>i', len(tokens) + 1))
+        f.write(struct.pack('>q', tokens_hash(tokens, window)))
+        for key in ('E', 'O', 'W1', 'b1'):
             f.write(np.asarray(params[key], dtype='>f4').tobytes())
-
     os.replace(tmp, path)
     return os.path.getsize(path)
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--steps', type=int, default=6000)
-    parser.add_argument('--batch', type=int, default=256)
-    parser.add_argument('--negatives', type=int, default=8)
-    parser.add_argument('--lr', type=float, default=3e-3)
-    parser.add_argument('--seed', type=int, default=7)
-    args = parser.parse_args()
-
-    started = time.time()
-    print('== 1/4 读词库 ==')
-    rows = read_dict(DICT_PATH)
-    print('  词库条目 %d' % len(rows))
-
-    print('== 2/4 建字表与词表 ==')
-    chars, char_ids = build_chars(rows, CHARS)
-    unknown = len(chars)
-    print('  字表 %d 个字（含未知槽位共 %d）' % (len(chars), CHARS))
-    words, freqs, word_chars, word_mask = build_word_table(
-        rows, char_ids, unknown, MAX_WORD_LEN)
-    print('  参与训练的词 %d 个' % len(words))
-    if len(words) == 0:
-        raise SystemExit('词库里没有可用的词条')
-
-    # 正样本按词频的**平方根**加权，而不是直接按词频。
-    #
-    # 直接按词频的话，采样会几乎全落在「的」「了」这几个词上，几万条长尾词一个
-    # epoch 都轮不到一次。
-    weights = np.sqrt(freqs)
-    weights = weights / weights.sum()
-
-    print('== 3/4 训练 ==')
-    rng = np.random.default_rng(args.seed)
-    params = init_params(rng)
-    train(params, word_chars, word_mask, weights,
-          args.steps, args.batch, args.negatives, args.lr, args.seed)
-
-    print('== 4/4 导出 ==')
-    size = write_model(OUT_PATH, params, chars)
-    params_count = (CHARS * EMBED + CHARS * HIDDEN + APP_SLOTS * APP_EMBED
-                    + HIDDEN * INPUT + HIDDEN)
-    print('  参数量：%d（%.3f M）' % (params_count, params_count / 1e6))
-    print('  %s  (%.1f KB)' % (OUT_PATH, size / 1024.0))
-    print('  用时 %.1f 秒' % (time.time() - started))
 
 
 if __name__ == '__main__':
