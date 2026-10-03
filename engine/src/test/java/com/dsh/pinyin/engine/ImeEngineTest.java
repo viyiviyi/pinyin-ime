@@ -475,16 +475,77 @@ public class ImeEngineTest {
                 rankOf(list, "中国") < 8);
 
         // 直接验证分组：一旦出现"还没打完"的候选，后面就不该再冒出"已打完"的
+        // —— 但**拼出来的**（组合、字格整句）和**猜出来的**（容错命中的真词）不算：
+        // 短输入里它们被有意排到了词库候选后面（见 ImeEngine.putMadeBehind），
+        // "打完/没打完"这条规则管的是词库里那些精确命中的候选之间的先后。
         boolean seenIncomplete = false;
         for (ImeEngine.Candidate candidate : list) {
             if (!candidate.complete) {
                 seenIncomplete = true;
-            } else {
+            } else if (!candidate.composed && !candidate.fuzzy) {
                 assertFalse("已经打完的词不该排在没打完的长词后面：" + candidate.word,
                         seenIncomplete);
             }
         }
         assertTrue("总该有一部分候选是没打完的长词，否则这条规则没被真正验证", seenIncomplete);
+    }
+
+    @Test
+    public void 短输入先摆词库里的候选() throws IOException {
+        ImeEngine engine = newEngine();
+
+        // 两三个字的全拼：候选栏第一屏以词库候选为主，拼出来的最多占两个名额。
+        for (String input : new String[]{"mingtian", "duibuqi", "zhongguo"}) {
+            List<ImeEngine.Candidate> list = engine.candidates(input, 120);
+            int screen = Math.min(12, list.size());
+            int made = 0;
+            for (int i = 0; i < screen; i++) {
+                if (list.get(i).composed) {
+                    made++;
+                }
+            }
+            assertTrue(input + " 的第一屏里有 " + made + " 条拼出来的候选，名额是 2："
+                            + list.subList(0, screen),
+                    made <= 2);
+        }
+
+        // 「明天」这么常用的词，不能被挤到后面去
+        assertTrue("打 mingtian 时「明天」应该在最前面",
+                rankOf(engine.candidates("mingtian", 120), "明天") < 3);
+
+        // 整串都打对了的输入，第一屏不该摆"猜出来的"错词。
+        //
+        // 这是把拼出来的候选挪走之后暴露出来的：空出来的位置立刻被容错候选占了，
+        // 打 nihao 的第二到第六位是「你要」「你还」「您号」「内耗」，全是把 h
+        // 换成别的字母猜出来的近似词。
+        List<ImeEngine.Candidate> nihao = engine.candidates("nihao", 120);
+        List<ImeEngine.Candidate> nihaoScreen =
+                nihao.subList(0, Math.min(12, nihao.size()));
+        for (String wrong : new String[]{"你要", "你还", "您号", "内耗"}) {
+            assertFalse("打 nihao 的第一屏不该出现猜出来的「" + wrong + "」：" + nihaoScreen,
+                    contains(nihaoScreen, wrong));
+        }
+
+        // 但"少打了一个字母"是习惯不是手误，要留在第一屏。
+        // yinhan 想要的往往是「银行」（少打一个 g），一刀切地把猜出来的都挪走，
+        // 它就会掉到第 13 位之后 —— 而精确命中的「隐含」根本不是用户要的。
+        List<ImeEngine.Candidate> yinhan = engine.candidates("yinhan", 120);
+        assertTrue("打 yinhan 时少打一个 g 猜出来的「银行」该还在第一屏：" + yinhan.subList(0, 12),
+                contains(yinhan.subList(0, Math.min(12, yinhan.size())), "银行"));
+
+        // 反过来：整串拼不出一个现成答案时，「猜」出来的那个就是最好的，不能挪走。
+        // 打 konge 时「空格」是唯一正确的候选，它要是被这条规则推到屏外，
+        // 用户就再也打不出「空格」了。
+        List<ImeEngine.Candidate> konge = engine.candidates("konge", 120);
+        assertTrue("打 konge 时「空格」必须还在候选栏第一屏里：" + konge.subList(0, 12),
+                rankOf(konge.subList(0, Math.min(12, konge.size())), "空格") >= 0);
+
+        // 反例：长输入靠整句候选上屏，那条路不能被这条规则堵死。
+        List<ImeEngine.Candidate> longList =
+                engine.candidates("mingtianwoyaoqugongsi", 120);
+        assertTrue("长输入的第一名应该还是整句「明天我要去公司」，实际："
+                        + (longList.isEmpty() ? "（没有候选）" : longList.get(0).word),
+                !longList.isEmpty() && longList.get(0).word.equals("明天我要去公司"));
     }
 
     @Test
@@ -1069,10 +1130,10 @@ public class ImeEngineTest {
                 dictHas(engine, "yi'dou", "一抖"));
         List<ImeEngine.Candidate> list = engine.candidates("yidou", 60);
         assertTrue("「一抖」该靠组合出现在候选里：" + list, contains(list, "一抖"));
-        // 原来是 < 20。每段参与拼接的同音字从 8 个放宽到 14 个之后，组合候选变多，
-        // 「一抖」被挤到三十名上下 —— 但候选栏一次能显示 50 个，还在可见范围内。
-        // 放宽是为了让「落」「鹜」这类低频字也能进组合，见 COMPOSE_WORDS_PER_STEP。
-        assertTrue("「一抖」还得排得够靠前才知道有它，实际第 "
+        // 第一屏只留两条"拼出来的"（见 ImeEngine.MADE_QUOTA），而 `yidou` 拼得出来的
+        // 组合候选不止「一抖」一个（「一都」「一兜」按分数排在它前面），所以它进不了
+        // 第一屏 —— 但候选栏翻得到它，这条底线就还在。
+        assertTrue("「一抖」还得找得到，实际第 "
                         + (rankOf(list, "一抖") + 1) + " 位",
                 rankOf(list, "一抖") < 45);
 

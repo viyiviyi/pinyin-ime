@@ -256,6 +256,35 @@ public final class ImeEngine {
     private List<Suggestion> suggestCache = Collections.emptyList();
     private boolean dirty;
 
+    /**
+     * 一次 {@link #candidates} 各阶段的耗时（纳秒），给性能诊断用。
+     *
+     * 划分：0 音节切分、1 全拼查词、2 音节树、3 组合、4 字格解码、5 打分、
+     * 6 排序与截断、7 组合里扩展链、8 组合里剪枝（7 和 8 是 3 的内部拆分）。
+     * 默认关闭 —— 关着的时候只有一个布尔判断的开销。
+     */
+    final long[] phaseNanos = new long[9];
+    boolean profiling;
+    private long phaseMark;
+
+    /** 打开 / 关闭分阶段计时。诊断测试用。关闭时**保留**已累计的数据，别擦掉。 */
+    void setProfiling(boolean on) {
+        profiling = on;
+        if (on) {
+            java.util.Arrays.fill(phaseNanos, 0L);
+        }
+    }
+
+    /** 一段跑完，把用时记到第 phase 段上。 */
+    private void tick(int phase) {
+        if (!profiling) {
+            return;
+        }
+        long now = System.nanoTime();
+        phaseNanos[phase] += now - phaseMark;
+        phaseMark = now;
+    }
+
     public ImeEngine(PinyinDict dict, Vocabulary vocab, NeuralRanker ranker,
                      AppSlots appSlots, LearningStore learning, boolean fuzzy) {
         this(dict, vocab, ranker, appSlots, learning, null, fuzzy);
@@ -483,7 +512,11 @@ public final class ImeEngine {
                 ? null : vocab.charsOf(lastCommittedWord);
 
         Map<String, Match> pool = new LinkedHashMap<>();
+        if (profiling) {
+            phaseMark = System.nanoTime();
+        }
         List<List<String>> paths = segmenter.segment(normalized, PATH_LIMIT);
+        tick(0);
 
         // 英文候选**最先入池**，顺序不能挪到后面去。
         //
@@ -510,6 +543,7 @@ public final class ImeEngine {
                 addToPool(pool, longer.get(i), 0.9f, false, normalized.length());
             }
         }
+        tick(1);
 
         // 混拼 + 容错 + 半截命中。
         // 音节树会在**每个音节边界**把挂着的词收下来，所以打 nihao 的时候
@@ -536,6 +570,7 @@ public final class ImeEngine {
                 }
             }
         }
+        tick(2);
 
         // 组合：把几个词接起来凑满整串输入 —— **只作为可达性兜底**。
         //
@@ -550,6 +585,7 @@ public final class ImeEngine {
         // 现在的分工：字格解码负责"排得对不对"（decoded 标记，同档里排在前面），
         // 组合负责"有没有"（排在字格解之后，但仍然在半截候选之前）。
         addComposed(pool, paths, normalized);
+        tick(3);
 
         // 字格整句解码：把整串输入解释成一个字序列。
         //
@@ -559,6 +595,7 @@ public final class ImeEngine {
         // 只在输入够长时启用：一两个字母上字格和词级解释的是同一批单字，而字格
         // 在首字母串上的信噪比明显更差（见 trie 字段的说明）。
         addDecoded(pool, normalized, seed);
+        tick(4);
 
         // 一条都没匹配上，说明拼音还没打完（"niha" 这种），
         // 就把所有能从它凑出音节的词按词频兜出来
@@ -647,13 +684,167 @@ public final class ImeEngine {
                     corrBoost > 0f || fixBoost > 0f));
         }
 
+        tick(5);
         scored.sort(candidateOrder(normalized));
+        if (isShortSpelledOut(paths) && hasExactCandidate(scored)) {
+            scored = putMadeBehind(scored, normalized);
+        }
         if (scored.size() > limit) {
             scored = new ArrayList<>(scored.subList(0, limit));
         }
+        tick(6);
         lastCandidates = scored;
         lastShownWords = wordListOfCandidates(scored);
         return scored;
+    }
+
+    /**
+     * 短到这个音节数以内，"拼出来的"候选要让位。
+     *
+     * 三个音节（`duibuqi`、`meiguanxi`）是日常打词的长度上限。再长（`chifanlema`
+     * 四个音节）就进入"打一句话"的地界了 —— 那种输入词库里多半没有对应的词，
+     * 能一次上屏的整句候选恰恰是最该排第一的东西，这时候把拼出来的往后挪就是
+     * 把它往死里坑。
+     */
+    private static final int SHORT_INPUT_SYLLABLES = 3;
+
+    /** 候选栏第一屏大概摆得下几个。 */
+    private static final int SCREEN_SLOTS = 12;
+    /**
+     * 第一屏里最多允许出现几条"拼出来的"候选。
+     *
+     * 留两条不是为了好看，是为了**可达性**：词库里没有的词、拼出来的短语
+     * （`yidou` 的「一抖」、`luoxia` 的「落下」）只有这条路给得出来，全挡掉
+     * 就等于把"任何拼音都打得出字"这条底线废了。
+     *
+     * 名额只在"已经有一条精确又完整的候选"时才启用（见 {@link #hasExactCandidate}），
+     * 所以像 `yidou` 这种词库里根本没有对应词的输入，整条规则不生效，`yidou` 的
+     * 「一抖」还是稳稳地在候选栏前几名。
+     */
+    private static final int MADE_QUOTA = 2;
+
+    /**
+     * 池子里有没有"精确命中、拼音打完、而且没有猜"的候选。
+     *
+     * 它是第一屏让位规则的**前提**：只有用户已经打出了一个板上钉钉的答案，
+     * 才有资格说"其余位置先让给更可信的东西"。反过来，`konge` 这种整串拼不出
+     * 现成词的输入，容错猜出来的「空格」就是最好的那个 —— 这时候再把猜出来的
+     * 往后挪，等于把用户唯一想要的那个字藏起来。
+     */
+    private static boolean hasExactCandidate(List<Candidate> scored) {
+        for (Candidate candidate : scored) {
+            if (!candidate.composed && candidate.complete && !candidate.fuzzy) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 把"拼出来的"和"猜出来的"候选从候选栏第一屏里挪出去。
+     *
+     * 用户报的是："两个字三个字拼完，排在前面的很多时候都是字的组合，而不是
+     * 词库里面的词。" 实测确实如此（engine/build/candidate-screen-report.txt）：
+     * 打 `mingtian`，第 1 位是「明天」，第 2 到第 8 位全是「明天你」「明天看」
+     * 「民国天」「名天」；打 `duibuqi`，第 2 位起是「对不齐」「的一不起」。
+     * 前 636 个候选位置里 58% 是拼出来的东西。
+     *
+     * 把拼出来的挪走之后，第一屏并没有立刻变干净 —— 空位被**猜出来的**占了。
+     * 打 `nihao`，第 2 到第 6 位是「你要」「你还」「你还要」「您好」「内耗」，
+     * 全是"少打一个字母、多打一个字母"猜出来的同音近似词。它们确实是词库里的
+     * 词，但用户明明把 `nihao` 整个打对了，摆在他眼前的却是一屏错词。
+     *
+     * 但**"少打了尾巴上的一个字母"这一类要留下**（见 {@link #isTailShort}）。
+     * 打 `yinhan` 想要的往往是「银行」（少打一个 g），这类"打一半就回车"的习惯
+     * 极其普遍，中文输入法把它当正常输入而不是手误。一刀切地让位会让「银行」
+     * 掉到第 13 位之后 —— 而 `yinhan` 的精确命中「隐含」本来就不是用户要的。
+     * 区分标准是能算出来的：候选拼音去掉撇号之后，正好比输入长一个字符、且以
+     * 输入开头。「你要」（ni'yao）对 `nihao` 不满足（h≠y），让位；「银行」
+     * （yin'hang）对 `yinhan` 满足，留下。
+     *
+     * 两类候选不是没价值 —— 词库里没有的词、以及真打错了的那一下，都只能靠它们
+     * 打出来 —— 但它们不该占满候选栏第一屏：一屏就摆得下十来个，被它们占住，
+     * 词库里真有的词和单字反而要翻页才看得到。
+     *
+     * 做法是给第一屏里的"拼出来的"定个名额（{@link #MADE_QUOTA}），超出的往后
+     * 顺延，**第 {@link #SCREEN_SLOTS} 位之后完全恢复原来的顺序**。所以：
+     *   · 一条候选都不会丢，只是换了个位置；
+     *   · `mingtian` → 前面是「明天」和词库里的字词，「明天你」这类退到一屏之外；
+     *   · `nihao` → 第 1 位「你好」，第 2 位起就是「你」「好」这些单字。
+     *
+     * 只对"整串拼音都打全了的短输入"、而且"已经有精确答案"时这么做，三个条件
+     * 都不能少（见 {@link #isShortSpelledOut} 和 {@link #hasExactCandidate}）：
+     * 首字母串（`lxygwqf`）和长输入（`mingtianwoyaoqugongsi`）都靠拼出来的那条路
+     * 给出唯一的整句候选，挤到一屏之外就再也看不见了。
+     */
+    private static List<Candidate> putMadeBehind(List<Candidate> scored, String input) {
+        if (scored.size() <= SCREEN_SLOTS) {
+            return scored;
+        }
+        List<Candidate> kept = new ArrayList<>(scored.size());
+        List<Candidate> deferred = new ArrayList<>();
+        int made = 0;
+        for (Candidate candidate : scored) {
+            // "猜出来的"（容错命中的真词）也一并让位，名额 0：这话只在已经有精确
+            // 答案时才走到，那时候一屏错词比空着更糟。唯一的例外是少打了一个字母。
+            boolean inScreen = kept.size() < SCREEN_SLOTS;
+            if (inScreen && ((candidate.composed && made >= MADE_QUOTA)
+                    || (!candidate.composed && candidate.fuzzy
+                        && !isTailShort(candidate, input)))) {
+                deferred.add(candidate);
+                continue;
+            }
+            kept.add(candidate);
+            if (candidate.composed) {
+                made++;
+            }
+            // 第一屏排满了，把攒下的补回去 —— 从第 SCREEN_SLOTS + 1 位开始，
+            // 一切回到原来的顺序。
+            if (kept.size() >= SCREEN_SLOTS && !deferred.isEmpty()) {
+                kept.addAll(deferred);
+                deferred.clear();
+            }
+        }
+        kept.addAll(deferred);
+        return kept;
+    }
+
+    /**
+     * 这个容错候选是不是"用户少打了尾巴上的一个字母"。
+     *
+     * 判据是候选自己的拼音去掉撇号之后，正好比输入长一个字符、而且以输入开头：
+     * `yinhan` → 「银行」（yin'hang）。这类不算手误，是"打一半就回车"的习惯，
+     * 所以第一屏给它留着位置。
+     *
+     * 只认差**一个**字符：差两个以上就不再是"少打一下"，而是用户根本没打算打
+     * 那个词，让它和别的容错候选一样往后排。
+     */
+    private static boolean isTailShort(Candidate candidate, String input) {
+        String flat = candidate.pinyin.replace("'", "");
+        return flat.length() == input.length() + 1 && flat.startsWith(input);
+    }
+
+    /** 输入是不是"整串拼音都打全了，而且只有几个音节"（`mingtian` 是）。 */
+    private boolean isShortSpelledOut(List<List<String>> paths) {
+        int fewest = Integer.MAX_VALUE;
+        boolean spelledOut = false;
+        for (List<String> way : paths) {
+            if (way.isEmpty()) {
+                continue;
+            }
+            boolean all = true;
+            for (String syllable : way) {
+                if (!dict.isFullSyllable(syllable)) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) {
+                spelledOut = true;
+                fewest = Math.min(fewest, way.size());
+            }
+        }
+        return spelledOut && fewest <= SHORT_INPUT_SYLLABLES;
     }
 
     /**
@@ -878,7 +1069,7 @@ public final class ImeEngine {
      */
     private static final int COMPOSE_WORDS_PER_STEP = 14;
     /** 每一个音节位置最多留几条链，超了就按分砍。 */
-    private static final int COMPOSE_BEAM = 400;
+    private static final int COMPOSE_BEAM = 100;
     /** 组合出来的候选最多往候选池里放这么多条。放开了会把"没打完的长词"挤出可见范围。 */
     private static final int COMPOSE_LIMIT = 40;
     /**
@@ -1095,16 +1286,16 @@ public final class ImeEngine {
             if (added >= COMPOSE_LIMIT) {
                 break;
             }
-            if (pool.containsKey(chain.word)) {
+            if (pool.containsKey(chain.word())) {
                 continue; // 词典里已经有这个词了 —— 真词说了算，别拿拼出来的顶掉它
             }
             if (pool.size() >= MAX_POOL) {
                 break;
             }
-            Match composedMatch = new Match(chain.word, chain.pinyin, 1, COMPOSE_QUALITY,
+            Match composedMatch = new Match(chain.word(), chain.pinyin(), 1, COMPOSE_QUALITY,
                     true, false, input.length(), chain.effectiveLog);
             composedMatch.composed = true;
-            pool.put(chain.word, composedMatch);
+            pool.put(chain.word(), composedMatch);
             added++;
         }
     }
@@ -1120,7 +1311,7 @@ public final class ImeEngine {
     private static List<Chain> spreadByLastPart(List<Chain> chains) {
         Map<String, ArrayDeque<Chain>> byLastPart = new LinkedHashMap<>();
         for (Chain chain : chains) {
-            byLastPart.computeIfAbsent(chain.lastPart, key -> new ArrayDeque<>())
+            byLastPart.computeIfAbsent(chain.part, key -> new ArrayDeque<>())
                     .addLast(chain);
         }
         List<Chain> spread = new ArrayList<>(chains.size());
@@ -1148,7 +1339,7 @@ public final class ImeEngine {
         for (int i = 0; i <= n; i++) {
             best.add(new ArrayList<>());
         }
-        best.get(0).add(new Chain("", "", "", 0f, 0));
+        best.get(0).add(Chain.root());
 
         for (int i = 0; i < n; i++) {
             List<Chain> from = best.get(i);
@@ -1161,14 +1352,49 @@ public final class ImeEngine {
                 if (entries.isEmpty()) {
                     continue;
                 }
+                int take = Math.min(entries.size(), COMPOSE_WORDS_PER_STEP);
+                // 每个词的 log(1+词频) 在这里算一次。以前是每生成一条链都算一遍
+                // （append 里现算 Math.log），八音节的输入会算二十多万次 —— 而真正
+                // 不同的词总共就那几十个。
+                float[] logFreqs = new float[take];
+                for (int e = 0; e < take; e++) {
+                    logFreqs[e] = logFreqOf(entries.get(e).freq);
+                }
                 List<Chain> to = best.get(j);
+                // 这个位置已经攒满 beam 了，就先把门槛算出来：后面新链的分数
+                // 到不了这道门槛的，**连对象都不用建**。
+                //
+                // 这是长输入卡顿的根子。beam 400 × 每段 14 个词 = 每段要造 5600
+                // 条链，而其中能留下来的只有 400 条 —— 也就是说 93% 的对象刚造出来
+                // 就被排序扔掉。八音节的输入有三十多段这样的操作，实测造链本身
+                // 只要 1.7ms，为它们排序要 12.8ms（见 engine/build/phase-profile-report.txt）。
+                // 门槛是"当前第 400 名的分数"，而 to 只会越攒越好，所以拿它当过滤
+                // 条件是保守的：被跳过的链确实进不了最终的前 400。
+                float cutoff = Float.NEGATIVE_INFINITY;
+                if (to.size() >= COMPOSE_BEAM) {
+                    to.sort(BY_EFFECTIVE_LOG_DESC);
+                    if (to.size() > COMPOSE_BEAM) {
+                        to.subList(COMPOSE_BEAM, to.size()).clear();
+                    }
+                    cutoff = to.get(COMPOSE_BEAM - 1).effectiveLog;
+                }
                 for (Chain chain : from) {
-                    for (int e = 0; e < entries.size() && e < COMPOSE_WORDS_PER_STEP; e++) {
+                    for (int e = 0; e < take; e++) {
+                        int newParts = chain.parts + 1;
+                        float newLogFreq = chain.logFreq + logFreqs[e];
+                        // 用 < 而不是 <=：并列的链留在里面，免得因为浮点相等的巧合
+                        // 丢掉本可以进前 400 的候选。
+                        if (to.size() >= COMPOSE_BEAM
+                                && Chain.effectiveLogOf(newLogFreq, newParts) < cutoff) {
+                            continue;
+                        }
                         PinyinDict.Entry entry = entries.get(e);
-                        to.add(chain.append(entry.word, entry.pinyin, entry.freq));
+                        to.add(chain.append(entry.word, entry.pinyin, logFreqs[e]));
                     }
                 }
+                tick(7);
                 trimBeam(to);
+                tick(8);
             }
         }
 
@@ -1176,49 +1402,106 @@ public final class ImeEngine {
             if (chain.parts < 2) {
                 continue; // 整串本来就是一个词，那已经有候选了
             }
-            Chain existing = out.get(chain.word);
+            String word = chain.word();
+            Chain existing = out.get(word);
             if (existing == null || chain.effectiveLog > existing.effectiveLog) {
-                out.put(chain.word, chain);
+                out.put(word, chain);
             }
         }
     }
+
+    /** log(1+词频)，下限按 1 次算（词库里有 0 次的词条）。 */
+    private static float logFreqOf(int freq) {
+        return (float) Math.log(1 + Math.max(1, freq));
+    }
+
+    /** 链按等效 log 词频降序。 */
+    private static final Comparator<Chain> BY_EFFECTIVE_LOG_DESC =
+            (a, b) -> Float.compare(b.effectiveLog, a.effectiveLog);
 
     /** 某个音节位置上的链太多就按分砍尾巴。这是**单点**的闸门，不是全局限额。 */
     private static void trimBeam(List<Chain> chains) {
         if (chains.size() <= COMPOSE_BEAM) {
             return;
         }
-        chains.sort((a, b) -> Float.compare(b.effectiveLog, a.effectiveLog));
+        chains.sort(BY_EFFECTIVE_LOG_DESC);
         chains.subList(COMPOSE_BEAM, chains.size()).clear();
     }
 
-    /** 若干个词首尾相接拼出来的一条候选。 */
+    /**
+     * 若干个词首尾相接拼出来的一条链。
+     *
+     * 链**不在生成的时候拼字符串**，只把"自己这一段"记下来、指回父链，整串等到
+     * 真正要当候选时才拼（{@link #word()} / {@link #pinyin()}）。
+     *
+     * 这是量出来的：八音节的输入要生成二十多万条中间链，而其中只有四百条能留在
+     * beam 里、最后只有四十条进候选栏。原来每生成一条就拼一次字符串（词串和拼音串
+     * 各一次），等于为了四十条候选做了二十万次没人看的字符串拼接 —— 长输入卡顿
+     * 的绝大部分就在这里。现在字符串拼接只发生在留下来的那些链上。
+     */
     private static final class Chain {
-        final String word;
-        final String pinyin;
-        /** 最后一个词，用来做"每个尾字都露一面"的轮转。 */
-        final String lastPart;
+        /** 父链；根链为 null。 */
+        private final Chain parent;
+        /** 本段那个词。 */
+        final String part;
+        /** 本段那个词的拼音。 */
+        final String partPinyin;
         /** 各词 log(1+词频) 之和。 */
         final float logFreq;
         final int parts;
         /** 扣掉拼接罚分之后的等效 log 词频，排序和打分都用它。 */
         final float effectiveLog;
+        /** 整串（惰性拼好之后缓存下来）。 */
+        private String word;
+        private String pinyin;
 
-        Chain(String word, String pinyin, String lastPart, float logFreq, int parts) {
-            this.word = word;
-            this.pinyin = pinyin;
-            this.lastPart = lastPart;
+        private Chain(Chain parent, String part, String partPinyin, float logFreq, int parts) {
+            this.parent = parent;
+            this.part = part;
+            this.partPinyin = partPinyin;
             this.logFreq = logFreq;
             this.parts = parts;
-            this.effectiveLog = parts <= 1 ? logFreq : logFreq - COMPOSE_PENALTY * parts;
+            this.effectiveLog = effectiveLogOf(logFreq, parts);
         }
 
-        Chain append(String moreWord, String morePinyin, int moreFreq) {
-            return new Chain(word + moreWord,
-                    pinyin.isEmpty() ? morePinyin : pinyin + "'" + morePinyin,
-                    moreWord,
-                    logFreq + (float) Math.log(1 + Math.max(1, moreFreq)),
-                    parts + 1);
+        /**
+         * 扣掉拼接罚分之后的等效 log 词频。
+         *
+         * 单独抽出来是为了让"生成链"和"判断这条链还有没有戏"用**同一个**算法 ——
+         * 两处各写一遍，改了罚分规则就会一边改一边忘，门槛和实际分数对不上，
+         * 被过滤掉的链有可能是本该留下的。
+         */
+        static float effectiveLogOf(float logFreq, int parts) {
+            return parts <= 1 ? logFreq : logFreq - COMPOSE_PENALTY * parts;
+        }
+
+        /** 空链，DP 的起点。 */
+        static Chain root() {
+            return new Chain(null, "", "", 0f, 0);
+        }
+
+        Chain append(String moreWord, String morePinyin, float moreLogFreq) {
+            return new Chain(this, moreWord, morePinyin, logFreq + moreLogFreq, parts + 1);
+        }
+
+        /** 整串汉字。 */
+        String word() {
+            if (word == null) {
+                word = parent == null ? part : parent.word() + part;
+            }
+            return word;
+        }
+
+        /** 整串拼音（音节之间用撇号连）。 */
+        String pinyin() {
+            if (pinyin == null) {
+                if (parent == null || parent.parts == 0) {
+                    pinyin = partPinyin;
+                } else {
+                    pinyin = parent.pinyin() + "'" + partPinyin;
+                }
+            }
+            return pinyin;
         }
     }
 

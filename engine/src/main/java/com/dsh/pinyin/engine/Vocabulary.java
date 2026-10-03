@@ -56,14 +56,28 @@ public final class Vocabulary {
 
     private final List<String> tokens;
     private final Map<String, Integer> ids;
+    /**
+     * 单字符 → 下标，直接按字符编码查。
+     *
+     * 表里绝大多数 token 都是单个字符（汉字、字母、数字、标点），而查表是
+     * 解码里最热的一步 —— 每个位置、每个候选字都要查一次。走 {@code ids}
+     * 那张 HashMap 意味着每个字都要先造一个单字符 String 再算哈希；这里改成一个
+     * 定长数组，一次数组访问就够。非单字符的 token（不存在）落回 UNKNOWN。
+     */
+    private final int[] charIds = new int[1 << 16];
 
     private Vocabulary(List<String> tokens) {
         this.tokens = Collections.unmodifiableList(tokens);
         this.ids = new HashMap<>(tokens.size() * 2);
+        java.util.Arrays.fill(charIds, UNKNOWN_ID);
         for (int i = 0; i < tokens.size(); i++) {
             // 占位槽位不进映射表：它们只占位置，不接收任何真实输入
-            if (tokens.get(i).charAt(0) != PLACEHOLDER) {
-                ids.put(tokens.get(i), i);
+            String token = tokens.get(i);
+            if (token.charAt(0) != PLACEHOLDER) {
+                ids.put(token, i);
+                if (token.length() == 1) {
+                    charIds[token.charAt(0)] = i;
+                }
             }
         }
     }
@@ -161,6 +175,18 @@ public final class Vocabulary {
         return id == null ? UNKNOWN_ID : id;
     }
 
+    /**
+     * 单个字符的下标；不在表里落到未知槽位。
+     *
+     * 解码的热路径（每个位置的每个候选字）走这一条，不走 {@link #idOf(String)}：
+     * 后者要先造一个单字符 String 再算哈希。
+     *
+     * char 是 16 位无符号，天然落在这张表里，不需要判越界。
+     */
+    public int charId(char ch) {
+        return charIds[ch];
+    }
+
     /** 下标对应的字符；未知槽位或占位槽位返回 null。 */
     public String tokenOf(int id) {
         if (id < 0 || id >= tokens.size()) {
@@ -187,7 +213,7 @@ public final class Vocabulary {
         }
         int[] out = new int[word.length()];
         for (int i = 0; i < word.length(); i++) {
-            out[i] = idOf(String.valueOf(word.charAt(i)));
+            out[i] = charId(word.charAt(i));
         }
         return out;
     }
@@ -198,7 +224,7 @@ public final class Vocabulary {
             return false;
         }
         for (int i = 0; i < word.length(); i++) {
-            if (!ids.containsKey(String.valueOf(word.charAt(i)))) {
+            if (charId(word.charAt(i)) == UNKNOWN_ID) {
                 return false;
             }
         }

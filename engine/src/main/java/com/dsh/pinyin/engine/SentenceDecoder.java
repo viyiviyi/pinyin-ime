@@ -236,6 +236,18 @@ public final class SentenceDecoder {
     private List<Candidate> cache = Collections.emptyList();
 
     /**
+     * 诊断用：一次解码里看了多少条路径、真正算了多少次分数、有多少次被缓存挡下。
+     *
+     * 默认关着。它存在的理由是这个类的搜索成本有个看不见的乘数 —— "路径数 ×
+     * 候选 token 数"，而路径之间大量共享历史，共享多少只有量了才知道。
+     */
+    static boolean debugTiming;
+    static long debugPathVisits;
+    static long debugScoreCalls;
+    static long debugScoreNanos;
+    static long debugScoreHits;
+
+    /**
      * 音节树：**词单元**的来源。
      *
      * 解码的搜索单元不只是单字，还有词库里的词 —— 这是"打 `jintian` 出「今天」
@@ -305,9 +317,21 @@ public final class SentenceDecoder {
         invalidate();
     }
 
-    /** 一条路径：已经选出来的字、吃了多少输入、以及最近几个字（模型要用）。 */
+    /**
+     * 一条路径：已经选出来的字、吃了多少输入、以及最近几个字（模型要用）。
+     *
+     * 整串文本**不在扩展的时候拼**，只记"这一段接了什么"、指回父路径，要用的
+     * 时候才拼（{@link #text()}）。一个位置上每扩展一次就是一条新路径，而 beam
+     * 只留得下 8 条 —— 八音节的输入会造出几万条路径，其中 99% 连分数都没人看就
+     * 被砍掉了。原来每造一条都拼一次整串（路径越长拼得越贵），这些拼接全是白做的。
+     */
     private static final class Path {
-        final String text;
+        /** 父路径；根路径为 null。 */
+        private final Path parent;
+        /** 本段接上去的文本（一个字、一个词，或者空）。 */
+        private final String segment;
+        /** 惰性拼好之后缓存下来。 */
+        private String text;
         final float score;
         final int[] history;
         final int historySize;
@@ -321,9 +345,10 @@ public final class SentenceDecoder {
         /** 上面那个词已经加过多少分。 */
         final float activeBonus;
 
-        Path(String text, float score, int[] history, int historySize, boolean allFull,
-             int activeStart, float activeBonus) {
-            this.text = text;
+        Path(Path parent, String segment, float score, int[] history, int historySize,
+             boolean allFull, int activeStart, float activeBonus) {
+            this.parent = parent;
+            this.segment = segment;
             this.score = score;
             this.history = history;
             this.historySize = historySize;
@@ -332,8 +357,16 @@ public final class SentenceDecoder {
             this.activeBonus = activeBonus;
         }
 
+        /** 整串已经选出来的字。 */
+        String text() {
+            if (text == null) {
+                text = parent == null ? segment : parent.text() + segment;
+            }
+            return text;
+        }
+
         static Path empty() {
-            return new Path("", 0f, new int[ModelConfig.WINDOW], 0, true, -1, 0f);
+            return new Path(null, "", 0f, new int[ModelConfig.WINDOW], 0, true, -1, 0f);
         }
 
         /** 带上"这次输入之前说过的话"作为起手上下文。 */
@@ -362,7 +395,7 @@ public final class SentenceDecoder {
             }
             int start = wordStart >= 0 ? wordStart : activeStart;
             float bonus = wordStart >= 0 ? wordBonus : activeBonus;
-            return new Path(text + ch, score + add, next, size, allFull && full, start, bonus);
+            return new Path(this, ch, score + add, next, size, allFull && full, start, bonus);
         }
 
         /**
@@ -382,7 +415,7 @@ public final class SentenceDecoder {
                     next[ModelConfig.WINDOW - 1] = token;
                 }
             }
-            return new Path(this.text + text, score + add, next, size, allFull && full,
+            return new Path(this, text, score + add, next, size, allFull && full,
                     activeStart, activeBonus);
         }
     }
@@ -397,6 +430,15 @@ public final class SentenceDecoder {
             charPool.add(new LinkedHashMap<>());
         }
         beams.get(0).add(Path.seeded(seed));
+
+        // 同一个位置上，beam 里那几条路径经常共享同一段历史（它们本来就是从
+        // 共同的前缀扩出来的），隐层只依赖历史，算过就别再算。
+        //
+        // 这是长输入卡顿的大头：一次八音节输入要算 169 次隐层，其中只有 102 段
+        // 历史是不同的（见 engine/build/decoder-profile-report.txt），而每次隐层
+        // 是 448×1152 的矩阵乘、占了整个解码七成的时间。
+        Map<HistoryKey, NeuralRanker.Context> contextCache = new HashMap<>();
+        HistoryKey probe = new HistoryKey();
 
         for (int pos = 0; pos < n; pos++) {
             List<Path> from = beams.get(pos);
@@ -423,11 +465,47 @@ public final class SentenceDecoder {
             // **归一化必须在同一个集合里做，字和词才能比。** 打 `jintian` 时
             // 「今天」（一个词）和「金」（一个字）是同一个位置上的两种解释，
             // 分开归一化就变成两把尺子。合在一起之后，「今天」凭词频直接胜出。
-            float[] logProb = new float[ranker.tokenCount()];
+            //
+            // **打分也要缓存，而且比前向更值钱。** 隐层只依赖历史，打分只在
+            // "这个位置上能填哪些 token"这个集合上做 —— 而同一个位置上的候选集合
+            // 是同一份（candidateTokens），所以两条路径只要历史相同，拿到的
+            // 对数概率就一模一样。一次打分是"候选 token 数 × 448"次点积，比一次
+            // 前向（448 × 1152）便宜，但前向只算一次就能复用整批候选，打分是每条
+            // 路径各来一遍 —— 长输入里它反而占得更多。
+            //
+            // 缓存按位置分开：candidateTokens 换了位置就变，跨位置复用是错的。
+            Map<HistoryKey, float[]> scoreCache = new HashMap<>();
             int deepest = pos + 1;
             for (int b = 0; b < from.size(); b++) {
-                scoreCandidates(ranker.context(recent(from.get(b))), candidateTokens, logProb);
-                Path base = from.get(b);
+                Path path = from.get(b);
+                int[] history = recent(path);
+                HistoryKey key = probe.with(history);
+                NeuralRanker.Context ctx = contextCache.get(key);
+                if (ctx == null) {
+                    ctx = ranker.context(history);
+                    contextCache.put(new HistoryKey(history), ctx);
+                }
+                if (debugTiming) {
+                    debugPathVisits++;
+                }
+                float[] logProb = scoreCache.get(key);
+                if (logProb != null) {
+                    if (debugTiming) {
+                        debugScoreHits++;
+                    }
+                } else {
+                    // 这份数组会留在缓存里被后面的路径共享，所以它必须是自己的一份，
+                    // 不能是"每次算完就覆写"的复用缓冲。
+                    logProb = new float[ranker.tokenCount()];
+                    long scoreStarted = debugTiming ? System.nanoTime() : 0L;
+                    scoreCandidates(ctx, candidateTokens, logProb);
+                    if (debugTiming) {
+                        debugScoreCalls++;
+                        debugScoreNanos += System.nanoTime() - scoreStarted;
+                    }
+                    scoreCache.put(new HistoryKey(history), logProb);
+                }
+                Path base = path;
                 for (Unit unit : units) {
                     float add = modelWeight * unit.meanLogProb(logProb) + unit.baseScore;
                     Path next = base.append(unit.text, unit.tokens, add, unit.full);
@@ -685,6 +763,40 @@ public final class SentenceDecoder {
         return out;
     }
 
+    /**
+     * 一段历史（最多 WINDOW 个 token）的查询键。
+     *
+     * 查询时复用同一个实例（{@link #with}）省掉一次分配：命中缓存就不必再造 key，
+     * 一次解码里这种事有几百回。命中之后才复制一份留下来 —— 缓存里存的那份
+     * 必须和调用方那个临时数组分开，否则会被下一次查询覆写。
+     */
+    private static final class HistoryKey {
+        private int[] history = new int[0];
+
+        HistoryKey with(int[] value) {
+            history = value;
+            return this;
+        }
+
+        HistoryKey() {
+        }
+
+        HistoryKey(int[] value) {
+            this.history = value;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof HistoryKey
+                    && Arrays.equals(history, ((HistoryKey) other).history);
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(history);
+        }
+    }
+
     /** 某一层路径太多就按分砍尾巴。 */
     private static void shrink(List<Path> paths) {
         if (paths.size() <= BEAM) {
@@ -709,7 +821,7 @@ public final class SentenceDecoder {
 
         // 完整路径：整句和词
         for (Path path : beams.get(n)) {
-            if (path.text.isEmpty()) {
+            if (path.text().isEmpty()) {
                 continue;
             }
             // 覆盖加成：这条解释有多少比例能被词库里的词盖住。
@@ -720,8 +832,8 @@ public final class SentenceDecoder {
             // 「名天」根本不是词。算成**比例**（0~1）而不是累加，是为了不让
             // 它随路径长度膨胀 —— 一旦有一项会随长度增长，"能拼出更多词"的
             // 垃圾路径就会盖过正确答案，这个坑在成词加成上已经踩过一次。
-            float score = path.score + W_COVER * coverageOf(path.text);
-            put(merged, new Candidate(path.text, n, score, true, path.allFull));
+            float score = path.score + W_COVER * coverageOf(path.text());
+            put(merged, new Candidate(path.text(), n, score, true, path.allFull));
         }
 
         // 每个位置上的单字。前面的位置多留一些 —— 用户是"从前往后"逐字选的，

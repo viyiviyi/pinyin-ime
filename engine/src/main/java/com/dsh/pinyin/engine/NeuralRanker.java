@@ -107,7 +107,28 @@ public final class NeuralRanker {
      *                此时输入整段为零向量，模型只剩偏置 b1 —— 也就是
      *                "一个句子最可能以什么字开头"这个先验。
      */
+    /**
+     * 诊断用：context() 被调了多少次、总共花多久。
+     *
+     * 调用次数本身就是指标 —— 解码器会给同一段历史复用一份结果（见
+     * {@code SentenceDecoder.run} 里的 contextCache），所以"被调了几次"和
+     * "路径看了几条"之间的差就是缓存挡住的工作量。
+     */
+    public static boolean debugTiming;
+    public static long debugContextCalls;
+    public static long debugContextNanos;
+
     public Context context(int[] history) {
+        long started = debugTiming ? System.nanoTime() : 0L;
+        Context ctx = computeContext(history);
+        if (debugTiming) {
+            debugContextCalls++;
+            debugContextNanos += System.nanoTime() - started;
+        }
+        return ctx;
+    }
+
+    private Context computeContext(int[] history) {
         Context ctx = new Context(history);
         int n = history == null ? 0 : history.length;
         int take = Math.min(n, ModelConfig.WINDOW);
@@ -123,13 +144,30 @@ public final class NeuralRanker {
 
         float[] x = ctx.input;
         float[] h = ctx.hidden;
+        // 内层做 4 路部分和再相加。
+        //
+        // 这一层是整个输入法最热的一段代码：一次八音节输入要算一百多次隐层，
+        // 每次是 448×1152 ≈ 52 万次乘加（实测 0.43ms，占解码的六成）。原来的写法
+        // 每一步都往同一个 sum 上加，后一次加法必须等前一次算完，流水线只能干等；
+        // 拆成四个互不依赖的部分和之后这几条链可以并行推进，尾数误差的变化在
+        // 1e-6 量级，不会影响候选顺序。INPUT 是 4 的倍数，收尾那一段只是保险。
         for (int i = 0; i < ModelConfig.HIDDEN; i++) {
             int base = i * ModelConfig.INPUT;
-            float sum = b1[i];
-            for (int j = 0; j < ModelConfig.INPUT; j++) {
-                sum += w1[base + j] * x[j];
+            float s0 = 0f;
+            float s1 = 0f;
+            float s2 = 0f;
+            float s3 = 0f;
+            int j = 0;
+            for (; j + 4 <= ModelConfig.INPUT; j += 4) {
+                s0 += w1[base + j] * x[j];
+                s1 += w1[base + j + 1] * x[j + 1];
+                s2 += w1[base + j + 2] * x[j + 2];
+                s3 += w1[base + j + 3] * x[j + 3];
             }
-            h[i] = (float) Math.tanh(sum);
+            for (; j < ModelConfig.INPUT; j++) {
+                s0 += w1[base + j] * x[j];
+            }
+            h[i] = (float) Math.tanh(b1[i] + ((s0 + s1) + (s2 + s3)));
         }
         return ctx;
     }
@@ -138,11 +176,22 @@ public final class NeuralRanker {
     public float score(Context ctx, int token) {
         int base = valid(token) * ModelConfig.HIDDEN;
         float[] h = ctx.hidden;
-        float sum = 0f;
-        for (int i = 0; i < ModelConfig.HIDDEN; i++) {
-            sum += outVec[base + i] * h[i];
+        // 同样是 4 路部分和（打分一次要跑几百上千个 token，见上面的说明）
+        float s0 = 0f;
+        float s1 = 0f;
+        float s2 = 0f;
+        float s3 = 0f;
+        int i = 0;
+        for (; i + 4 <= ModelConfig.HIDDEN; i += 4) {
+            s0 += outVec[base + i] * h[i];
+            s1 += outVec[base + i + 1] * h[i + 1];
+            s2 += outVec[base + i + 2] * h[i + 2];
+            s3 += outVec[base + i + 3] * h[i + 3];
         }
-        return sum;
+        for (; i < ModelConfig.HIDDEN; i++) {
+            s0 += outVec[base + i] * h[i];
+        }
+        return (s0 + s1) + (s2 + s3);
     }
 
     /** 批量打分。out 的长度不能小于 tokens 的长度。 */

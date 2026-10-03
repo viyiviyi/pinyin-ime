@@ -24,6 +24,9 @@ tools/dict/.probe/
 # 随时能重新拉一份，按许可要求也不进 APK，没有任何理由入库。
 tools/dict/data/
 
+# Python 跑构建脚本时留下的字节码缓存
+__pycache__/
+
 # 历次排查问题时留下的探针源码、class 和日志，属于临时诊断输出。
 build-tmp/
 
