@@ -678,10 +678,19 @@ public final class ImeEngine {
                     + W_FIX * fixBoost
                     + W_CORRECTION * (corrBoost + rejBoost)
                     + (float) Math.log(match.quality);
+            boolean learntCandidate = corrBoost > 0f || fixBoost > 0f;
+            // 短候选必须是"用词库的词拼出来的"，不能是几个单字摞出来的
+            // （判据和理由见 SHORT_MADE_MAX_LEN）。用户教过的除外 —— 那是他自己
+            // 选的词，哪怕词库里没有，也得给他留着。
+            if (match.composed && !learntCandidate
+                    && match.word.length() <= SHORT_MADE_MAX_LEN
+                    && !isAllDictionaryWords(match.word)) {
+                continue;
+            }
             scored.add(new Candidate(match.word, match.pinyin, total,
                     corrBoost > 0f, appBoost > 0.5f, match.complete, match.fuzzy,
                     match.consumed, match.composed, match.decoded,
-                    corrBoost > 0f || fixBoost > 0f));
+                    learntCandidate));
         }
 
         tick(5);
@@ -1111,6 +1120,33 @@ public final class ImeEngine {
      * 而三个字全是临时摞起来的单字，在中文里几乎总是错的。
      */
     private static final int MIN_PARTS_NEEDING_WORD = 3;
+
+    /**
+     * 短到这个字数以内，"拼出来的"候选必须**完全由词库里的词拼成**，不许出现单字段。
+     *
+     * 这是用户对上面那条规则的进一步要求，原话："我是让你不要在把字组成词的时候用
+     * 排列组合，而不是词库；如果做不到就 4 个字以内的不在词库的不能作为候选。"
+     *
+     * 上一版只要求"三段以上至少含一个真词"，不够：`zhangsan` 的第 2 名「中行三」、
+     * `yidou` 的第 4 名「一点欧」、`luoxia` 的第 2 名「落下卡」，都含真词
+     * （"中行""一点""落下"），可它们整体仍然是拿单字凑的，用户照样不要。
+     *
+     * 判据于是收紧成"**每一段都得是词库里的词**"：
+     *   · `jintiantianqi`（4 字）的「今天天气」= 今天 + 天气，两段都是词 → 留；
+     *   · 「今天天其」= 今天 + 天 + 其，尾巴是单字 → 不留；
+     *   · 「中行三」「一点欧」「落下卡」「复古阿」「副股阿」「一抖」→ 都有单字段，不留。
+     *
+     * 为什么以 4 字为界、而不是一律要求：五个字以上的输入本来就该由解码器给出整句
+     * （`mingtianwoyaoqugongsi` 的「明天我要去公司」= 明天+我+要+去+公司，中间那三个
+     * 单字是句子里的虚词，不能因为"不是词"就把整句砍掉）。四字以内本来就是"打一个词"
+     * 的场景，这时候除了词库，没有别的可靠依据说这几个字该连在一起。
+     *
+     * 用户给的另一条路是"4 个字以内不在词库的不能作为候选"（也就是要求整条在词库里）。
+     * 没有照字面做，是因为那会把「今天天气」这种**由词组成**的短句一起砍掉 ——
+     * 用户反对的是"拿单字排列"，不是"拿词造句"。所以判据落在"每一段是不是词"，
+     * 而不是"整条在不在词库"。两段以上都切成真词的短句，本质上就是词库在组词。
+     */
+    private static final int SHORT_MADE_MAX_LEN = 4;
     /**
      * 拼接的罚分，按"用了几个词"扣。
      *
@@ -1120,6 +1156,38 @@ public final class ImeEngine {
     private static final float COMPOSE_PENALTY = 10.0f;
     /** 组合出来的候选给的匹配质量比词典里的真词低一档。 */
     private static final float COMPOSE_QUALITY = 0.85f;
+
+    /**
+     * 这一串汉字能不能**完全**切成词库里的词（每一段都是长度 ≥ 2 的真词条）。
+     *
+     * 从左到右贪心取最长的那个词，切不动就返回 false —— 单字不算，
+     * 因为这里要回答的正是"有没有靠单字凑数"。
+     *
+     * 贪心是保守的（只看一种切法），偶尔会把一个本来切得开的串判成切不开。
+     * 这是有意选的：判错的代价是少一条候选，而放宽成"搜所有切法"会让
+     * 每个短候选都做一次小规模动态规划，为一条本来就可有可无的候选不值得。
+     * 词库最长的词是六个字（见 tools/dict/build_assets.py 的 MAX_WORD_LEN）。
+     */
+    private boolean isAllDictionaryWords(String text) {
+        int i = 0;
+        while (i < text.length()) {
+            int matched = 0;
+            for (int len = Math.min(MAX_DICT_WORD_LEN, text.length() - i); len >= 2; len--) {
+                if (dict.wordFreq(text.substring(i, i + len)) != null) {
+                    matched = len;
+                    break;
+                }
+            }
+            if (matched == 0) {
+                return false;
+            }
+            i += matched;
+        }
+        return true;
+    }
+
+    /** 词库里最长的词有几个字（与 tools/dict/build_assets.py 的 MAX_WORD_LEN 一致）。 */
+    private static final int MAX_DICT_WORD_LEN = 6;
 
     /**
      * 给一个词打模型分：模型是 token 级的（回答"下一个 token 是谁"），

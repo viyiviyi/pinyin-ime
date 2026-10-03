@@ -549,46 +549,57 @@ public class ImeEngineTest {
     }
 
     /**
-     * 拼出来的组合里，三段以上的必须至少有一段本身是词库里的真词。
+     * 四字以内的"拼出来的"候选，必须完全由词库里的词拼成，不许出现单字段。
      *
      * 用户报的是："我打 fugua，出来很多和 fu'gua 没关系的组合……组合出来很多不是词的
-     * 三字组合，虽然 fu'gu'a 这样分段也是可以的，但是出现的 3 字候选又几乎都是
-     * 无意义组合。"（复现见 engine/build/probe-report.txt。）
+     * 三字组合。" 后来的口径更明确："我是让你不要在把字组成词的时候用排列组合，
+     * 而不是词库；如果做不到就 4 个字以内的不在词库的不能作为候选。"
+     * （判据与理由见 ImeEngine.SHORT_MADE_MAX_LEN。）
      *
      * 为什么不能靠分数解决：那批垃圾的分数（-5.99 ~ -9.17）和真词（-2.33）差得
      * 不多，因为「副」「股」「阿」各自都是高频字，词频加起来再扣罚分就追平了 ——
-     * 分数只能表达"多可信"，表达不了"这是不是一个词"。所以判据换成结构：
-     * 三段里一段真词都没有，那就是把三个常见单字摞在一起，不收。
+     * 分数只能表达"多可信"，表达不了"这是不是一个词"。
      *
-     * 两段不受限：两个字拼出来是双字词的常见形态，词库里没有也不代表错。
+     * 为什么不是"整条必须出现在词库里"：那会把「今天天气」这种**由词组成**的短句
+     * 一起砍掉（今天 + 天气，两个都是词库里的词）。用户反对的是"拿单字排列"，
+     * 不是"拿词造句"，所以判据落在"每一段是不是词"。
      */
     @Test
-    public void 拼出来的三字组合必须含词库真词() throws IOException {
+    public void 短候选必须是词库的词拼出来的() throws IOException {
         ImeEngine engine = newEngine();
 
+        // 单字排列出来的，不论几个字，一条都不该有。
         List<ImeEngine.Candidate> fugua = engine.candidates("fugua", 120);
-
-        // fu'gu'a 三段各选一个高频单字凑出来的那一批，一条都不该有。
-        // （改动前它们占了候选栏第 13 到第 51 位。）
         for (String junk : new String[]{
                 "副股阿", "福股阿", "副古阿", "富股阿", "副股啊", "福股啊",
-                "服股阿", "佛股阿", "副顾阿", "付股阿", "副故啊", "富股啊"}) {
+                "服股阿", "佛股阿", "副顾阿", "付股阿", "副故啊", "富股啊",
+                // 两个字同样是排列（"副"+"挂"），一起清掉 —— 用户要的就是这个
+                "副挂", "副瓜", "付挂", "副刮"}) {
             assertFalse("打 fugua 不该出现硬凑的「" + junk + "」", contains(fugua, junk));
         }
 
-        // 规则只约束三段以上：二字组合照旧保留（「一抖」这类词库外的双字词
-        // 全靠这条路给得出来，砍掉等于把"任何拼音都打得出字"的底线废了）。
-        assertTrue("fu'gua 两段拼出来的候选不该被这条规则误伤：" + fugua,
-                contains(fugua, "副挂") || contains(fugua, "副瓜"));
+        // 由词组成的短句要保住：「今天天气」= 今天 + 天气。
+        // 这是这条规则的分界线 —— 砍到它就说明判据退化成"整条必须在词库"了。
+        List<ImeEngine.Candidate> weather = engine.candidates("jintiantianqi", 120);
+        assertTrue("「今天天气」是「今天」加「天气」两个词拼的，必须留着：" + weather,
+                contains(weather, "今天天气"));
+        // 而它后面那个尾巴是单字的变体不要
+        assertFalse("「今天天其」的尾巴是单字，不该出现：" + weather, contains(weather, "今天天其"));
 
-        // 反过来，含真词的长组合必须留下 —— 别把"拼短语"这条腿一起砍了。
+        // 词库里的真词和容错候选不归这条规则管，一条都不能少。
+        assertTrue("「张三」是词库真词", contains(engine.candidates("zhangsan", 120), "张三"));
+        assertFalse("「中行三」是单字排列出来的，不该出现",
+                contains(engine.candidates("zhangsan", 120), "中行三"));
+        assertTrue("打 konge 时容错出来的「空格」必须还在",
+                rankOf(engine.candidates("konge", 120).subList(0, 12), "空格") >= 0);
+
+        // 五字以上的整句不归这条规则管（句子里本来就有"我""要""去"这种单字虚词）。
         List<ImeEngine.Candidate> longList =
                 engine.candidates("mingtianwoyaoqugongsi", 120);
-        assertTrue("「名天我要去公司」里有真词「公司」，不该被砍掉：" + longList,
-                contains(longList, "名天我要去公司"));
+        assertTrue("长句整句候选不能被牵连：" + longList,
+                !longList.isEmpty() && longList.get(0).word.equals("明天我要去公司"));
 
-        // 打 fugua 想要的多半是"fu'hua 打错了一个字母"（g 挨着 h），
-        // 或者干脆逐字选。两种情况都得在候选栏第一屏里看得见。
+        // 打 fugua 想要的多半是"fu'hua 打错了一个字母"（g 挨着 h），或者干脆逐字选。
         List<ImeEngine.Candidate> screen = fugua.subList(0, Math.min(12, fugua.size()));
         assertTrue("打 fugua 时纠错候选「浮华」该还在第一屏：" + screen, contains(screen, "浮华"));
         assertTrue("打 fugua 时逐字选要用的单字「夫」「福」该出现在第一屏：" + screen,
@@ -1163,29 +1174,37 @@ public class ImeEngineTest {
     // ------------------------------------------------------------ 组合 ----
 
     /**
-     * 词库里没有的词，用几个词接起来也要能打出来。
+     * 词库里没有的短词，**不再**靠"把单字摞起来"硬凑成候选。
      *
-     * 这是"任何拼音都能出字"的底线。以前整串输入只要不是词典里的词，就直接没有
-     * 精确候选 —— 打 yidou 出来的全是容错猜的（以后、也都、一口），「抖」连候选
-     * 都进不去，因为音节树只从第 0 位开始匹配，"dou" 在偏移 2 上永远轮不到。
+     * 这条测试原来叫「词库里没有的词用组合也能打出来」，钉的是"任何拼音都能出字"：
+     * 整串 `yidou` 要能直接给出「一抖」。用户后来对这件事给了明确的口径 ——
+     * "我是让你不要在把字组成词的时候用排列组合，而不是词库；如果做不到就 4 个字
+     * 以内的不在词库的不能作为候选。"（见 ImeEngine.SHORT_MADE_MAX_LEN。）
+     * 「一抖」正好是"一"+"抖"两个单字摞的，四字以内、词库没有，所以它不再作为候选。
+     *
+     * 底线其实没丢，只是换了个出口：**两个字分开打都选得到**，用户选一次就自动
+     * 攒成词条，下次整串就能打出来（见「逐字选出来的短语会自动记住」）。所以这里
+     * 钉的是那条路，而不是"整串直接给"。
      */
     @Test
-    public void 词库里没有的词用组合也能打出来() throws IOException {
+    public void 词库外的短词不再靠单字排列硬凑() throws IOException {
         ImeEngine engine = newEngine();
 
         assertFalse("「一抖」不该在词库里，否则这一条测的就不是组合了",
                 dictHas(engine, "yi'dou", "一抖"));
         List<ImeEngine.Candidate> list = engine.candidates("yidou", 60);
-        assertTrue("「一抖」该靠组合出现在候选里：" + list, contains(list, "一抖"));
-        // 第一屏只留两条"拼出来的"（见 ImeEngine.MADE_QUOTA），而 `yidou` 拼得出来的
-        // 组合候选不止「一抖」一个（「一都」「一兜」按分数排在它前面），所以它进不了
-        // 第一屏 —— 但候选栏翻得到它，这条底线就还在。
-        assertTrue("「一抖」还得找得到，实际第 "
-                        + (rankOf(list, "一抖") + 1) + " 位",
-                rankOf(list, "一抖") < 45);
+        assertFalse("「一抖」是单字排列出来的，不该再作为候选：" + list, contains(list, "一抖"));
 
-        // 分两次打也要通：打 yidou 选出「一」，剩下的 dou 里得能选出「抖」
-        assertTrue("单打 dou 时「抖」也该在候选里", contains(engine.candidates("dou", 60), "抖"));
+        // 出口一：分两次打，两个字都选得到。
+        assertTrue("单打 yi 时「一」该在候选里", contains(engine.candidates("yi", 60), "一"));
+        assertTrue("单打 dou 时「抖」该在候选里", contains(engine.candidates("dou", 60), "抖"));
+
+        // 出口二：选一次就记住，下次整串直接出来。（这条路径另有一条测试专门盯着，
+        // 这里只确认组合被砍之后它没有被牵连。）
+        engine.commit("yi", "一");
+        engine.commit("dou", "抖");
+        assertTrue("逐字选完之后，整串 yidou 该能直接给出「一抖」：" + engine.candidates("yidou", 60),
+                contains(engine.candidates("yidou", 60), "一抖"));
     }
 
     /**
