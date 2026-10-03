@@ -686,8 +686,8 @@ public final class ImeEngine {
 
         tick(5);
         scored.sort(candidateOrder(normalized));
-        if (isShortSpelledOut(paths) && hasExactCandidate(scored)) {
-            scored = putMadeBehind(scored, normalized);
+        if (isShortSpelledOut(paths)) {
+            scored = putMadeBehind(scored, normalized, hasExactCandidate(scored));
         }
         if (scored.size() > limit) {
             scored = new ArrayList<>(scored.subList(0, limit));
@@ -772,12 +772,23 @@ public final class ImeEngine {
      *   · `mingtian` → 前面是「明天」和词库里的字词，「明天你」这类退到一屏之外；
      *   · `nihao` → 第 1 位「你好」，第 2 位起就是「你」「好」这些单字。
      *
-     * 只对"整串拼音都打全了的短输入"、而且"已经有精确答案"时这么做，三个条件
-     * 都不能少（见 {@link #isShortSpelledOut} 和 {@link #hasExactCandidate}）：
-     * 首字母串（`lxygwqf`）和长输入（`mingtianwoyaoqugongsi`）都靠拼出来的那条路
-     * 给出唯一的整句候选，挤到一屏之外就再也看不见了。
+     * 只对"整串拼音都打全了的短输入"这么做。首字母串（`lxygwqf`）和长输入
+     * （`mingtianwoyaoqugongsi`）都不适用：它们靠拼出来的那条路给出唯一的整句
+     * 候选，挤到一屏之外就再也看不见了。
+     *
+     * @param exactAvailable 池子里有没有"精确命中、打完、而且没猜"的候选。
+     *     有（打 `nihao`）—— 拼出来的和猜出来的都让位，用户已经有板上钉钉的答案了；
+     *     没有（打 `fugua`，词库里根本没有 fu'gua 这个词）—— **只让拼出来的让位**，
+     *     容错猜出来的真词留在原地。
+     *
+     *     第二条是补出来的：原来这条规则以"有精确答案"为前提，于是 `fugua` 这种
+     *     "整串拼不出任何真词"的输入完全不受约束 —— 实测它的第 5 到第 51 位全是
+     *     硬凑的「复古阿」「副股阿」「副挂」，而逐字选要用的「夫」「福」「副」
+     *     被顶到第 52 位，候选栏翻页都找不到。用户的话是："打 fugua 出来很多和
+     *     fu'gua 没关系的组合……这个能不能优化？"
      */
-    private static List<Candidate> putMadeBehind(List<Candidate> scored, String input) {
+    private static List<Candidate> putMadeBehind(List<Candidate> scored, String input,
+                                                 boolean exactAvailable) {
         if (scored.size() <= SCREEN_SLOTS) {
             return scored;
         }
@@ -785,11 +796,16 @@ public final class ImeEngine {
         List<Candidate> deferred = new ArrayList<>();
         int made = 0;
         for (Candidate candidate : scored) {
-            // "猜出来的"（容错命中的真词）也一并让位，名额 0：这话只在已经有精确
-            // 答案时才走到，那时候一屏错词比空着更糟。唯一的例外是少打了一个字母。
+            // "猜出来的"（容错命中的真词）也一并让位，名额 0：但这话只在已经有精确
+            // 答案时才成立（见 exactAvailable），那时候一屏错词比空着更糟。唯一的
+            // 例外是少打了一个字母。
+            //
+            // 没有精确答案时**不动它们**：用户打 `fugua` 而词库里根本没有 fu'gua
+            // 这个词，容错出来的「浮华」「腐化」是全场最有价值的东西，挪走等于把
+            // 唯一的答案藏起来。
             boolean inScreen = kept.size() < SCREEN_SLOTS;
             if (inScreen && ((candidate.composed && made >= MADE_QUOTA)
-                    || (!candidate.composed && candidate.fuzzy
+                    || (exactAvailable && !candidate.composed && candidate.fuzzy
                         && !isTailShort(candidate, input)))) {
                 deferred.add(candidate);
                 continue;
@@ -1073,6 +1089,29 @@ public final class ImeEngine {
     /** 组合出来的候选最多往候选池里放这么多条。放开了会把"没打完的长词"挤出可见范围。 */
     private static final int COMPOSE_LIMIT = 40;
     /**
+     * 到了这个段数，组合里**必须**至少有一段本身是词库里的多字词。
+     *
+     * 用户报的是："我打 fugua，出来很多和 fu'gua 没关系的组合……组合出来很多不是词的
+     * 三字组合，虽然 fu'gu'a 这样分段也是可以的，但是出现的 3 字候选又几乎都是
+     * 无意义组合。"（engine/build/probe-report.txt 里有复现。）
+     *
+     * 实测那批垃圾长一个样：`fu'gu'a` 被切成三段，每一段都各自选了个高频单字
+     * （副/股/阿、福/股/阿、富/股/阿……），按词频加起来再扣罚分，分数居然和真词
+     * 差不多 —— 于是四十条候选里三十九条是这种东西，逐字选要用的单字被挤到
+     * 第五十名往后。
+     *
+     * 区分"硬凑"和"真的拼出了一个短语"靠的不是分数，而是**每一段是什么**：
+     * 「名天我要去公司」里"公司"是词库里的词，「我们的给啊想」里"我们"是；
+     * 而垃圾三段全是单字。所以这个判断只能在拼接的那一刻做 —— 事后拿整串汉字
+     * 去查词库是不行的："复古啊"能切出"复古"来，可它是 fu+gu+a 三段各自选字
+     * 凑出来的，跟"复古"这个词没有半点关系。
+     *
+     * 为什么是 3 而不是 2：两个字拼出来的东西（`yidou` 的「一抖」、`fugua` 的
+     * 「副挂」）是双字词的常见形态，词库里没有也不代表错，这条底线得留；
+     * 而三个字全是临时摞起来的单字，在中文里几乎总是错的。
+     */
+    private static final int MIN_PARTS_NEEDING_WORD = 3;
+    /**
      * 拼接的罚分，按"用了几个词"扣。
      *
      * 不扣的话，「一」+「服」（log 词频 8.4 + 7.0）会把真正的词「衣服」（约 8.5）
@@ -1286,6 +1325,10 @@ public final class ImeEngine {
             if (added >= COMPOSE_LIMIT) {
                 break;
             }
+            if (chain.parts >= MIN_PARTS_NEEDING_WORD && chain.wordParts == 0) {
+                // 三段的词全是单字摞出来的，一条都不收（理由见常量说明）。
+                continue;
+            }
             if (pool.containsKey(chain.word())) {
                 continue; // 词典里已经有这个词了 —— 真词说了算，别拿拼出来的顶掉它
             }
@@ -1449,18 +1492,30 @@ public final class ImeEngine {
         /** 各词 log(1+词频) 之和。 */
         final float logFreq;
         final int parts;
+        /**
+         * 这条链里有几段本身就是词库里的**多字词**（不是单字）。
+         *
+         * 它是"这条链到底是拼出了一个词，还是只把几个常见单字摞在一起"的唯一
+         * 可靠依据 —— 判断必须在**拼接的当下**做，因为只有那会儿才知道每一段
+         * 对应的是词库里的哪个词条：事后拿整串汉字去做分词，"复古啊"能切出
+         * 「复古」，而它其实是 fu + gu + a 三段各自选字凑出来的，跟"复古"这个
+         * 词没有关系。见 {@link #MIN_PARTS_NEEDING_WORD}。
+         */
+        final int wordParts;
         /** 扣掉拼接罚分之后的等效 log 词频，排序和打分都用它。 */
         final float effectiveLog;
         /** 整串（惰性拼好之后缓存下来）。 */
         private String word;
         private String pinyin;
 
-        private Chain(Chain parent, String part, String partPinyin, float logFreq, int parts) {
+        private Chain(Chain parent, String part, String partPinyin, float logFreq, int parts,
+                      int wordParts) {
             this.parent = parent;
             this.part = part;
             this.partPinyin = partPinyin;
             this.logFreq = logFreq;
             this.parts = parts;
+            this.wordParts = wordParts;
             this.effectiveLog = effectiveLogOf(logFreq, parts);
         }
 
@@ -1477,11 +1532,14 @@ public final class ImeEngine {
 
         /** 空链，DP 的起点。 */
         static Chain root() {
-            return new Chain(null, "", "", 0f, 0);
+            return new Chain(null, "", "", 0f, 0, 0);
         }
 
         Chain append(String moreWord, String morePinyin, float moreLogFreq) {
-            return new Chain(this, moreWord, morePinyin, logFreq + moreLogFreq, parts + 1);
+            // 这一段是词库里的多字词吗？只有 DP 走到这一步才知道，所以要在这儿记账。
+            int moreWordParts = moreWord.length() >= 2 ? 1 : 0;
+            return new Chain(this, moreWord, morePinyin, logFreq + moreLogFreq, parts + 1,
+                    wordParts + moreWordParts);
         }
 
         /** 整串汉字。 */

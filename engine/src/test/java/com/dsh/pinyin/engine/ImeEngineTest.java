@@ -548,6 +548,53 @@ public class ImeEngineTest {
                 !longList.isEmpty() && longList.get(0).word.equals("明天我要去公司"));
     }
 
+    /**
+     * 拼出来的组合里，三段以上的必须至少有一段本身是词库里的真词。
+     *
+     * 用户报的是："我打 fugua，出来很多和 fu'gua 没关系的组合……组合出来很多不是词的
+     * 三字组合，虽然 fu'gu'a 这样分段也是可以的，但是出现的 3 字候选又几乎都是
+     * 无意义组合。"（复现见 engine/build/probe-report.txt。）
+     *
+     * 为什么不能靠分数解决：那批垃圾的分数（-5.99 ~ -9.17）和真词（-2.33）差得
+     * 不多，因为「副」「股」「阿」各自都是高频字，词频加起来再扣罚分就追平了 ——
+     * 分数只能表达"多可信"，表达不了"这是不是一个词"。所以判据换成结构：
+     * 三段里一段真词都没有，那就是把三个常见单字摞在一起，不收。
+     *
+     * 两段不受限：两个字拼出来是双字词的常见形态，词库里没有也不代表错。
+     */
+    @Test
+    public void 拼出来的三字组合必须含词库真词() throws IOException {
+        ImeEngine engine = newEngine();
+
+        List<ImeEngine.Candidate> fugua = engine.candidates("fugua", 120);
+
+        // fu'gu'a 三段各选一个高频单字凑出来的那一批，一条都不该有。
+        // （改动前它们占了候选栏第 13 到第 51 位。）
+        for (String junk : new String[]{
+                "副股阿", "福股阿", "副古阿", "富股阿", "副股啊", "福股啊",
+                "服股阿", "佛股阿", "副顾阿", "付股阿", "副故啊", "富股啊"}) {
+            assertFalse("打 fugua 不该出现硬凑的「" + junk + "」", contains(fugua, junk));
+        }
+
+        // 规则只约束三段以上：二字组合照旧保留（「一抖」这类词库外的双字词
+        // 全靠这条路给得出来，砍掉等于把"任何拼音都打得出字"的底线废了）。
+        assertTrue("fu'gua 两段拼出来的候选不该被这条规则误伤：" + fugua,
+                contains(fugua, "副挂") || contains(fugua, "副瓜"));
+
+        // 反过来，含真词的长组合必须留下 —— 别把"拼短语"这条腿一起砍了。
+        List<ImeEngine.Candidate> longList =
+                engine.candidates("mingtianwoyaoqugongsi", 120);
+        assertTrue("「名天我要去公司」里有真词「公司」，不该被砍掉：" + longList,
+                contains(longList, "名天我要去公司"));
+
+        // 打 fugua 想要的多半是"fu'hua 打错了一个字母"（g 挨着 h），
+        // 或者干脆逐字选。两种情况都得在候选栏第一屏里看得见。
+        List<ImeEngine.Candidate> screen = fugua.subList(0, Math.min(12, fugua.size()));
+        assertTrue("打 fugua 时纠错候选「浮华」该还在第一屏：" + screen, contains(screen, "浮华"));
+        assertTrue("打 fugua 时逐字选要用的单字「夫」「福」该出现在第一屏：" + screen,
+                rankOf(screen, "夫") >= 0 || rankOf(screen, "福") >= 0);
+    }
+
     @Test
     public void 混拼能打出内置词() throws IOException {
         ImeEngine engine = newEngine();
