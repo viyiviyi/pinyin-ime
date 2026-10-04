@@ -17,6 +17,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.InsetDrawable;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.TypedValue;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -43,6 +44,7 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
 
+import java.io.File;
 import java.io.InputStream;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -4405,13 +4407,106 @@ public class PinyinImeAndroidTest {
     public void 带底色的候选之间留出间隔() {
         Drawable bg = PinyinInputMethod.candidateHighlightBackground(0x33FF8800, 2f);
         assertTrue("底色得是往里收过的，否则相邻两个候选会连成一片：" + bg,
-                bg instanceof InsetDrawable);
+                bg instanceof PinyinInputMethod.CandidateHighlightDrawable);
+        assertEquals("左右各收 3dp（密度 2 就是 6px）", 6,
+                ((PinyinInputMethod.CandidateHighlightDrawable) bg).inset);
+        // 收窄只能体现在"底色画多大"上，绝不能顺带把候选的留白也报出去 ——
+        // 下一测试盯的就是这一条被违反时的后果。
         Rect padding = new Rect();
-        bg.getPadding(padding);
-        assertEquals("左边收 3dp（密度 2 就是 6px）", 6, padding.left);
-        assertEquals("右边同样收 3dp", 6, padding.right);
-        assertEquals("上下不收，色块高度不变", 0, padding.top);
-        assertEquals(0, padding.bottom);
+        assertFalse("底色不该向 View 报 padding", bg.getPadding(padding));
+    }
+
+    /**
+     * 底色只许收窄自己，**不许动候选的左右留白**。
+     *
+     * 这条是补出来的 —— 上一版的底色用 InsetDrawable，而 InsetDrawable 默认会
+     * 通过 {@code getPadding()} 把自己的 inset 报成 View 的 padding（上面那条测试
+     * 断言的就是这个 6/6）。偏偏 {@code setBackground} 是拿这个值去覆盖 View 自己的
+     * 留白的，于是右边那 14dp 被压成 3dp，左边没变 —— 候选字整体贴到右边去，
+     * 看着就是"字间距没了"。用户当场报的就是这个，而我当时在提交信息里写了
+     * "View 的 padding、宽度和点击范围一点没动"，**那句话是错的，也没验证**。
+     *
+     * 所以这条测试盯的不是 drawable 长什么样，而是**候选 View 自己的留白**：
+     * 上下左右都得和设进去的一模一样。
+     */
+    @Test
+    public void 候选的底色不许改掉候选自己的留白() {
+        Application app = RuntimeEnvironment.getApplication();
+        TextView view = new TextView(app);
+        view.setPadding(14, 4, 14, 4);
+        view.setBackground(PinyinInputMethod.candidateHighlightBackground(0x33FF8800, 2f));
+        assertEquals("左边留白被底色改掉了", 14, view.getPaddingLeft());
+        assertEquals("右边留白被底色改掉了 —— 字会整体贴到右边", 14, view.getPaddingRight());
+        assertEquals("上边留白被底色改掉了", 4, view.getPaddingTop());
+        assertEquals("下边留白被底色改掉了", 4, view.getPaddingBottom());
+    }
+
+    /**
+     * 把"几个相邻的带底色候选"真画出来：底色之间要有缝，候选自己的留白要完好。
+     *
+     * 这是**补做**的验证。上一版加完 InsetDrawable 之后，我只断言了 drawable 自己的
+     * padding 是 6/6，既没验证候选 View 的留白有没有被它覆盖（结果被覆盖了，14px
+     * 压成 6px），也没真看一眼画出来什么样 —— 却在那次的说明里写了"渲染成位图数像素"，
+     * 那句话当时是假的。所以这一次是真的画：measure / layout / draw 到 Bitmap、
+     * 逐像素扫，并且把图落到 app/build/candidate-highlight.png 供人直接打开看。
+     */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void 候选底色的实际渲染有缝且留白不变() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        float density = app.getResources().getDisplayMetrics().density;
+        int padH = Math.round(14 * density);
+        int padV = Math.round(4 * density);
+
+        LinearLayout bar = new LinearLayout(app);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBackgroundColor(0xFFFFFFFF);
+        for (int i = 0; i < 3; i++) {
+            TextView candidate = new TextView(app);
+            candidate.setText("候选");
+            candidate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+            candidate.setTextColor(0xFF202124);
+            candidate.setPadding(padH, padV, padH, padV);
+            candidate.setBackground(
+                    PinyinInputMethod.candidateHighlightBackground(0x3300AAFF, density));
+            bar.addView(candidate);
+            assertEquals("第 " + i + " 个候选的左边留白被底色改掉了",
+                    padH, candidate.getPaddingLeft());
+            assertEquals("第 " + i + " 个候选的右边留白被底色改掉了",
+                    padH, candidate.getPaddingRight());
+        }
+
+        bar.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                View.MeasureSpec.makeMeasureSpec(
+                        Math.round(44 * density), View.MeasureSpec.EXACTLY));
+        bar.layout(0, 0, bar.getMeasuredWidth(), bar.getMeasuredHeight());
+
+        Bitmap bitmap = Bitmap.createBitmap(
+                bar.getWidth(), bar.getHeight(), Bitmap.Config.ARGB_8888);
+        bar.draw(new Canvas(bitmap));
+
+        // 底色是半透明的蓝叠在白底上：b 明显大于 r 的像素就是底色。
+        // 扫最上面那一行（在文字之上、留白之内），只看底色本身怎么铺。
+        int runs = 0;
+        boolean inColor = false;
+        for (int x = 0; x < bitmap.getWidth(); x++) {
+            int color = bitmap.getPixel(x, 1);
+            boolean colored = ((color & 0xFF) - ((color >> 16) & 0xFF)) > 20;
+            if (colored != inColor) {
+                runs++;
+                inColor = colored;
+            }
+        }
+        // 三个色块、每块两边各一条缝：色块的边界一共出现 6 次。
+        assertTrue("三个相邻候选的底色之间该看得到缝（底色边界只出现 " + runs
+                + " 次）—— 次数少了说明底色又铺满了整个 View", runs >= 6);
+
+        File out = new File("build/candidate-highlight.png");
+        out.getParentFile().mkdirs();
+        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos);
+        }
+        assertTrue("渲染图该写出来了：" + out.getAbsolutePath(), out.length() > 0);
     }
 
     // ------------------------------------------------------ 浮层的光标 ----

@@ -7,6 +7,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.inputmethodservice.InputMethodService;
@@ -1469,8 +1471,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 整个 View 的话，连着两个带底色的候选会糊成一条色带，看不出是几个词 ——
      * 用户报的正是这个（"两个紧挨着的候选的背景色之间缺少间隔"）。
      *
-     * 收窄的是**背景**不是 View：View 的 padding、宽度和点击范围一点没动，所以
-     * 候选栏的排版和原来完全一样，只是色块两边各让出 3dp。
+     * 收窄的是**背景**：候选自己的左右留白（14dp）、宽度、点击范围一点都不能动，
+     * 所以这里返回的是 {@link CandidateHighlightDrawable} 而不是裸的 InsetDrawable
+     * —— 后者会把 inset 当 padding 报给 View，把候选的留白覆盖掉（那个坑见下面）。
      *
      * @param highlightColor 底色（{@code ImeTheme.candidateHighlight}）
      * @param density        1dp 等于几个像素
@@ -1480,8 +1483,34 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(highlightColor);
         bg.setCornerRadius(6 * density);
-        int inset = Math.round(3 * density);
-        return new InsetDrawable(bg, inset, 0, inset, 0);
+        return new CandidateHighlightDrawable(bg, Math.round(3 * density));
+    }
+
+    /**
+     * 往里收过、但**不把自己的 inset 报成 View 的 padding** 的底色。
+     *
+     * 这是踩过的坑，写在这儿免得再犯：{@code InsetDrawable.getPadding()} 返回的是
+     * 它自己的 inset，而 {@code View.setBackground()} 会拿这个值去覆盖 View 自己的
+     * 留白。于是候选左右各 14px 的内边距被压成 3dp 的 inset（6px），候选字左右几乎
+     * 贴在一起 —— 用户看到的就是"候选的底色和字间距一下子全没了"，而当时的提交信息
+     * 还写着"View 的 padding 一点没动"（那句话是错的，也没验证过）。
+     *
+     * 收窄只该影响**底色画多大**，不该影响文字排版，所以这里把 padding 报成"没有"。
+     */
+    static final class CandidateHighlightDrawable extends InsetDrawable {
+        /** 左右各收几个像素。测试要断言它，所以留个口子。 */
+        final int inset;
+
+        CandidateHighlightDrawable(Drawable inner, int inset) {
+            super(inner, inset, 0, inset, 0);
+            this.inset = inset;
+        }
+
+        @Override
+        public boolean getPadding(Rect padding) {
+            padding.set(0, 0, 0, 0);
+            return false;
+        }
     }
 
     /**
