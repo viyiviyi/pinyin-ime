@@ -33,6 +33,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 编辑一条剪贴板内容。做成独立界面而不是输入法窗口里的浮层，原因见
+             ClipboardEditActivity 的类注释：浮层里画不出系统光标，自绘的光标
+             点不了、也换不了位置。只由输入法自己启动，不对外开放。 -->
+        <activity
+            android:name=".ClipboardEditActivity"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:windowSoftInputMode="stateAlwaysVisible|adjustResize" />
     </application>
 
 </manifest>

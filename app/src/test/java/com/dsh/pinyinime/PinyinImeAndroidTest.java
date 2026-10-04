@@ -3944,106 +3944,70 @@ public class PinyinImeAndroidTest {
     // ------------------------------------------------------------ 剪贴板编辑 ----
 
     /**
-     * 编辑浮层：预填原内容，改完保存，**两个名单一起变**。
+     * 长按菜单里的「编辑」打开的是**独立界面**，不是输入法窗口里的浮层。
+     *
+     * 原来那版是浮层，用户退了回来："这个光标无法点击换位置。" 根子在于输入法窗口
+     * 里造不出系统光标 —— 那边为了不变成输入目标，EditText 只能 TYPE_NULL + 把
+     * keyListener 置空（输入法自己窗口里的可编辑 EditText 会被系统当成输入目标，
+     * 而输入目标恰恰是输入法自己），可这样一来系统就不画光标了；自己画一条能显示，
+     * 却响应不了点击。剪贴板里的内容常常要改中间某处，这条不能忍，所以整个搬到
+     * Activity 里去（见 ClipboardEditActivity 的类注释）。
+     */
+    @Test
+    public void 点编辑打开的是独立界面() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clipboardForTest().add("要改的一条");
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
+        service.clickClipboardMenuForTest("编辑");
+
+        android.content.Intent started = shadowOf((Application) app()).getNextStartedActivity();
+        assertNotNull("该打开编辑界面，实际没启动任何界面", started);
+        assertNotNull("启动的 Intent 该指名道姓是那个界面", started.getComponent());
+        assertEquals("该打开的是剪贴板编辑界面",
+                ClipboardEditActivity.class.getName(), started.getComponent().getClassName());
+        assertEquals("原文要跟着传过去 —— 界面靠它知道改的是哪一条",
+                "要改的一条", started.getStringExtra(ClipboardEditActivity.EXTRA_TEXT));
+    }
+
+    /**
+     * 编辑界面保存之后把结果交回来，**两个名单一起变**。
      *
      * 同一条内容可能既在历史里又被收藏了，用户长按它点"编辑"想改的是"这条内容"，
      * 不是"历史里的那一份"。只改一边会留下两份不一样的文本。
+     *
+     * 接住结果的入口是 {@code applyClipboardEdit}（界面保存时调的就是它）。
      */
     @Test
-    public void 编辑剪贴板内容两个名单一起改() throws Exception {
+    public void 编辑结果回传后两个名单一起改() throws Exception {
         PinyinInputMethod service = startService();
         ClipboardHistory history = service.clipboardForTest();
         history.add("原来的内容");
         history.favorite("原来的内容");
-        service.findInModifierBarForTest("clipboard").performClick();
 
-        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
-        service.clickClipboardMenuForTest("编辑");
-        assertTrue("编辑浮层该开着", service.clipboardEditShownForTest());
-        assertEquals("框里预填原来那条", "原来的内容", service.clipboardEditTextForTest());
+        service.applyClipboardEditForTest("原来的内容", "原来的内容改过了");
 
-        service.clipboardEditBackspaceForTest();
-        assertEquals("退格删掉末尾一个字", "原来的内", service.clipboardEditTextForTest());
-
-        service.clipboardEditTypeForTest("容改过了");
-        service.clickClipboardEditSaveForTest();
-
-        assertFalse("保存后浮层收起来", service.clipboardEditShownForTest());
         assertTrue("历史里改了：" + history.entries(),
                 history.entries().contains("原来的内容改过了"));
         assertTrue("收藏里也改了", history.isFavorite("原来的内容改过了"));
         assertFalse("旧的那条不该还留着", history.isFavorite("原来的内容"));
     }
 
-    /** 改空了不让保存 —— 空条目粘出去什么也没有。 */
+    /**
+     * 传回空内容不能把条目改没了。
+     *
+     * 界面那边内容为空时「保存」是置灰的，正常点不到；但这条路径不能只靠那边把关 ——
+     * 万一哪天界面放开了，空条目粘出去什么也没有，还会在列表里占位置。
+     */
     @Test
-    public void 编辑成空白不让保存() throws Exception {
+    public void 回传空内容不会把条目改没() throws Exception {
         PinyinInputMethod service = startService();
         ClipboardHistory history = service.clipboardForTest();
         history.add("甲");
-        service.findInModifierBarForTest("clipboard").performClick();
-        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
-        service.clickClipboardMenuForTest("编辑");
 
-        service.clipboardEditBackspaceForTest();
-        assertEquals("框里空了", "", service.clipboardEditTextForTest());
-        service.clickClipboardEditSaveForTest();
+        service.applyClipboardEditForTest("甲", "   ");
 
         assertTrue("原内容一个字都不该少", history.entries().contains("甲"));
-    }
-
-    /**
-     * 编辑浮层开着时，键盘打出来的字进浮层那个框，**不进宿主应用**。
-     *
-     * 这是"框里怎么打中文"的答案：拼音照常在下面拼、候选照常出，只是最后上屏的
-     * 地方换了个人。拦截点就在 commitText / commitCandidate 上（和替换浮层同一处）。
-     */
-    @Test
-    public void 编辑浮层里能打中文且不进宿主应用() throws Exception {
-        PinyinInputMethod service = startService();
-        final List<String> committed = new ArrayList<>();
-        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
-            @Override
-            public boolean commitText(CharSequence text, int newCursorPosition) {
-                committed.add(text.toString());
-                return true;
-            }
-        });
-        service.clipboardForTest().add("先有的内容");
-        service.findInModifierBarForTest("clipboard").performClick();
-        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
-        service.clickClipboardMenuForTest("编辑");
-
-        for (char c : "jintian".toCharArray()) {
-            service.onLetter(c);
-        }
-        int index = service.currentCandidatesForTest().indexOf("今天");
-        assertTrue("候选里该有「今天」", index >= 0);
-        service.selectCandidateForTest(index);
-
-        assertTrue("选中的词该进编辑框，实际：" + service.clipboardEditTextForTest(),
-                service.clipboardEditTextForTest().contains("今天"));
-        assertTrue("一个字都不该漏进宿主应用，实际：" + committed, committed.isEmpty());
-    }
-
-    /** 编辑浮层开着时退格删框里的字，不动宿主应用。 */
-    @Test
-    public void 编辑浮层里退格删的是框里的字() throws Exception {
-        PinyinInputMethod service = startService();
-        service.clipboardForTest().add("甲乙丙");
-        service.findInModifierBarForTest("clipboard").performClick();
-        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
-        service.clickClipboardMenuForTest("编辑");
-
-        service.onBackspace();
-        assertEquals("退掉末尾那个字", "甲乙", service.clipboardEditTextForTest());
-        // 拼音串那一段优先：正在拼拼音时退的是拼音，框里一个都不动
-        for (char c : "ming".toCharArray()) {
-            service.onLetter(c);
-        }
-        service.onBackspace();
-        assertEquals("正在拼的该是 min", "min", service.composingForTest());
-        assertEquals("框里还是「甲乙」", "甲乙", service.clipboardEditTextForTest());
     }
 
     /** 顶栏那两个复制 / 粘贴作用在输入框上，和光标面板里那两个是一回事。 */
@@ -4453,36 +4417,24 @@ public class PinyinImeAndroidTest {
     // ------------------------------------------------------ 浮层的光标 ----
 
     /**
-     * 两个浮层的输入框都得是"会自己画光标"的那种。
+     * 内容替换浮层的输入框得是"会自己画光标"的那种。
      *
-     * 系统画不出来，这不是样式问题是机制问题：这两个框为了不变成输入目标，是
+     * 系统画不出来，这不是样式问题是机制问题：那个框为了不变成输入目标，是
      * TYPE_NULL + keyListener 置空的（输入法自己的窗口里放真的可编辑 EditText，
      * 系统会把它当成输入目标，而输入目标恰恰是输入法自己）。而系统画光标的前提是
      * "可编辑 **且** 有焦点"——输入法窗口本身是 FLAG_NOT_FOCUSABLE，里面的 View
      * 永远拿不到真焦点。所以光标只能自己画，见 {@link PopupEditText}。
      *
-     * 这条测试钉的是"两个框都换成了自己画的那种"，不是"画得好不好看"。
+     * **剪贴板编辑不再走这条路**：那边要的是能点、能选中，自绘光标给不了，所以整个
+     * 搬去独立界面了（见 ClipboardEditActivity 和 `点编辑打开的是独立界面`）。替换
+     * 这个框保持原样 —— 最多输入几个字，没有"点回中间"的需求，浮层更顺手。
      */
     @Test
-    public void 两个浮层的输入框都会自己画光标() throws Exception {
+    public void 替换浮层的输入框会自己画光标() throws Exception {
         PinyinInputMethod service = startService();
-
-        // 内容替换浮层：上面那个查找框和下面那个替换框
         openReplace(service, hostField("今天的天气", 0, 2));
         assertTrue("替换浮层的输入框该会自己画光标，实际是 "
                         + service.replaceFindBoxForTest().getClass().getSimpleName(),
                 service.replaceFindBoxForTest() instanceof PopupEditText);
-
-        service.clickReplaceBackForTest();
-
-        // 剪贴板编辑浮层
-        service.clipboardForTest().add("要改的一条内容");
-        service.findInModifierBarForTest("clipboard").performClick();
-        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
-        service.clickClipboardMenuForTest("编辑");
-        assertTrue("编辑浮层该开着", service.clipboardEditShownForTest());
-        assertTrue("剪贴板编辑框该会自己画光标，实际是 "
-                        + service.clipboardEditBoxForTest().getClass().getSimpleName(),
-                service.clipboardEditBoxForTest() instanceof PopupEditText);
     }
 }

@@ -208,6 +208,21 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return activeEngine.get();
     }
 
+    /**
+     * 当前活着的输入法服务。
+     *
+     * 剪贴板编辑界面要在大老远的另一个窗口里把改好的内容交回来。它和服务在
+     * **同一个进程**（同一个 APK，没写 android:process），所以一条静态引用就够，
+     * 不用广播；而且服务不是 Activity，`startActivityForResult` 那套回调本来
+     * 也拿不到。用弱引用是为了不给服务续命 —— 界面还开着而服务已经被系统回收时，
+     * 拿到的就是 null，那边保存时判断一下就行。
+     */
+    private static WeakReference<PinyinInputMethod> activeService = new WeakReference<>(null);
+
+    static PinyinInputMethod activeService() {
+        return activeService.get();
+    }
+
     private ImeEngine engine;
     private boolean engineReady;
     private String loadError;
@@ -338,19 +353,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private PopupWindow clipboardMenu;
 
     /**
-     * 编辑一条剪贴板内容用的浮层。
+     * 编辑走的是**独立的 Activity**（{@link ClipboardEditActivity}），不在这儿留状态。
      *
-     * 和替换浮层同一套做法（挂 PopupWindow、不抢焦点、字由自绘键盘塞进去），但**不是
-     * 同一个浮层** —— 替换有两个框和一个"替换"按钮，编辑只有一个框和"取消/保存"，
-     * 挤在一起只会让两边的状态互相打架（比如编辑到一半切去替换，框里的内容算谁的）。
+     * 这里原来有一整套编辑浮层（PopupWindow + 输入框 + 保存按钮 + 一份"正在编辑的
+     * 原文"）。用户退回来的原因是浮层里自绘的光标点不了、换不了位置 —— 输入法窗口
+     * 里造不出系统光标，只能自己画一条，而自己画的那条不响应点击。剪贴板里的内容
+     * 常常要改中间某处，这条不能忍，所以整个搬到 Activity 里去了。
      */
-    private PopupWindow clipboardEditPopup;
-    private EditText clipboardEditBox;
-    private TextView clipboardEditSave;
-    /** 浮层此刻该不该露着（记的是意图，理由同 {@link #replaceShown}）。 */
-    private boolean clipboardEditShown;
-    /** 正在编辑的那条**原来**的文本。保存时靠它去两个名单里定位。 */
-    private String clipboardEditOriginal = "";
 
     private int activePanel = PANEL_KEYBOARD;
 
@@ -428,6 +437,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     @Override
     public void onCreate() {
         super.onCreate();
+        activeService = new WeakReference<>(this);
         SharedPreferences prefs = prefs();
         theme = ImeTheme.of(prefs.getBoolean(KEY_DARK, false));
         keyboardHeight = KeyboardMetrics.sanitize(
@@ -1484,11 +1494,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         activePanel = panel;
         // 从替换浮层里点去别的面板（工具排上的设置/光标），浮层要跟着收掉 ——
         // 它浮在候选栏上方，留下来就是一层和当前面板毫无关系的框。
-        // 剪贴板编辑浮层同理。
         if (panel != PANEL_KEYBOARD) {
             hideReplacePopup();
             hideClipboardMenu();
-            hideClipboardEditPopup();
         }
         // 顶栏左边那一格是"面板标题 / 拼音串"共用的，换页时两个一起刷：
         // 标题只在面板打开时露出来，拼音串反过来只在键盘上露出来
@@ -2482,8 +2490,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         } else {
             addClipboardMenuItem(menu, "收藏", true, () -> clipboardHistory.favorite(text));
         }
-        // 编辑这一项**不能重画面板**：重画会顺着 showPanel 把刚打开的编辑浮层收掉
-        // （见 showPanel 里那句 hideClipboardEditPopup）
+        // 编辑这一项不重画面板：它要跳去另一个界面，重画一遍这边纯属白干
         addClipboardMenuItem(menu, "编辑", false, () -> openClipboardEdit(text));
         addClipboardMenuItem(menu, "置顶", true, () -> {
             if (clipboardShowingFavorites) {
@@ -2547,165 +2554,41 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     // -------------------------------------------------------- 剪贴板编辑 ----
 
     /**
-     * 打开编辑浮层，框里预填这一条现在的内容。
+     * 打开编辑界面。
      *
-     * 和替换浮层同一个位置口径（挂在候选栏上方），键盘照常在下面可用 —— 改中文
-     * 得靠它。**改完不回剪贴板面板而是留在原地**：整理剪贴板多半是连着改几条，
-     * 每改一条就跳一次页很难用。
+     * 是一个**独立的 Activity**，不是输入法窗口里的浮层 —— 原来那版浮层被用户退回，
+     * 原因是自绘的光标点不了、换不了位置（完整原因见 {@link ClipboardEditActivity}
+     * 的类注释）：输入法窗口里的 EditText 不能真的可编辑，窗口本身又拿不到焦点，
+     * 系统光标根本画不出来，只能自己画一条；而自己画的那条不响应点击，剪贴板里的
+     * 内容常常要改中间某处，这条就不能忍。
+     *
+     * 代价是打开时输入法窗口会先收起来（新界面抢焦点），关掉之后要重新点一下
+     * 输入框 —— 别的输入法也是这么做的。
      */
     private void openClipboardEdit(String text) {
-        clipboardEditOriginal = text;
-        ensureClipboardEditContent();
-        setReplaceBoxText(clipboardEditBox, text);
-        // 光标落在末尾，接着往下补字是常态
-        clipboardEditBox.setSelection(clipboardEditBox.getText().length());
-        styleClipboardEditSave();
-        clipboardEditShown = true;
-        if (engine != null) {
-            engine.forgetPreviousWord();
-        }
-        showClipboardEditPopup();
+        ClipboardEditActivity.launch(this, text);
     }
 
-    private void hideClipboardEditPopup() {
-        clipboardEditShown = false;
-        if (clipboardEditPopup != null && clipboardEditPopup.isShowing()) {
-            clipboardEditPopup.dismiss();
-        }
-    }
-
-    private void showClipboardEditPopup() {
-        if (clipboardEditPopup == null || topBar == null
-                || topBar.getWindowToken() == null) {
+    /**
+     * 编辑界面保存之后把结果接回来。
+     *
+     * 输入法和那个界面在同一个进程里（同一个 APK，没写 android:process），所以直接
+     * 调就行，不用广播；服务不是 Activity，`startActivityForResult` 那套也拿不到。
+     *
+     * @param original 打开界面时那条内容，用来定位改的是哪一条
+     * @param edited   改完之后的内容
+     */
+    void applyClipboardEdit(String original, String edited) {
+        if (!clipboardHistory.edit(original, edited)) {
+            // 一个字都没改，或者改成了空内容（那边会拒）—— 都不是错，什么都不用做
             return;
         }
-        if (clipboardEditPopup.isShowing()) {
-            return;
-        }
-        clipboardEditPopup.showAsDropDown(topBar, 0,
-                -(dp(BAR_HEIGHT_DP) + dp(COMPOSING_HEIGHT_DP)
-                        + clipboardEditPopup.getHeight()));
-    }
-
-    /** 浮层的内容只造一次，之后打开就是换个文字、刷一遍颜色。 */
-    private void ensureClipboardEditContent() {
-        if (clipboardEditPopup != null) {
-            return;
-        }
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.panelBackground);
-        bg.setCornerRadius(dp(12));
-        content.setBackground(bg);
-        content.setPadding(dp(10), dp(10), dp(10), dp(10));
-
-        clipboardEditBox = newReplaceBox("内容");
-        // 编辑的常常是一整段话，单行会把后面的都藏起来 —— 这里放宽到多行，
-        // 但**不给它滚动**：高度固定在两行，长内容在框里换行显示，多余的往下排
-        clipboardEditBox.setSingleLine(false);
-        clipboardEditBox.setMaxLines(3);
-        content.addView(replaceRow(clipboardEditBox, null));
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        TextView cancel = replaceButton("取消");
-        cancel.setOnClickListener(v -> {
-            hideClipboardEditPopup();
-            showPanel(PANEL_CLIPBOARD);
-        });
-        clipboardEditSave = replaceButton("保存");
-        clipboardEditSave.setOnClickListener(v -> saveClipboardEdit());
-        addWithWeight(row, cancel, 1f);
-        addWithWeight(row, clipboardEditSave, 1f);
-        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP));
-        rowParams.topMargin = dp(6);
-        content.addView(row, rowParams);
-
-        int width = replacePopupWidth();
-        content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int height = Math.max(content.getMeasuredHeight(), dp(REPLACE_ROW_HEIGHT_DP * 2));
-        clipboardEditPopup = new PopupWindow(content, width, height);
-        clipboardEditPopup.setClippingEnabled(false);
-        clipboardEditPopup.setFocusable(false);
-        clipboardEditPopup.setTouchable(true);
-        clipboardEditPopup.setBackgroundDrawable(null);
-        clipboardEditPopup.setOutsideTouchable(false);
-    }
-
-    /** 内容空了就把「保存」置灰 —— 空条目粘出去什么也没有。 */
-    private void styleClipboardEditSave() {
-        if (clipboardEditSave == null || clipboardEditBox == null) {
-            return;
-        }
-        boolean usable = !clipboardEditBox.getText().toString().trim().isEmpty();
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(usable ? theme.accent : theme.panelKey);
-        bg.setCornerRadius(dp(8));
-        clipboardEditSave.setBackground(bg);
-        clipboardEditSave.setTextColor(usable ? activeTextColor() : theme.barSubText);
-        clipboardEditSave.setEnabled(usable);
-    }
-
-    private void saveClipboardEdit() {
-        String text = clipboardEditBox == null ? "" : clipboardEditBox.getText().toString();
-        if (text.trim().isEmpty()) {
-            return;
-        }
-        if (clipboardHistory.edit(clipboardEditOriginal, text)) {
-            clipboardEditOriginal = text;
-        }
-        hideClipboardEditPopup();
         scheduleSave();
-        // 留在剪贴板面板上，位置（收藏还是历史）也不动 —— 接着整理下一条
-        showPanel(PANEL_CLIPBOARD);
-    }
-
-    /** 键盘敲进来的字往编辑框里塞（和替换浮层同一套，光标位置沿用）。 */
-    private void insertIntoClipboardEdit(String text) {
-        if (clipboardEditBox == null || TextUtils.isEmpty(text)) {
-            return;
+        if (activePanel == PANEL_CLIPBOARD) {
+            // 正在看剪贴板就重画一遍。实际上界面抢焦点时输入法已经收起来了，
+            // 回来多半停在键盘页，这一句是给"服务没被收起"的情况兜底。
+            showPanel(PANEL_CLIPBOARD);
         }
-        Editable editable = clipboardEditBox.getText();
-        int start = clipboardEditBox.getSelectionStart();
-        int end = clipboardEditBox.getSelectionEnd();
-        if (start < 0 || start > editable.length()) {
-            start = editable.length();
-        }
-        if (end < start || end > editable.length()) {
-            end = start;
-        }
-        editable.replace(start, end, text);
-        clipboardEditBox.setSelection(Math.min(start + text.length(), editable.length()));
-        styleClipboardEditSave();
-    }
-
-    private void backspaceInClipboardEdit() {
-        if (clipboardEditBox == null) {
-            return;
-        }
-        Editable editable = clipboardEditBox.getText();
-        int start = clipboardEditBox.getSelectionStart();
-        int end = clipboardEditBox.getSelectionEnd();
-        if (start < 0 || start > editable.length()) {
-            start = editable.length();
-        }
-        if (end < start || end > editable.length()) {
-            end = start;
-        }
-        if (start == end) {
-            if (start == 0) {
-                return;
-            }
-            editable.delete(start - 1, start);
-            clipboardEditBox.setSelection(start - 1);
-        } else {
-            editable.delete(start, end);
-            clipboardEditBox.setSelection(start);
-        }
-        styleClipboardEditSave();
     }
 
     private static String oneLine(String text) {
@@ -3168,11 +3051,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             backspaceInReplaceBox();
             return;
         }
-        // 编辑剪贴板那条的浮层开着：退格删框里的字（同样排在拼音串那一段之后）
-        if (clipboardEditShown) {
-            backspaceInClipboardEdit();
-            return;
-        }
         // 候选栏里正摆着联想词：这一下先把联想收起来，**不动已经上屏的内容**。
         //
         // 联想词是猜的，用户看到不想要，最顺手的动作就是按一下退格把它赶走。
@@ -3238,8 +3116,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     @Override
     public void onEnter() {
-        // 替换浮层 / 剪贴板编辑浮层开着时回车不往应用里送换行 —— 用户还在往框里填内容
-        if (replaceShown || clipboardEditShown) {
+        // 替换浮层开着时回车不往应用里送换行 —— 用户还在往框里填内容
+        if (replaceShown) {
             return;
         }
         if (!composing.isEmpty()) {
@@ -3534,16 +3412,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             refreshCandidates();
             return;
         }
-        // 编辑剪贴板那条时，候选也上屏到浮层那个框里 —— 改中文内容一样要靠键盘
-        if (clipboardEditShown) {
-            insertIntoClipboardEdit(candidate.word);
-            composing = "";
-            editCursor = -1;
-            snapCandidateBar = true;
-            refreshComposing();
-            refreshCandidates();
-            return;
-        }
+        // 编辑剪贴板那条走的是独立 Activity，这儿不用管：那个界面有自己的 EditText
+        // 和系统输入法，不走我们这条上屏路径。
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || engine == null) {
             return;
@@ -3589,11 +3459,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             insertIntoReplaceBox(text);
             return;
         }
-        // 编辑剪贴板那条的浮层开着时同理：字进框，不进宿主应用
-        if (clipboardEditShown) {
-            insertIntoClipboardEdit(text);
-            return;
-        }
+        // 剪贴板编辑走独立 Activity（见 ClipboardEditActivity），不在这儿拦：
+        // 那边有真的 EditText，字由系统输入法直接送进去。
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) {
             ic.commitText(text, 1);
@@ -4376,36 +4243,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
     }
 
-    /** 编辑浮层开着没有。 */
-    boolean clipboardEditShownForTest() {
-        return clipboardEditShown;
-    }
-
-    /** 浮层里那个框现在的文字。 */
-    String clipboardEditTextForTest() {
-        return clipboardEditBox == null ? "" : clipboardEditBox.getText().toString();
-    }
-
-    /** 编辑浮层里那个输入框本身（测它是不是会自己画光标的那种）。 */
-    View clipboardEditBoxForTest() {
-        return clipboardEditBox;
-    }
-
-    void clipboardEditTypeForTest(String text) {
-        insertIntoClipboardEdit(text);
-    }
-
-    void clipboardEditBackspaceForTest() {
-        backspaceInClipboardEdit();
-    }
-
-    void clickClipboardEditSaveForTest() {
-        saveClipboardEdit();
-    }
-
-    void clickClipboardEditCancelForTest() {
-        hideClipboardEditPopup();
-        showPanel(PANEL_CLIPBOARD);
+    /**
+     * 模拟"编辑界面保存之后把结果交回来"。
+     *
+     * 真实路径是 ClipboardEditActivity 保存时调 {@link #applyClipboardEdit}，这里直接
+     * 调同一个方法，测的是"接住结果"这一半；另一半（界面上打字、点保存）在
+     * ClipboardEditActivityTest 里单独测。
+     */
+    void applyClipboardEditForTest(String original, String edited) {
+        applyClipboardEdit(original, edited);
     }
 
     /**
