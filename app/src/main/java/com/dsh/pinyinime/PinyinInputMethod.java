@@ -53,6 +53,7 @@ import java.io.PrintWriter;
 import java.io.Reader;
 import java.io.Writer;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -113,6 +114,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final String FILE_APPS = "apps.txt";
     private static final String FILE_USER_DICT = "userdict.txt";
     private static final String FILE_CLIPBOARD = "clipboard.txt";
+    /**
+     * 收藏单独一个文件。
+     *
+     * 不跟历史挤在一个文件里，是因为两件事的生命周期不一样：历史满 50 条会把最旧的
+     * 挤掉，而收藏是用户一条条挑出来的，不能因为后来复制了几十段东西就被连带清掉。
+     * 顺序也各管各的（见 ClipboardHistory 的说明）。
+     */
+    private static final String FILE_CLIPBOARD_FAVORITES = "clipboard-favorites.txt";
 
     private static final String PREFS = "settings";
     private static final String KEY_FUZZY = "fuzzy";
@@ -305,6 +314,42 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 地方 —— 现问的话，用户在浮层开着的时候又去点了点原文，数字和按钮就会各说各话。
      */
     private String replaceScope = "";
+
+    /**
+     * 剪贴板面板现在看的是收藏还是历史。
+     *
+     * 它只影响**这一个面板显示哪一份名单**（见 {@link #buildClipboardPanel}）：切到收藏时
+     * 面板还是那个面板、位置还是那个位置，只是列表内容换了，标题栏上那个按钮也跟着
+     * 从「收藏」变成「收起收藏」。不做成"另一个面板"，是因为剪贴板的复制/粘贴按钮、
+     * 粘贴行为两边完全一样，没必要复制一套。
+     */
+    private boolean clipboardShowingFavorites;
+
+    /**
+     * 剪贴板面板里当前摆着的那些条目 View，按显示顺序。
+     *
+     * 只在 {@link #buildClipboardPanel} 里填一次。留着是为了让测试能"长按第几条"——
+     * 面板是每次重建的，从外面按 tag 找不稳（同 tag 的有一堆），自己记一份最直接。
+     */
+    private final List<View> clipboardItemViews = new ArrayList<>();
+
+    /** 长按条目浮出来的那个小菜单（收藏 / 编辑 / 置顶）。 */
+    private PopupWindow clipboardMenu;
+
+    /**
+     * 编辑一条剪贴板内容用的浮层。
+     *
+     * 和替换浮层同一套做法（挂 PopupWindow、不抢焦点、字由自绘键盘塞进去），但**不是
+     * 同一个浮层** —— 替换有两个框和一个"替换"按钮，编辑只有一个框和"取消/保存"，
+     * 挤在一起只会让两边的状态互相打架（比如编辑到一半切去替换，框里的内容算谁的）。
+     */
+    private PopupWindow clipboardEditPopup;
+    private EditText clipboardEditBox;
+    private TextView clipboardEditSave;
+    /** 浮层此刻该不该露着（记的是意图，理由同 {@link #replaceShown}）。 */
+    private boolean clipboardEditShown;
+    /** 正在编辑的那条**原来**的文本。保存时靠它去两个名单里定位。 */
+    private String clipboardEditOriginal = "";
 
     private int activePanel = PANEL_KEYBOARD;
 
@@ -816,6 +861,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 Log.w(TAG, "剪贴板历史读取失败，忽略", e);
             }
         }
+        File favorites = new File(getFilesDir(), FILE_CLIPBOARD_FAVORITES);
+        if (favorites.exists()) {
+            try (Reader in = new InputStreamReader(new FileInputStream(favorites), "UTF-8")) {
+                clipboardHistory.loadFavorites(in);
+            } catch (IOException e) {
+                Log.w(TAG, "剪贴板收藏读取失败，忽略", e);
+            }
+        }
         target.markClean();
     }
 
@@ -830,6 +883,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         final File appsFile = new File(getFilesDir(), FILE_APPS);
         final File userDictFile = new File(getFilesDir(), FILE_USER_DICT);
         final File clipboardFile = new File(getFilesDir(), FILE_CLIPBOARD);
+        final File favoritesFile = new File(getFilesDir(), FILE_CLIPBOARD_FAVORITES);
         final AppSlots slots = target.appSlots();
         new Thread(() -> {
             // 在线训练发生在主线程，落盘时和它互斥一下，避免读到改了一半的权重
@@ -858,6 +912,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     try (Writer writer = new OutputStreamWriter(
                             new FileOutputStream(clipboardFile), "UTF-8")) {
                         clipboardHistory.save(writer);
+                    }
+                    try (Writer writer = new OutputStreamWriter(
+                            new FileOutputStream(favoritesFile), "UTF-8")) {
+                        clipboardHistory.saveFavorites(writer);
                     }
                     target.markClean();
                 } catch (IOException e) {
@@ -1103,14 +1161,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /** 面板的名字。键盘状态没有标题，返回空串。 */
-    private static String panelTitleText(int panel) {
+    private String panelTitleText(int panel) {
         switch (panel) {
             case PANEL_SETTINGS:
                 return "设置";
             case PANEL_CURSOR:
                 return "光标";
             case PANEL_CLIPBOARD:
-                return "剪贴板";
+                // 标题跟着视图走：翻的是收藏还是历史，一眼看得出来
+                return clipboardShowingFavorites ? "收藏" : "剪贴板";
             default:
                 return "";
         }
@@ -1213,6 +1272,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 // 不用先退回光标面板去够那两个键
                 addPanelBarButton("复制", v -> contextMenu(android.R.id.copy));
                 addPanelBarButton("粘贴", v -> contextMenu(android.R.id.paste));
+                // 历史 / 收藏两个名单的开关。收藏是空的时候也让它点得动 ——
+                // 点进去那句提示正好告诉用户"长按一条就能收藏"，藏起来他就永远
+                // 不知道有这功能
+                addPanelBarButton(clipboardShowingFavorites ? "收起收藏" : "收藏",
+                        v -> toggleClipboardFavorites());
             }
             if (panel == PANEL_CURSOR) {
                 // 光标面板里原来那个「粘贴」键搬到这儿了：一个图标，点一下就把剪贴板
@@ -1251,6 +1315,20 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 v -> showPanel(PANEL_CURSOR)));
         addToolButton(iconToolButton(ImeIcons.HIDE_KEYBOARD, "收起键盘",
                 v -> requestHideSelf(0)));
+    }
+
+    /**
+     * 在"剪贴板历史"和"收藏"之间来回切。
+     *
+     * 按钮文字跟着当前视图变（历史里显示「收藏」，收藏里显示「收起收藏」），所以
+     * 必须强制重建工具排 —— {@link #buildToolButtons(boolean)} 有一层"面板没变就
+     * 不重建"的缓存，而切换视图时活动面板一直是 PANEL_CLIPBOARD，不强制的话
+     * 按钮上的字会一直停在「收藏」，用户点进收藏之后就没法判断自己在哪一页。
+     */
+    private void toggleClipboardFavorites() {
+        clipboardShowingFavorites = !clipboardShowingFavorites;
+        buildToolButtons(true);
+        showPanel(PANEL_CLIPBOARD);
     }
 
     /**
@@ -1384,9 +1462,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private void showPanel(int panel) {
         activePanel = panel;
         // 从替换浮层里点去别的面板（工具排上的设置/光标），浮层要跟着收掉 ——
-        // 它浮在候选栏上方，留下来就是一层和当前面板毫无关系的框
+        // 它浮在候选栏上方，留下来就是一层和当前面板毫无关系的框。
+        // 剪贴板编辑浮层同理。
         if (panel != PANEL_KEYBOARD) {
             hideReplacePopup();
+            hideClipboardMenu();
+            hideClipboardEditPopup();
         }
         // 顶栏左边那一格是"面板标题 / 拼音串"共用的，换页时两个一起刷：
         // 标题只在面板打开时露出来，拼音串反过来只在键盘上露出来
@@ -2283,18 +2364,32 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     // ------------------------------------------------------ 剪贴板面板 ----
 
+    /**
+     * 剪贴板面板：看的是**历史**还是**收藏**，由 {@link #clipboardShowingFavorites} 决定。
+     *
+     * 两份名单共用一个面板（点一下就是粘贴、长按就出菜单），只有列表内容、空列表的
+     * 提示语、长按菜单的第一项不一样。做成两个面板的话这些都得抄一遍。
+     */
     private View buildClipboardPanel() {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(theme.panelBackground);
         panel.setPadding(dp(14), dp(8), dp(14), dp(10));
 
-        if (clipboardHistory.isEmpty()) {
+        List<String> items = clipboardShowingFavorites
+                ? clipboardHistory.favorites() : clipboardHistory.entries();
+        // 先清空：空列表那条路会直接 return，不清的话这里会留着上一次画出来的
+        // 那几个 View（切到空的收藏时就是这种情况）
+        clipboardItemViews.clear();
+
+        if (items.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("还没有复制过东西。复制之后回到这里，能翻出前几条。");
+            empty.setText(clipboardShowingFavorites
+                    ? "还没有收藏。长按剪贴板里的一条，选「收藏」，它就收到这儿了。"
+                    : "还没有复制过东西。复制之后回到这里，能翻出前几条。");
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             empty.setTextColor(theme.barSubText);
-            empty.setTag("clipboardEmpty");
+            empty.setTag(clipboardShowingFavorites ? "clipboardFavoritesEmpty" : "clipboardEmpty");
             empty.setPadding(0, dp(16), 0, dp(16));
             panel.addView(empty);
             return wrapToKeyboardHeight(panel);
@@ -2302,8 +2397,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
-        for (int i = 0; i < clipboardHistory.size(); i++) {
-            final String entry = clipboardHistory.get(i);
+        for (String entry : items) {
             TextView item = panelKey(oneLine(entry), v -> {
                 commitText(entry);
                 showPanel(PANEL_KEYBOARD);
@@ -2312,11 +2406,18 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             item.setSingleLine(true);
             item.setEllipsize(TextUtils.TruncateAt.END);
             item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            item.setTag("clipboardItem");
+            item.setTag(clipboardShowingFavorites ? "clipboardFavoriteItem" : "clipboardItem");
+            // 长按浮出菜单。点一下还是粘贴（老行为不动）—— 粘贴是高频动作，
+            // 收藏/编辑/置顶是低频的整理动作，用长按分开正好。
+            item.setOnLongClickListener(v -> {
+                showClipboardItemMenu(v, entry);
+                return true;
+            });
             LinearLayout.LayoutParams itemParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
             itemParams.setMargins(dp(2), dp(2), dp(2), dp(2));
             list.addView(item, itemParams);
+            clipboardItemViews.add(item);
         }
 
         ScrollView scroll = new ScrollView(this);
@@ -2328,6 +2429,260 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         return wrapToKeyboardHeight(panel);
+    }
+
+    // ------------------------------------------------------ 剪贴板长按菜单 ----
+
+    /**
+     * 长按一条剪贴板内容，浮出小菜单。
+     *
+     * 菜单项跟着"现在看的是哪份名单"走（用户的要求）：
+     *   历史里是 收藏 / 编辑 / 置顶
+     *   收藏里是 取消收藏 / 编辑 / 置顶
+     *
+     * "置顶"在两边都是**把这条挪到最前面**，不是打一个置顶标记 —— 用户明确说了
+     * "所有的置顶都是调整顺序而不是置顶状态"。所以菜单点完就完事，列表上看不到
+     * 任何"已置顶"的痕迹，只有位置变了。
+     */
+    private void showClipboardItemMenu(View anchor, String text) {
+        hideClipboardMenu();
+        LinearLayout menu = panelColumn();
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelBackground);
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), theme.panelKeyPressed);
+        menu.setBackground(bg);
+        menu.setPadding(dp(4), dp(4), dp(4), dp(4));
+
+        if (clipboardShowingFavorites) {
+            addClipboardMenuItem(menu, "取消收藏", true, () -> clipboardHistory.unfavorite(text));
+        } else {
+            addClipboardMenuItem(menu, "收藏", true, () -> clipboardHistory.favorite(text));
+        }
+        // 编辑这一项**不能重画面板**：重画会顺着 showPanel 把刚打开的编辑浮层收掉
+        // （见 showPanel 里那句 hideClipboardEditPopup）
+        addClipboardMenuItem(menu, "编辑", false, () -> openClipboardEdit(text));
+        addClipboardMenuItem(menu, "置顶", true, () -> {
+            if (clipboardShowingFavorites) {
+                clipboardHistory.moveFavoriteToTop(text);
+            } else {
+                clipboardHistory.moveEntryToTop(text);
+            }
+        });
+
+        int width = dp(120);
+        menu.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        clipboardMenu = new PopupWindow(menu, width,
+                Math.max(menu.getMeasuredHeight(), dp(40)));
+        // 弹层按定义画在锚点之外，不关裁剪它根本露不出来（和替换浮层同一个坑）
+        clipboardMenu.setClippingEnabled(false);
+        // 和替换浮层一样**不抢焦点**：一抢，输入法窗口就失去焦点，键盘跟着收起来
+        clipboardMenu.setFocusable(false);
+        clipboardMenu.setTouchable(true);
+        clipboardMenu.setBackgroundDrawable(null);
+        // 点菜单外面先把菜单收掉（点进来是"什么也不做"，不是误触到某一条）
+        clipboardMenu.setOutsideTouchable(true);
+        clipboardMenu.showAsDropDown(anchor, 0, 0);
+    }
+
+    /**
+     * 菜单里的一项。点一下：先把菜单收掉，执行动作，再把面板重画一遍。
+     *
+     * @param refresh 动作改的是"名单"（收藏、顺序）时给 true，重画才看得到结果；
+     *                动的是"浮层"（编辑）时给 false —— 重画会把浮层一起收掉。
+     */
+    private void addClipboardMenuItem(LinearLayout menu, String label, boolean refresh,
+                                      Runnable action) {
+        TextView item = new TextView(this);
+        item.setText(label);
+        item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        item.setTextColor(theme.panelText);
+        item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setPadding(dp(14), 0, dp(14), 0);
+        item.setSingleLine(true);
+        item.setTag(label);
+        item.setOnClickListener(v -> {
+            hideClipboardMenu();
+            action.run();
+            if (refresh) {
+                // 菜单动的是名单本身（收藏/顺序/内容），重画面板才看得到结果
+                scheduleSave();
+                showPanel(PANEL_CLIPBOARD);
+            }
+        });
+        menu.addView(item, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+    }
+
+    private void hideClipboardMenu() {
+        if (clipboardMenu != null && clipboardMenu.isShowing()) {
+            clipboardMenu.dismiss();
+        }
+    }
+
+    // -------------------------------------------------------- 剪贴板编辑 ----
+
+    /**
+     * 打开编辑浮层，框里预填这一条现在的内容。
+     *
+     * 和替换浮层同一个位置口径（挂在候选栏上方），键盘照常在下面可用 —— 改中文
+     * 得靠它。**改完不回剪贴板面板而是留在原地**：整理剪贴板多半是连着改几条，
+     * 每改一条就跳一次页很难用。
+     */
+    private void openClipboardEdit(String text) {
+        clipboardEditOriginal = text;
+        ensureClipboardEditContent();
+        setReplaceBoxText(clipboardEditBox, text);
+        // 光标落在末尾，接着往下补字是常态
+        clipboardEditBox.setSelection(clipboardEditBox.getText().length());
+        styleClipboardEditSave();
+        clipboardEditShown = true;
+        if (engine != null) {
+            engine.forgetPreviousWord();
+        }
+        showClipboardEditPopup();
+    }
+
+    private void hideClipboardEditPopup() {
+        clipboardEditShown = false;
+        if (clipboardEditPopup != null && clipboardEditPopup.isShowing()) {
+            clipboardEditPopup.dismiss();
+        }
+    }
+
+    private void showClipboardEditPopup() {
+        if (clipboardEditPopup == null || topBar == null
+                || topBar.getWindowToken() == null) {
+            return;
+        }
+        if (clipboardEditPopup.isShowing()) {
+            return;
+        }
+        clipboardEditPopup.showAsDropDown(topBar, 0,
+                -(dp(BAR_HEIGHT_DP) + dp(COMPOSING_HEIGHT_DP)
+                        + clipboardEditPopup.getHeight()));
+    }
+
+    /** 浮层的内容只造一次，之后打开就是换个文字、刷一遍颜色。 */
+    private void ensureClipboardEditContent() {
+        if (clipboardEditPopup != null) {
+            return;
+        }
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelBackground);
+        bg.setCornerRadius(dp(12));
+        content.setBackground(bg);
+        content.setPadding(dp(10), dp(10), dp(10), dp(10));
+
+        clipboardEditBox = newReplaceBox("内容");
+        // 编辑的常常是一整段话，单行会把后面的都藏起来 —— 这里放宽到多行，
+        // 但**不给它滚动**：高度固定在两行，长内容在框里换行显示，多余的往下排
+        clipboardEditBox.setSingleLine(false);
+        clipboardEditBox.setMaxLines(3);
+        content.addView(replaceRow(clipboardEditBox, null));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        TextView cancel = replaceButton("取消");
+        cancel.setOnClickListener(v -> {
+            hideClipboardEditPopup();
+            showPanel(PANEL_CLIPBOARD);
+        });
+        clipboardEditSave = replaceButton("保存");
+        clipboardEditSave.setOnClickListener(v -> saveClipboardEdit());
+        addWithWeight(row, cancel, 1f);
+        addWithWeight(row, clipboardEditSave, 1f);
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP));
+        rowParams.topMargin = dp(6);
+        content.addView(row, rowParams);
+
+        int width = replacePopupWidth();
+        content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int height = Math.max(content.getMeasuredHeight(), dp(REPLACE_ROW_HEIGHT_DP * 2));
+        clipboardEditPopup = new PopupWindow(content, width, height);
+        clipboardEditPopup.setClippingEnabled(false);
+        clipboardEditPopup.setFocusable(false);
+        clipboardEditPopup.setTouchable(true);
+        clipboardEditPopup.setBackgroundDrawable(null);
+        clipboardEditPopup.setOutsideTouchable(false);
+    }
+
+    /** 内容空了就把「保存」置灰 —— 空条目粘出去什么也没有。 */
+    private void styleClipboardEditSave() {
+        if (clipboardEditSave == null || clipboardEditBox == null) {
+            return;
+        }
+        boolean usable = !clipboardEditBox.getText().toString().trim().isEmpty();
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(usable ? theme.accent : theme.panelKey);
+        bg.setCornerRadius(dp(8));
+        clipboardEditSave.setBackground(bg);
+        clipboardEditSave.setTextColor(usable ? activeTextColor() : theme.barSubText);
+        clipboardEditSave.setEnabled(usable);
+    }
+
+    private void saveClipboardEdit() {
+        String text = clipboardEditBox == null ? "" : clipboardEditBox.getText().toString();
+        if (text.trim().isEmpty()) {
+            return;
+        }
+        if (clipboardHistory.edit(clipboardEditOriginal, text)) {
+            clipboardEditOriginal = text;
+        }
+        hideClipboardEditPopup();
+        scheduleSave();
+        // 留在剪贴板面板上，位置（收藏还是历史）也不动 —— 接着整理下一条
+        showPanel(PANEL_CLIPBOARD);
+    }
+
+    /** 键盘敲进来的字往编辑框里塞（和替换浮层同一套，光标位置沿用）。 */
+    private void insertIntoClipboardEdit(String text) {
+        if (clipboardEditBox == null || TextUtils.isEmpty(text)) {
+            return;
+        }
+        Editable editable = clipboardEditBox.getText();
+        int start = clipboardEditBox.getSelectionStart();
+        int end = clipboardEditBox.getSelectionEnd();
+        if (start < 0 || start > editable.length()) {
+            start = editable.length();
+        }
+        if (end < start || end > editable.length()) {
+            end = start;
+        }
+        editable.replace(start, end, text);
+        clipboardEditBox.setSelection(Math.min(start + text.length(), editable.length()));
+        styleClipboardEditSave();
+    }
+
+    private void backspaceInClipboardEdit() {
+        if (clipboardEditBox == null) {
+            return;
+        }
+        Editable editable = clipboardEditBox.getText();
+        int start = clipboardEditBox.getSelectionStart();
+        int end = clipboardEditBox.getSelectionEnd();
+        if (start < 0 || start > editable.length()) {
+            start = editable.length();
+        }
+        if (end < start || end > editable.length()) {
+            end = start;
+        }
+        if (start == end) {
+            if (start == 0) {
+                return;
+            }
+            editable.delete(start - 1, start);
+            clipboardEditBox.setSelection(start - 1);
+        } else {
+            editable.delete(start, end);
+            clipboardEditBox.setSelection(start);
+        }
+        styleClipboardEditSave();
     }
 
     private static String oneLine(String text) {
@@ -2790,6 +3145,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             backspaceInReplaceBox();
             return;
         }
+        // 编辑剪贴板那条的浮层开着：退格删框里的字（同样排在拼音串那一段之后）
+        if (clipboardEditShown) {
+            backspaceInClipboardEdit();
+            return;
+        }
         // 候选栏里正摆着联想词：这一下先把联想收起来，**不动已经上屏的内容**。
         //
         // 联想词是猜的，用户看到不想要，最顺手的动作就是按一下退格把它赶走。
@@ -2855,8 +3215,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     @Override
     public void onEnter() {
-        // 替换浮层开着时回车不往应用里送换行 —— 用户还在往框里填内容
-        if (replaceShown) {
+        // 替换浮层 / 剪贴板编辑浮层开着时回车不往应用里送换行 —— 用户还在往框里填内容
+        if (replaceShown || clipboardEditShown) {
             return;
         }
         if (!composing.isEmpty()) {
@@ -3151,6 +3511,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             refreshCandidates();
             return;
         }
+        // 编辑剪贴板那条时，候选也上屏到浮层那个框里 —— 改中文内容一样要靠键盘
+        if (clipboardEditShown) {
+            insertIntoClipboardEdit(candidate.word);
+            composing = "";
+            editCursor = -1;
+            snapCandidateBar = true;
+            refreshComposing();
+            refreshCandidates();
+            return;
+        }
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || engine == null) {
             return;
@@ -3194,6 +3564,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 所以这里拦一道就够了 —— 挨个在按键回调里拦，漏一个就是往应用里漏字。
         if (replaceShown) {
             insertIntoReplaceBox(text);
+            return;
+        }
+        // 编辑剪贴板那条的浮层开着时同理：字进框，不进宿主应用
+        if (clipboardEditShown) {
+            insertIntoClipboardEdit(text);
             return;
         }
         InputConnection ic = getCurrentInputConnection();
@@ -3935,6 +4310,74 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     ClipboardHistory clipboardForTest() {
         return clipboardHistory;
+    }
+
+    /** 现在看的是收藏还是历史。 */
+    boolean clipboardFavoritesShownForTest() {
+        return clipboardShowingFavorites;
+    }
+
+    /** 点一下标题栏那个切换按钮。 */
+    void toggleClipboardFavoritesForTest() {
+        toggleClipboardFavorites();
+    }
+
+    /** 长按某一条浮出菜单（菜单项的点击由测试自己去点）。 */
+    void longPressClipboardItemForTest(View item) {
+        item.performLongClick();
+    }
+
+    /** 面板里第 index 个条目，按显示顺序。 */
+    View clipboardItemForTest(int index) {
+        return index >= 0 && index < clipboardItemViews.size()
+                ? clipboardItemViews.get(index) : null;
+    }
+
+    int clipboardItemCountForTest() {
+        return clipboardItemViews.size();
+    }
+
+    /** 菜单里有没有这一项；点它一下。 */
+    boolean clipboardMenuHasForTest(String label) {
+        return clipboardMenu != null && clipboardMenu.getContentView() != null
+                && clipboardMenu.getContentView().findViewWithTag(label) != null;
+    }
+
+    void clickClipboardMenuForTest(String label) {
+        if (clipboardMenu == null || clipboardMenu.getContentView() == null) {
+            return;
+        }
+        View item = clipboardMenu.getContentView().findViewWithTag(label);
+        if (item != null) {
+            item.performClick();
+        }
+    }
+
+    /** 编辑浮层开着没有。 */
+    boolean clipboardEditShownForTest() {
+        return clipboardEditShown;
+    }
+
+    /** 浮层里那个框现在的文字。 */
+    String clipboardEditTextForTest() {
+        return clipboardEditBox == null ? "" : clipboardEditBox.getText().toString();
+    }
+
+    void clipboardEditTypeForTest(String text) {
+        insertIntoClipboardEdit(text);
+    }
+
+    void clipboardEditBackspaceForTest() {
+        backspaceInClipboardEdit();
+    }
+
+    void clickClipboardEditSaveForTest() {
+        saveClipboardEdit();
+    }
+
+    void clickClipboardEditCancelForTest() {
+        hideClipboardEditPopup();
+        showPanel(PANEL_CLIPBOARD);
     }
 
     /**

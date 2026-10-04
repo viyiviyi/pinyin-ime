@@ -3791,14 +3791,256 @@ public class PinyinImeAndroidTest {
         service.findInModifierBarForTest("clipboard").performClick();
         assertEquals("clipboard", service.activePanelForTest());
 
-        assertEquals("这一排该是复制、粘贴、返回键盘：" + service.visibleToolsForTest(),
-                java.util.Arrays.asList("复制", "粘贴", "返回键盘"),
+        assertEquals("这一排该是复制、粘贴、收藏、返回键盘：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("复制", "粘贴", "收藏", "返回键盘"),
                 service.visibleToolsForTest());
 
         service.clickToolForTest("返回键盘");
         service.clickToolForTest("设置");
         assertEquals("别的面板不该多这两个：" + service.visibleToolsForTest(),
                 java.util.Arrays.asList("返回键盘"), service.visibleToolsForTest());
+    }
+
+    // -------------------------------------------------- 剪贴板收藏与长按菜单 ----
+
+    /**
+     * 标题栏那个开关：点进去看收藏，再点一次收起回到历史。
+     *
+     * 用户的要求是"在标题栏加切换查看和收起收藏的功能"，所以它得是个**来回切**的
+     * 开关，文字和面板标题都跟着当前视图变 —— 否则用户进了收藏之后没法判断自己
+     * 在哪一页。
+     */
+    @Test
+    public void 剪贴板标题栏能在历史和收藏之间切() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clipboardForTest().add("甲");
+        service.findInModifierBarForTest("clipboard").performClick();
+
+        assertEquals("历史这一页的标题", "剪贴板", service.panelTitleForTest());
+        assertTrue("该有收藏开关：" + service.visibleToolsForTest(),
+                service.visibleToolsForTest().contains("收藏"));
+
+        service.toggleClipboardFavoritesForTest();
+        assertTrue("切到收藏了", service.clipboardFavoritesShownForTest());
+        assertEquals("标题跟着变", "收藏", service.panelTitleForTest());
+        assertTrue("按钮变成收起：" + service.visibleToolsForTest(),
+                service.visibleToolsForTest().contains("收起收藏"));
+        assertFalse("历史那一页的按钮不该同时留着",
+                service.visibleToolsForTest().contains("收藏"));
+
+        service.toggleClipboardFavoritesForTest();
+        assertFalse("再点收回历史", service.clipboardFavoritesShownForTest());
+        assertEquals("剪贴板", service.panelTitleForTest());
+    }
+
+    /** 收藏是空的也要能点进去 —— 那句提示正好告诉用户怎么收藏。 */
+    @Test
+    public void 没有收藏时进去也能看到提示() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clipboardForTest().add("甲");
+        service.findInModifierBarForTest("clipboard").performClick();
+
+        service.toggleClipboardFavoritesForTest();
+        assertEquals("收藏里一条都没有", 0, service.clipboardItemCountForTest());
+        assertTrue("该有一句告诉用户怎么收藏的提示：" + service.keyboardAreaLabelsForTest(),
+                service.keyboardAreaLabelsForTest().toString().contains("长按"));
+    }
+
+    /** 长按历史里的一条：菜单是 收藏 / 编辑 / 置顶。 */
+    @Test
+    public void 长按历史条目浮出收藏编辑置顶() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clipboardForTest().add("要被收藏的一段话");
+        service.findInModifierBarForTest("clipboard").performClick();
+        assertEquals(1, service.clipboardItemCountForTest());
+
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
+
+        assertTrue("菜单该有「收藏」", service.clipboardMenuHasForTest("收藏"));
+        assertTrue("菜单该有「编辑」", service.clipboardMenuHasForTest("编辑"));
+        assertTrue("菜单该有「置顶」", service.clipboardMenuHasForTest("置顶"));
+        assertFalse("历史里不该出现「取消收藏」",
+                service.clipboardMenuHasForTest("取消收藏"));
+
+        service.clickClipboardMenuForTest("收藏");
+        assertTrue("收藏成功了",
+                service.clipboardForTest().isFavorite("要被收藏的一段话"));
+        assertTrue("收藏不改历史：那条还在历史里",
+                service.clipboardForTest().entries().contains("要被收藏的一段话"));
+    }
+
+    /** 长按收藏里的一条：菜单是 取消收藏 / 编辑 / 置顶。 */
+    @Test
+    public void 长按收藏条目浮出取消收藏编辑置顶() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clipboardForTest().add("收藏的一段");
+        service.clipboardForTest().favorite("收藏的一段");
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.toggleClipboardFavoritesForTest();
+        assertEquals("收藏名单里该有一条", 1, service.clipboardItemCountForTest());
+
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
+
+        assertTrue("菜单该有「取消收藏」", service.clipboardMenuHasForTest("取消收藏"));
+        assertTrue("菜单该有「编辑」", service.clipboardMenuHasForTest("编辑"));
+        assertTrue("菜单该有「置顶」", service.clipboardMenuHasForTest("置顶"));
+        assertFalse("收藏里不该再出现「收藏」", service.clipboardMenuHasForTest("收藏"));
+
+        service.clickClipboardMenuForTest("取消收藏");
+        assertFalse("取消掉了", service.clipboardForTest().isFavorite("收藏的一段"));
+        assertTrue("取消收藏不动历史",
+                service.clipboardForTest().entries().contains("收藏的一段"));
+    }
+
+    /**
+     * 置顶 = 挪到最前面，不是打一个置顶标记。
+     *
+     * 用户明确说过"所有的置顶都是调整顺序而不是置顶状态"，所以这里断言的是**位置**，
+     * 不是某个 boolean。
+     */
+    @Test
+    public void 置顶把历史里那条挪到最前面() throws Exception {
+        PinyinInputMethod service = startService();
+        ClipboardHistory history = service.clipboardForTest();
+        history.add("早");
+        history.add("晚");
+        assertEquals("晚", history.get(0));
+
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(1));
+        service.clickClipboardMenuForTest("置顶");
+
+        assertEquals("置顶之后它排第一", "早", history.get(0));
+        android.widget.TextView first =
+                (android.widget.TextView) service.clipboardItemForTest(0);
+        assertNotNull("面板该重画过", first);
+        assertEquals("面板上第一条也换成它了", "早", first.getText().toString());
+    }
+
+    /** 收藏里置顶调整的是收藏那一份的顺序，历史那份不受影响。 */
+    @Test
+    public void 在收藏里置顶调整的是收藏顺序() throws Exception {
+        PinyinInputMethod service = startService();
+        ClipboardHistory history = service.clipboardForTest();
+        history.add("甲");
+        history.add("乙");
+        history.favorite("甲");
+        history.favorite("乙");
+        assertEquals(java.util.Arrays.asList("乙", "甲"), history.favorites());
+
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.toggleClipboardFavoritesForTest();
+        // 收藏列表里第 2 条是「甲」
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(1));
+        service.clickClipboardMenuForTest("置顶");
+
+        assertEquals("收藏里「甲」排到了第一", "甲", history.favorites().get(0));
+        assertEquals("历史顺序是另一份，它本来就该是「乙」在前", "乙", history.get(0));
+    }
+
+    // ------------------------------------------------------------ 剪贴板编辑 ----
+
+    /**
+     * 编辑浮层：预填原内容，改完保存，**两个名单一起变**。
+     *
+     * 同一条内容可能既在历史里又被收藏了，用户长按它点"编辑"想改的是"这条内容"，
+     * 不是"历史里的那一份"。只改一边会留下两份不一样的文本。
+     */
+    @Test
+    public void 编辑剪贴板内容两个名单一起改() throws Exception {
+        PinyinInputMethod service = startService();
+        ClipboardHistory history = service.clipboardForTest();
+        history.add("原来的内容");
+        history.favorite("原来的内容");
+        service.findInModifierBarForTest("clipboard").performClick();
+
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
+        service.clickClipboardMenuForTest("编辑");
+        assertTrue("编辑浮层该开着", service.clipboardEditShownForTest());
+        assertEquals("框里预填原来那条", "原来的内容", service.clipboardEditTextForTest());
+
+        service.clipboardEditBackspaceForTest();
+        assertEquals("退格删掉末尾一个字", "原来的内", service.clipboardEditTextForTest());
+
+        service.clipboardEditTypeForTest("容改过了");
+        service.clickClipboardEditSaveForTest();
+
+        assertFalse("保存后浮层收起来", service.clipboardEditShownForTest());
+        assertTrue("历史里改了：" + history.entries(),
+                history.entries().contains("原来的内容改过了"));
+        assertTrue("收藏里也改了", history.isFavorite("原来的内容改过了"));
+        assertFalse("旧的那条不该还留着", history.isFavorite("原来的内容"));
+    }
+
+    /** 改空了不让保存 —— 空条目粘出去什么也没有。 */
+    @Test
+    public void 编辑成空白不让保存() throws Exception {
+        PinyinInputMethod service = startService();
+        ClipboardHistory history = service.clipboardForTest();
+        history.add("甲");
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
+        service.clickClipboardMenuForTest("编辑");
+
+        service.clipboardEditBackspaceForTest();
+        assertEquals("框里空了", "", service.clipboardEditTextForTest());
+        service.clickClipboardEditSaveForTest();
+
+        assertTrue("原内容一个字都不该少", history.entries().contains("甲"));
+    }
+
+    /**
+     * 编辑浮层开着时，键盘打出来的字进浮层那个框，**不进宿主应用**。
+     *
+     * 这是"框里怎么打中文"的答案：拼音照常在下面拼、候选照常出，只是最后上屏的
+     * 地方换了个人。拦截点就在 commitText / commitCandidate 上（和替换浮层同一处）。
+     */
+    @Test
+    public void 编辑浮层里能打中文且不进宿主应用() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+        service.clipboardForTest().add("先有的内容");
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
+        service.clickClipboardMenuForTest("编辑");
+
+        for (char c : "jintian".toCharArray()) {
+            service.onLetter(c);
+        }
+        int index = service.currentCandidatesForTest().indexOf("今天");
+        assertTrue("候选里该有「今天」", index >= 0);
+        service.selectCandidateForTest(index);
+
+        assertTrue("选中的词该进编辑框，实际：" + service.clipboardEditTextForTest(),
+                service.clipboardEditTextForTest().contains("今天"));
+        assertTrue("一个字都不该漏进宿主应用，实际：" + committed, committed.isEmpty());
+    }
+
+    /** 编辑浮层开着时退格删框里的字，不动宿主应用。 */
+    @Test
+    public void 编辑浮层里退格删的是框里的字() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clipboardForTest().add("甲乙丙");
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
+        service.clickClipboardMenuForTest("编辑");
+
+        service.onBackspace();
+        assertEquals("退掉末尾那个字", "甲乙", service.clipboardEditTextForTest());
+        // 拼音串那一段优先：正在拼拼音时退的是拼音，框里一个都不动
+        for (char c : "ming".toCharArray()) {
+            service.onLetter(c);
+        }
+        service.onBackspace();
+        assertEquals("正在拼的该是 min", "min", service.composingForTest());
+        assertEquals("框里还是「甲乙」", "甲乙", service.clipboardEditTextForTest());
     }
 
     /** 顶栏那两个复制 / 粘贴作用在输入框上，和光标面板里那两个是一回事。 */
