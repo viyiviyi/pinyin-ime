@@ -8,6 +8,7 @@ import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.inputmethodservice.InputMethodService;
 import android.os.Handler;
 import android.os.Looper;
@@ -1268,15 +1269,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             // 手指从右边划过来顺手，也不占左边标题的位置
             toolBar.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
             if (panel == PANEL_CLIPBOARD) {
+                // 历史 / 收藏两个名单的开关。**排在「复制」「粘贴」左边** —— 这一排
+                // 是从右往左数的：最右边是「返回键盘」，往左依次是被用得最多的操作。
+                // 收藏是空的时候也让它点得动：点进去那句提示正好告诉用户"长按一条
+                // 就能收藏"，藏起来他就永远不知道有这功能。
+                addPanelBarButton(clipboardShowingFavorites ? "收起收藏" : "收藏",
+                        v -> toggleClipboardFavorites());
                 // 在剪贴板面板里翻到一条想先复制走的、或者想直接粘一条出来，
                 // 不用先退回光标面板去够那两个键
                 addPanelBarButton("复制", v -> contextMenu(android.R.id.copy));
                 addPanelBarButton("粘贴", v -> contextMenu(android.R.id.paste));
-                // 历史 / 收藏两个名单的开关。收藏是空的时候也让它点得动 ——
-                // 点进去那句提示正好告诉用户"长按一条就能收藏"，藏起来他就永远
-                // 不知道有这功能
-                addPanelBarButton(clipboardShowingFavorites ? "收起收藏" : "收藏",
-                        v -> toggleClipboardFavorites());
             }
             if (panel == PANEL_CURSOR) {
                 // 光标面板里原来那个「粘贴」键搬到这儿了：一个图标，点一下就把剪贴板
@@ -1441,10 +1443,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setPadding(dp(14), dp(4), dp(14), dp(4));
         if (candidate.appPreferred) {
             // 在当前应用里特别常用的词，底色浅一点
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(theme.candidateHighlight);
-            bg.setCornerRadius(dp(6));
-            view.setBackground(bg);
+            view.setBackground(candidateHighlightBackground(theme.candidateHighlight, dp(1)));
         }
         view.setTag(TAG_CANDIDATE);
         view.setOnClickListener(v -> commitCandidate(candidate));
@@ -1452,6 +1451,28 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     // -------------------------------------------------------- 键盘区的面板 ----
+
+    /**
+     * 候选词那块底色的画法：**左右各收 3dp**，相邻两个候选之间才有缝。
+     *
+     * 候选是一个挨一个排的（没有外边距，见 {@link #layoutCandidateBar}），背景铺满
+     * 整个 View 的话，连着两个带底色的候选会糊成一条色带，看不出是几个词 ——
+     * 用户报的正是这个（"两个紧挨着的候选的背景色之间缺少间隔"）。
+     *
+     * 收窄的是**背景**不是 View：View 的 padding、宽度和点击范围一点没动，所以
+     * 候选栏的排版和原来完全一样，只是色块两边各让出 3dp。
+     *
+     * @param highlightColor 底色（{@code ImeTheme.candidateHighlight}）
+     * @param density        1dp 等于几个像素
+     */
+    static android.graphics.drawable.Drawable candidateHighlightBackground(
+            int highlightColor, float density) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(highlightColor);
+        bg.setCornerRadius(6 * density);
+        int inset = Math.round(3 * density);
+        return new InsetDrawable(bg, inset, 0, inset, 0);
+    }
 
     /**
      * 把键盘区换成某一块。
@@ -2111,7 +2132,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 字的来源只有一条：底下那个自绘键盘，由 {@link #insertIntoReplaceBox} 塞进来。
      */
     private EditText newReplaceBox(String hint) {
-        EditText box = new EditText(this);
+        // 用自己画的输入框：输入法窗口拿不到真焦点，系统永远不会画光标
+        // （见 PopupEditText 的说明）。两个浮层（内容替换、剪贴板编辑）都走这里。
+        EditText box = new PopupEditText(this);
         box.setHint(hint);
         box.setSingleLine(true);
         box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
@@ -4361,6 +4384,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 浮层里那个框现在的文字。 */
     String clipboardEditTextForTest() {
         return clipboardEditBox == null ? "" : clipboardEditBox.getText().toString();
+    }
+
+    /** 编辑浮层里那个输入框本身（测它是不是会自己画光标的那种）。 */
+    View clipboardEditBoxForTest() {
+        return clipboardEditBox;
     }
 
     void clipboardEditTypeForTest(String text) {

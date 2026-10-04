@@ -11,8 +11,10 @@ import static org.robolectric.Shadows.shadowOf;
 import android.app.Application;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.InsetDrawable;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.MotionEvent;
@@ -3791,8 +3793,9 @@ public class PinyinImeAndroidTest {
         service.findInModifierBarForTest("clipboard").performClick();
         assertEquals("clipboard", service.activePanelForTest());
 
-        assertEquals("这一排该是复制、粘贴、收藏、返回键盘：" + service.visibleToolsForTest(),
-                java.util.Arrays.asList("复制", "粘贴", "收藏", "返回键盘"),
+        assertEquals("这一排该是收藏、复制、粘贴、返回键盘（收藏在最左边）："
+                        + service.visibleToolsForTest(),
+                java.util.Arrays.asList("收藏", "复制", "粘贴", "返回键盘"),
                 service.visibleToolsForTest());
 
         service.clickToolForTest("返回键盘");
@@ -4420,5 +4423,66 @@ public class PinyinImeAndroidTest {
                 service.rootViewForTest().getPaddingLeft());
         assertTrue("按钮该变回「悬浮键盘」：" + service.visibleToolsForTest(),
                 service.visibleToolsForTest().contains("悬浮键盘"));
+    }
+
+    // ------------------------------------------------------ 带底色的候选 ----
+
+    /**
+     * 带底色的候选之间必须留出缝。
+     *
+     * 用户报的是"两个紧挨着的候选的背景色之间缺少间隔"。候选是一个挨一个排的，
+     * 背景铺满整个 View 的话，连着两个带底色的候选会糊成一条色带，看不出是几个词。
+     *
+     * 判据落在背景自己身上：它得是一个"往里收过"的 drawable，左右各 3dp。
+     * 收窄的是背景不是 View —— 候选的宽度和点击范围一点没变（见
+     * layoutCandidateBar，它按 View 的测量宽度排版）。
+     */
+    @Test
+    public void 带底色的候选之间留出间隔() {
+        Drawable bg = PinyinInputMethod.candidateHighlightBackground(0x33FF8800, 2f);
+        assertTrue("底色得是往里收过的，否则相邻两个候选会连成一片：" + bg,
+                bg instanceof InsetDrawable);
+        Rect padding = new Rect();
+        bg.getPadding(padding);
+        assertEquals("左边收 3dp（密度 2 就是 6px）", 6, padding.left);
+        assertEquals("右边同样收 3dp", 6, padding.right);
+        assertEquals("上下不收，色块高度不变", 0, padding.top);
+        assertEquals(0, padding.bottom);
+    }
+
+    // ------------------------------------------------------ 浮层的光标 ----
+
+    /**
+     * 两个浮层的输入框都得是"会自己画光标"的那种。
+     *
+     * 系统画不出来，这不是样式问题是机制问题：这两个框为了不变成输入目标，是
+     * TYPE_NULL + keyListener 置空的（输入法自己的窗口里放真的可编辑 EditText，
+     * 系统会把它当成输入目标，而输入目标恰恰是输入法自己）。而系统画光标的前提是
+     * "可编辑 **且** 有焦点"——输入法窗口本身是 FLAG_NOT_FOCUSABLE，里面的 View
+     * 永远拿不到真焦点。所以光标只能自己画，见 {@link PopupEditText}。
+     *
+     * 这条测试钉的是"两个框都换成了自己画的那种"，不是"画得好不好看"。
+     */
+    @Test
+    public void 两个浮层的输入框都会自己画光标() throws Exception {
+        PinyinInputMethod service = startService();
+
+        // 内容替换浮层：上面那个查找框和下面那个替换框
+        openReplace(service, hostField("今天的天气", 0, 2));
+        assertTrue("替换浮层的输入框该会自己画光标，实际是 "
+                        + service.replaceFindBoxForTest().getClass().getSimpleName(),
+                service.replaceFindBoxForTest() instanceof PopupEditText);
+
+        service.clickReplaceBackForTest();
+
+        // 剪贴板编辑浮层
+        service.clipboardForTest().add("要改的一条内容");
+        service.findInModifierBarForTest("clipboard").performClick();
+        service.longPressClipboardItemForTest(service.clipboardItemForTest(0));
+        service.clickClipboardMenuForTest("编辑");
+        assertTrue("编辑浮层该开着", service.clipboardEditShownForTest());
+        assertTrue("剪贴板编辑框该会自己画光标，实际是 "
+                        + service.clipboardEditBoxForTest().getClass().getSimpleName(),
+                service.clipboardEditBoxForTest() instanceof PopupEditText);
     }
 }
