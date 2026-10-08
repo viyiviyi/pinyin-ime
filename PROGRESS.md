@@ -16,16 +16,16 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.69**（`versionCode 70`） |
-| 测试 | **344 个**（engine 138 + Android 层 206），全绿 |
+| 当前版本 | **1.0.70**（`versionCode 71`） |
+| 测试 | **351 个**（engine 138 + Android 层 213），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
-| 最新提交 | `29f4a32`，tag `v1.0.69`，工作区干净 |
+| 最新提交 | `1bcb78c`，tag `v1.0.70`，工作区干净 |
 
 装到手机（同一个 keystore，可以直接覆盖安装）：
 
 ```
-adb install -r X:\apks\pinyin-ime-1.0.69-release.apk
+adb install -r X:\apks\pinyin-ime-1.0.70-release.apk
 ```
 
 ---
@@ -51,6 +51,7 @@ adb install -r X:\apks\pinyin-ime-1.0.69-release.apk
 | 1.0.67 | 收藏按钮挪到复制左边；候选底色之间留缝；浮层输入框自绘光标 | `cd97ae3` |
 | 1.0.68 | 剪贴板编辑改成独立界面（浮层里自绘的光标点不了） | `50f1e55` |
 | 1.0.69 | **修 1.0.67 引入的 bug**：候选底色把候选自己的左右留白也改掉了 | `29f4a32` |
+| 1.0.70 | 键盘多点触控（按 pointerId 跟踪、按按下顺序出字）；横屏两端各留一个导航栏厚度 | `1bcb78c` |
 
 > 说明：1.0.69 那次是用户当场报的紧急修复，改完直接修、验证、出包，
 > **没有建计划树节点**（别的版本都有）。这里补记，免得以后翻计划树以为漏了一版。
@@ -212,6 +213,10 @@ static final class CandidateHighlightDrawable extends InsetDrawable {
    输入框。这是独立界面的固有代价（见 3.4），别的输入法也这样。
 6. **光标粗细（2dp）和闪烁节奏（500ms）是写死的**，不跟随系统主题 ——
    只影响替换浮层那两个框。
+7. **横屏"两端各留一个导航栏厚度"没有在真机上验证过。** 做的时候这台机器上没有连接
+   设备（`adb devices` 是空的）。单元测试能证明按键边界确实往里退了、两端对称、键盘
+   底色仍然铺满；但**窗口能不能真的盖到导航栏下面取决于系统对 IME 窗口的处置**，
+   装上之后才算数。如果哪端还是不对称，需要的是实际现象（哪端多了或少了、大概多宽）。
 
 ---
 
