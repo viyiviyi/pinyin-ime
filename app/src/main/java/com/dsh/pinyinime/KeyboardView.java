@@ -8,6 +8,7 @@ import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.AttributeSet;
+import android.util.DisplayMetrics;
 import android.view.MotionEvent;
 import android.view.View;
 
@@ -519,6 +520,17 @@ public class KeyboardView extends View {
     /** 下边两个角的圆角半径（dp）。悬浮键盘时用，0 表示直角。 */
     private int bottomRadiusDp;
 
+    /**
+     * 横屏时两端各要留出多宽（像素）。0 表示不留。切横竖屏时由上层告诉它。
+     *
+     * 留的是**一个导航栏的厚度** —— 横屏时导航栏在屏幕的一侧，只有那一侧自然
+     * 让出了空白，另一侧按键一直顶到屏幕边，看着是歪的。见 {@link #updateSideInsets}。
+     */
+    private int landscapeGutterPx;
+    /** 实际算出来的左右内缩（像素）。摆键用它，见 {@link #updateSideInsets}。 */
+    private int sideInsetLeft;
+    private int sideInsetRight;
+
     private Listener listener;
     private boolean shifted;
     private boolean english;
@@ -553,18 +565,65 @@ public class KeyboardView extends View {
     private float gridRight;
     /** 曾经输入过的符号，最近的在最前面。 */
     private final Deque<String> recentSymbols = new ArrayDeque<>();
-    /** 手指按下时按到的键。整段手势都以它为参照，不跟着手指跑。 */
+    /**
+     * 网格页那一次触摸按到的键。**只有网格页用这一份**（它是一张符号表，
+     * 没有多指连打的需求，逻辑也复杂得多）；主键盘那三页用下面的 {@link #fingers}。
+     */
     private Key downKey;
-    /** 手指当前所在（用来画高亮）。 */
+    /** 网格页手指当前所在（用来画高亮）。 */
     private Key pressedKey;
     private float rowHeight;
     private float keyGap;
 
-    /** 手指按下的位置和"往哪边推出了多远"，用来判断上滑 / 下滑。 */
+    /** 网格页那一次触摸：按下的位置和"往哪边推出了多远"，用来判断上滑 / 下滑。 */
     private float downY;
-    /** 这次手势已经判成了哪一边。见 {@link #SWIPE_NONE} 那几个常量。 */
+    /** 网格页那次手势已经判成了哪一边。见 {@link #SWIPE_NONE} 那几个常量。 */
     private int swipeDir = SWIPE_NONE;
     private float swipeThreshold;
+
+    /**
+     * 正按着键盘的手指，**按按下的先后顺序**排。
+     *
+     * 主键盘（字母、数字、符号三页）的每一次触摸都在这儿留一条记录。原来这些状态
+     * 是单份的（就是上面那组字段），于是多指一起打字时，第二根手指按下来会把第一根的
+     * 痕迹冲掉；更糟的是 `ACTION_POINTER_DOWN` 根本没接，直接落到 `default` 交给了
+     * super —— **后按下的那个键完全不会触发**。用户报的就是这个：
+     * "前一个按下还没抬起，下一个就按下，此时后一个按下的键并没有触发。"
+     *
+     * 列表有序这一点本身就是"先按下的先触发"的依据：新手指按下来时先把已有的手指
+     * 各自结算掉（见 {@link #settlePendingFingers}），新手指再排队进场。
+     */
+    private final List<Finger> fingers = new ArrayList<>();
+
+    /**
+     * 一根手指从按下到抬起的全部状态。
+     *
+     * 为什么不能所有手指共用一份：每根手指按的键、从哪个高度按下去、有没有滑出去、
+     * 有没有开始连发，全是各管各的。混在一起就会出现"第二根手指把第一根的高亮顶掉"、
+     * "松手时拿错了键"这两类问题。
+     */
+    private static final class Finger {
+        /** 系统给的指针 id，用来在 MOVE / UP 里认出这是哪根手指。 */
+        final int pointerId;
+        /** 按下时按到的键。整段手势以它为参照，不跟着手指跑。 */
+        Key downKey;
+        /** 手指当前所在（用来画高亮）。 */
+        Key pressedKey;
+        /** 按下时的 y 坐标。 */
+        float downY;
+        /** 这次手势已经判成了哪一边。 */
+        int swipeDir = SWIPE_NONE;
+        /** 长按连发已经触发过 —— 松手时不再补那一下，否则每次都多删一个。 */
+        boolean repeated;
+        /** 已经结算过了（字已经出去）。无论是自己抬起的还是被后来的手指顶掉的。 */
+        boolean settled;
+        /** 这根手指的长按连发任务。 */
+        Runnable repeatTask;
+
+        Finger(int pointerId) {
+            this.pointerId = pointerId;
+        }
+    }
 
     /** 长按多久之后开始连续触发。 */
     private static final long REPEAT_START_DELAY_MS = 400L;
@@ -572,9 +631,6 @@ public class KeyboardView extends View {
     private static final long REPEAT_INTERVAL_MS = 55L;
 
     private final Handler repeatHandler = new Handler(Looper.getMainLooper());
-    private Runnable repeatTask;
-    /** 这一次长按有没有真的连续触发过。触发过的话，抬手时就不再补一下了。 */
-    private boolean repeated;
 
     public KeyboardView(Context context) {
         this(context, null);
@@ -738,8 +794,61 @@ public class KeyboardView extends View {
             keyGap = rowHeight * 0.09f;
             swipeThreshold = rowHeight * 0.35f;
         }
+        updateSideInsets();
         layoutKeys(w, h);
         textPaint.setTextSize(rowHeight * 0.42f);
+    }
+
+    /** 横屏时两端各留多宽（像素）。0 表示不留。 */
+    public void setLandscapeGutter(int px) {
+        if (landscapeGutterPx == px) {
+            return;
+        }
+        landscapeGutterPx = px;
+        updateSideInsets();
+    }
+
+    /**
+     * 按**屏幕**坐标算出左右各要内缩多少，好让按键在屏幕上左右对称。
+     *
+     * 为什么不干脆在窗口里左右各缩一份：不同机器对横屏导航栏的处理不一样 ——
+     * 有的机器输入法窗口铺满整屏（导航栏盖在它上面），有的机器窗口会主动让开
+     * 那一段。窗口要是已经让开了、我们再左右各缩一份，就变成一头一个 gutter、
+     * 另一头两个，还是歪的。所以这里量的是"键盘离屏幕左右边缘各有多远"，各自
+     * 补到 gutter 为止 —— 两种情况都会得到"视觉上两端各留一个 gutter"。
+     */
+    private void updateSideInsets() {
+        int left = 0;
+        int right = 0;
+        if (landscapeGutterPx > 0 && getWidth() > 0) {
+            int[] location = new int[2];
+            getLocationOnScreen(location);
+            DisplayMetrics metrics = getResources().getDisplayMetrics();
+            // 横屏时屏幕的"宽"是长边
+            int screenWidth = Math.max(metrics.widthPixels, metrics.heightPixels);
+            int leftGap = Math.max(0, location[0]);
+            int rightGap = Math.max(0, screenWidth - location[0] - getWidth());
+            left = Math.max(0, landscapeGutterPx - leftGap);
+            right = Math.max(0, landscapeGutterPx - rightGap);
+        }
+        if (left == sideInsetLeft && right == sideInsetRight) {
+            return;
+        }
+        sideInsetLeft = left;
+        sideInsetRight = right;
+        if (getWidth() > 0) {
+            layoutKeys(getWidth(), getHeight());
+        }
+        invalidate();
+    }
+
+    /** 按键区域左右各内缩了多少（像素）。给测试用。 */
+    int sideInsetLeftForTest() {
+        return sideInsetLeft;
+    }
+
+    int sideInsetRightForTest() {
+        return sideInsetRight;
     }
 
     private void layoutKeys(int width, int height) {
@@ -752,11 +861,13 @@ public class KeyboardView extends View {
             layoutGrid(width, height);
             return;
         }
+        // 两端留白之后，真正能摆键的是中间那一段
+        int usable = Math.max(0, width - sideInsetLeft - sideInsetRight);
         for (int r = 0; r < activeLayout.length; r++) {
             KeySpec[] row = activeLayout[r];
             // 底排的宽度是照着它上面那一排反推的，不能直接用表里的权重
             if (r > 0 && r == activeLayout.length - 1) {
-                row = bottomRowSpecs(row, activeLayout[r - 1], width);
+                row = bottomRowSpecs(row, activeLayout[r - 1], usable);
             }
             float top = r * rowHeight + keyGap;
             float bottom = (r + 1) * rowHeight - keyGap;
@@ -776,8 +887,11 @@ public class KeyboardView extends View {
      */
     private void layoutRow(KeySpec[] row, float top, float bottom, int width,
                            boolean bottomRow) {
+        // 横屏两端各留一个导航栏厚度：留白之内不摆键，键盘的底色照旧铺满整条
+        float left = sideInsetLeft;
+        float usable = Math.max(0, width - sideInsetLeft - sideInsetRight);
         if (!split) {
-            layoutGroup(row, 0, row.length, 0f, width, top, bottom);
+            layoutGroup(row, 0, row.length, left, usable, top, bottom);
             return;
         }
         // 按权重切还是按个数切：字母排的键宽窄不一样（`a` `l` `⌫` 是加宽的），
@@ -787,10 +901,10 @@ public class KeyboardView extends View {
         int cut = bottomRow ? (row.length + 1) / 2 : splitPoint(row);
         // 中间那道缝取屏宽的一小截。这不是"顺手留的间距"，是**够不着的那条带**：
         // 太窄（只是键缝的三倍）两个半边会贴到中间，拆分就白拆了。
-        float gap = Math.max(keyGap * 3f, width * SPLIT_GAP_RATIO);
-        float halfWidth = (width - gap) / 2f;
-        layoutGroup(row, 0, cut, 0f, halfWidth, top, bottom);
-        layoutGroup(row, cut, row.length, halfWidth + gap, halfWidth, top, bottom);
+        float gap = Math.max(keyGap * 3f, usable * SPLIT_GAP_RATIO);
+        float halfWidth = (usable - gap) / 2f;
+        layoutGroup(row, 0, cut, left, halfWidth, top, bottom);
+        layoutGroup(row, cut, row.length, left + halfWidth + gap, halfWidth, top, bottom);
     }
 
     /** 中间那条"够不着的带"占屏宽的比例。 */
@@ -1294,14 +1408,14 @@ public class KeyboardView extends View {
                          boolean highlighted) {
         // 功能键（负数和零码）用另一套底色，一眼能认出来
         boolean special = key.code < 0 || key.code == 0;
-        boolean swipingUp = key == pressedKey && swipeDir == SWIPE_UP && key.swipeLabel != null;
-        boolean swipingDown = key == pressedKey && swipeDir == SWIPE_DOWN
+        boolean swipingUp = swipeDirOf(key) == SWIPE_UP && key.swipeLabel != null;
+        boolean swipingDown = swipeDirOf(key) == SWIPE_DOWN
                 && key.downLabel != null;
         boolean swiping = swipingUp || swipingDown;
         // 英文模式下中英键整键高亮：光靠一个字变化太容易看漏
         boolean englishMode = key.code == CODE_LANGUAGE && english;
         keyPaint.setColor(swiping || highlighted || englishMode ? theme.keySwipe
-                : (key == pressedKey ? theme.keyPressed
+                : (isPressed(key) ? theme.keyPressed
                 : (special ? theme.specialKey : theme.key)));
         canvas.drawRoundRect(key.bounds, radius, radius, keyPaint);
         textPaint.setColor(highlighted || englishMode ? theme.accent : theme.keyText);
@@ -1446,112 +1560,217 @@ public class KeyboardView extends View {
         }
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                downKey = keyAt(event.getX(), event.getY());
-                pressedKey = downKey;
-                downY = event.getY();
-                swipeDir = SWIPE_NONE;
-                repeated = false;
-                if (repeats(downKey)) {
-                    startRepeat(downKey);
-                }
-                invalidate();
-                // 一律消费掉这次按下。返回 false 的话后面的 MOVE/UP 就不会再送到
-                // 这个 View 上，这一次点击就彻底丢了 —— 宁可接住什么都不做，
-                // 也不能让它掉在地上
-                return true;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                return onFingerDown(event);
 
             case MotionEvent.ACTION_MOVE:
-                // 先判滑动，再更新高亮。
-                //
-                // 顺序不能反，而且要用 downKey（按下时那个键）而不是 pressedKey：
-                // 手指一滑就会跑出按键的上下范围，如果拿"当前位置的键"去判，
-                // 那多半已经是别的行甚至 null 了，滑动永远判不出来。
-                // 横向也得还在这个键的范围内 —— 往旁边拖是"改主意"，不是滑动。
-                if (swipeDir == SWIPE_NONE && downKey != null
-                        && event.getX() >= downKey.bounds.left - keyGap
-                        && event.getX() <= downKey.bounds.right + keyGap) {
-                    if ((downKey.swipeLabel != null || downKey.swipeCode != 0)
-                            && downY - event.getY() > swipeThreshold) {
-                        swipeDir = SWIPE_UP;
-                    } else if (downKey.downLabel != null
-                            && event.getY() - downY > swipeThreshold) {
-                        swipeDir = SWIPE_DOWN;
-                    }
-                    if (swipeDir != SWIPE_NONE) {
-                        invalidate();
-                        return true;
-                    }
-                }
-                if (swipeDir == SWIPE_NONE) {
-                    Key current = keyAt(event.getX(), event.getY());
-                    if (current != pressedKey) {
-                        pressedKey = current;
-                        invalidate();
-                    }
-                    // 手指挪到别的键上了，就别再接着连删了
-                    if (current != downKey) {
-                        stopRepeat();
-                    }
-                }
-                return true;
+                return onFingersMove(event);
 
             case MotionEvent.ACTION_UP:
-                Key down = downKey;
-                int dir = swipeDir;
-                boolean alreadyRepeated = repeated;
-                downKey = null;
-                pressedKey = null;
-                swipeDir = SWIPE_NONE;
-                repeated = false;
-                stopRepeat();
-                invalidate();
-                if (down == null) {
-                    return true;
-                }
-                int quoted = quoteFor(down, dir);
-                if (dir == SWIPE_UP && down.swipeCode != 0) {
-                    // 上滑绑的是动作（比如逗号上滑开数字键盘），不是字符
-                    handleSwipeAction(down.swipeCode);
-                } else if (dir == SWIPE_UP && down.swipeLabel != null) {
-                    // 滑动用"按下时那个键"，手指现在跑到哪了不重要
-                    if (listener != null) {
-                        listener.onSwipe(swipeOutputOf(down));
-                    }
-                    if (quoted != QUOTE_NONE) {
-                        flipQuote(quoted);
-                    }
-                } else if (dir == SWIPE_DOWN && down.downLabel != null) {
-                    String text = swipeDownOutputOf(down);
-                    if (listener != null && text != null) {
-                        listener.onSwipe(text);
-                    }
-                    if (quoted != QUOTE_NONE) {
-                        flipQuote(quoted);
-                    }
-                } else if (!alreadyRepeated) {
-                    // 普通按下：用手指松开时所在的那个键。
-                    // 横向或纵向挪到别的键都是"改主意了"，滑到哪个键就出哪个 ——
-                    // 滑动在上面已经拦掉了，走不到这里。
-                    //
-                    // 长按连发过的就不再补这一下，否则每次松手都会多删一个。
-                    Key released = keyAt(event.getX(), event.getY());
-                    if (released != null) {
-                        fire(released);
-                    }
-                }
-                return true;
+            case MotionEvent.ACTION_POINTER_UP:
+                return onFingerUp(event);
 
             case MotionEvent.ACTION_CANCEL:
-                downKey = null;
-                pressedKey = null;
-                swipeDir = SWIPE_NONE;
-                repeated = false;
-                stopRepeat();
-                invalidate();
+                cancelFingers();
                 return true;
             default:
                 return super.onTouchEvent(event);
         }
+    }
+
+    /**
+     * 一根手指按下来了。
+     *
+     * `ACTION_POINTER_DOWN` 是"第二根及以后的手指"。原来这一支根本没接，落到
+     * `default` 交给了 super —— 多指打字时后按下的键因此完全没有反应，这正是
+     * 用户报的那个问题。
+     */
+    private boolean onFingerDown(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            // 新的一次触摸：上一次万一有残留（比如 CANCEL 没送到）先清干净
+            cancelFingers();
+        } else {
+            // 还有手指按着的时候又按下一根 —— 用户显然是在连着打字。
+            // 先把前面那些结算掉，出字的顺序就永远是按下的顺序。
+            settlePendingFingers();
+        }
+        int index = event.getActionIndex();
+        Finger finger = new Finger(event.getPointerId(index));
+        finger.downKey = keyAt(event.getX(index), event.getY(index));
+        finger.pressedKey = finger.downKey;
+        finger.downY = event.getY(index);
+        fingers.add(finger);
+        if (repeats(finger.downKey)) {
+            startRepeat(finger);
+        }
+        invalidate();
+        // 一律消费掉这次按下。返回 false 的话后面的 MOVE/UP 就不会再送到
+        // 这个 View 上，这一次点击就彻底丢了 —— 宁可接住什么都不做，
+        // 也不能让它掉在地上
+        return true;
+    }
+
+    /** 手指动了：每根手指各判各的，滑动用它**自己**按下的那个键做参照。 */
+    private boolean onFingersMove(MotionEvent event) {
+        for (int i = 0; i < event.getPointerCount(); i++) {
+            Finger finger = fingerOf(event.getPointerId(i));
+            if (finger != null) {
+                trackFinger(finger, event.getX(i), event.getY(i));
+            }
+        }
+        invalidate();
+        return true;
+    }
+
+    /**
+     * 一根手指动手的过程：先判滑动，再跟高亮。
+     *
+     * 顺序不能反，而且要用 downKey（这根手指按下时那个键）而不是它现在所在的键：
+     * 手指一滑就会跑出按键的上下范围，如果拿"当前位置的键"去判，那多半已经是别的行
+     * 甚至 null 了，滑动永远判不出来。横向也得还在这个键的范围内 —— 往旁边拖是
+     * "改主意"，不是滑动。
+     */
+    private void trackFinger(Finger finger, float x, float y) {
+        Key down = finger.downKey;
+        if (finger.swipeDir == SWIPE_NONE && down != null
+                && x >= down.bounds.left - keyGap
+                && x <= down.bounds.right + keyGap) {
+            if ((down.swipeLabel != null || down.swipeCode != 0)
+                    && finger.downY - y > swipeThreshold) {
+                finger.swipeDir = SWIPE_UP;
+            } else if (down.downLabel != null && y - finger.downY > swipeThreshold) {
+                finger.swipeDir = SWIPE_DOWN;
+            }
+            if (finger.swipeDir != SWIPE_NONE) {
+                return;
+            }
+        }
+        if (finger.swipeDir == SWIPE_NONE) {
+            Key current = keyAt(x, y);
+            if (current != finger.pressedKey) {
+                finger.pressedKey = current;
+            }
+            // 手指挪到别的键上了，就别再接着连删了
+            if (current != finger.downKey) {
+                stopRepeat(finger);
+            }
+        }
+    }
+
+    /** 一根手指抬起来了：结算它（出字），并把它从列表里去掉。 */
+    private boolean onFingerUp(MotionEvent event) {
+        Finger finger = fingerOf(event.getPointerId(event.getActionIndex()));
+        if (finger != null) {
+            settleFinger(finger);
+        }
+        invalidate();
+        return true;
+    }
+
+    /**
+     * 结算一根手指：把它按住的那个键真的触发出去。
+     *
+     * 触发的是**这根手指自己**按的那个键（`downKey` / `pressedKey`），不是"当前事件
+     * 位置上的键" —— 多指同时在按的时候，后者根本不知道该听谁的。
+     */
+    private void settleFinger(Finger finger) {
+        if (finger.settled) {
+            return;
+        }
+        finger.settled = true;
+        stopRepeat(finger);
+        fingers.remove(finger);
+        Key down = finger.downKey;
+        if (down == null) {
+            return;
+        }
+        int dir = finger.swipeDir;
+        int quoted = quoteFor(down, dir);
+        if (dir == SWIPE_UP && down.swipeCode != 0) {
+            // 上滑绑的是动作（比如逗号上滑开数字键盘），不是字符
+            handleSwipeAction(down.swipeCode);
+        } else if (dir == SWIPE_UP && down.swipeLabel != null) {
+            // 滑动用"按下时那个键"，手指现在跑到哪了不重要
+            if (listener != null) {
+                listener.onSwipe(swipeOutputOf(down));
+            }
+            if (quoted != QUOTE_NONE) {
+                flipQuote(quoted);
+            }
+        } else if (dir == SWIPE_DOWN && down.downLabel != null) {
+            String text = swipeDownOutputOf(down);
+            if (listener != null && text != null) {
+                listener.onSwipe(text);
+            }
+            if (quoted != QUOTE_NONE) {
+                flipQuote(quoted);
+            }
+        } else if (!finger.repeated) {
+            // 普通按下：出这根手指最后落在的那个键。
+            // 横向或纵向挪到别的键都是"改主意了"，挪到哪个键就出哪个 ——
+            // 滑动在上面已经拦掉了，走不到这里。
+            //
+            // 长按连发过的就不再补这一下，否则每次松手都会多删一个。
+            fire(finger.pressedKey == null ? down : finger.pressedKey);
+        }
+    }
+
+    /**
+     * 把还按着的手指**按按下顺序**全部结算掉。
+     *
+     * 只在一个时候调用：又有一根新手指按了下来。这时候用户显然是在连打，前一根
+     * 手指按下的键就该先出字 —— 等它抬起来再出，一来晚了，二来如果两根手指的
+     * 抬起顺序反了，打出来的字就是反的。用户要的"先按下的先触发"落在这里。
+     */
+    private void settlePendingFingers() {
+        while (!fingers.isEmpty()) {
+            settleFinger(fingers.get(0));
+        }
+    }
+
+    /** 这次触摸作废：全部丢掉，一个都不触发。 */
+    private void cancelFingers() {
+        for (Finger finger : fingers) {
+            finger.settled = true;
+            stopRepeat(finger);
+        }
+        fingers.clear();
+        invalidate();
+    }
+
+    private Finger fingerOf(int pointerId) {
+        for (Finger finger : fingers) {
+            if (finger.pointerId == pointerId) {
+                return finger;
+            }
+        }
+        return null;
+    }
+
+    /** 按住这个键的那根手指正在往哪边滑（没有就是 NONE）。绘制时用。 */
+    private int swipeDirOf(Key key) {
+        if (key == pressedKey) {
+            return swipeDir;                    // 网格页那一份
+        }
+        for (Finger finger : fingers) {
+            if (finger.pressedKey == key) {
+                return finger.swipeDir;
+            }
+        }
+        return SWIPE_NONE;
+    }
+
+    /** 这个键现在有没有被手指按着（绘制高亮用）。多指时可能同时有好几个。 */
+    private boolean isPressed(Key key) {
+        if (key == pressedKey) {
+            return true;                        // 网格页那一份
+        }
+        for (Finger finger : fingers) {
+            if (finger.pressedKey == key) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Key keyAt(float x, float y) {
@@ -1709,35 +1928,46 @@ public class KeyboardView extends View {
     /**
      * 开始计时。先等 {@link #REPEAT_START_DELAY_MS} 毫秒 —— 这个延迟不能省：
      * 一按下去就狂奔的话，用户想删一个字结果删了一串。
+     *
+     * 计时器挂在**这根手指**身上（而不是键盘全局一个）：多指一起按的时候，
+     * 每根手指的连发是各管各的，谁抬起来就停谁的。
      */
-    private void startRepeat(final Key key) {
-        stopRepeat();
-        repeatTask = new Runnable() {
+    private void startRepeat(final Finger finger) {
+        stopRepeat(finger);
+        finger.repeatTask = new Runnable() {
             @Override
             public void run() {
-                // 手指可能已经挪走、或者这次触摸已经结束了
-                if (downKey != key || listener == null) {
+                // 手指可能已经挪走、已经被后来的手指顶掉、或者这次触摸已经结束了
+                if (finger.settled || !fingers.contains(finger) || listener == null) {
                     return;
                 }
-                repeated = true;
+                finger.repeated = true;
                 listener.onBackspace();
                 repeatHandler.postDelayed(this, REPEAT_INTERVAL_MS);
             }
         };
-        repeatHandler.postDelayed(repeatTask, REPEAT_START_DELAY_MS);
+        repeatHandler.postDelayed(finger.repeatTask, REPEAT_START_DELAY_MS);
     }
 
-    private void stopRepeat() {
-        if (repeatTask != null) {
-            repeatHandler.removeCallbacks(repeatTask);
-            repeatTask = null;
+    private void stopRepeat(Finger finger) {
+        if (finger.repeatTask != null) {
+            repeatHandler.removeCallbacks(finger.repeatTask);
+            finger.repeatTask = null;
+        }
+    }
+
+    /** 停掉所有手指的连发。 */
+    private void stopAllRepeats() {
+        for (Finger finger : fingers) {
+            stopRepeat(finger);
         }
     }
 
     @Override
     protected void onDetachedFromWindow() {
         // 键盘收起来了，别让定时器还攥着这个 View 不放
-        stopRepeat();
+        stopAllRepeats();
+        cancelFingers();
         downKey = null;
         pressedKey = null;
         super.onDetachedFromWindow();
@@ -1864,7 +2094,8 @@ public class KeyboardView extends View {
         gridTab = bounded;
         // 换了内容就从头看，别停在上一屏的滚动位置上
         gridScroll = 0f;
-        stopRepeat();
+        stopAllRepeats();
+        cancelFingers();
         downKey = null;
         pressedKey = null;
         if (getWidth() > 0) {
@@ -1882,11 +2113,11 @@ public class KeyboardView extends View {
         activeLayout = LETTERS_LAYOUT;
         // 换页会把按键对象整个换掉，之前按下和高亮的那些引用就悬空了，
         // 长按连发的定时器也可能正指着退格 —— 一并清掉
-        stopRepeat();
+        stopAllRepeats();
+        cancelFingers();
         downKey = null;
         pressedKey = null;
         swipeDir = SWIPE_NONE;
-        repeated = false;
         gridScrolling = false;
         requestLayout();
         invalidate();

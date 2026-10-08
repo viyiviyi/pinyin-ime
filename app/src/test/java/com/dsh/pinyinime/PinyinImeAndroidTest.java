@@ -18,6 +18,7 @@ import android.graphics.drawable.InsetDrawable;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.TypedValue;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -1556,6 +1557,221 @@ public class PinyinImeAndroidTest {
         view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, x, y + 20, 0));
 
         assertEquals("只往下挪一点点，该按普通字母处理", "letter:k", events.get(0));
+    }
+
+    // ------------------------------------------------------ 多点触控 ----
+
+    /**
+     * 两根手指分开按两个键，**两个都要出字**，而且顺序按按下的先后。
+     *
+     * 用户报的是："多个手指在打字时可能出现前一个按下还没抬起，下一个就按下的情况，
+     * 此时后一个按下的键并没有触发。"（复现：改动前第二根手指那条断言就红，
+     * 原因是 `ACTION_POINTER_DOWN` 没有接，落到了 `default` 交给 super。）
+     */
+    @Test
+    public void 两根手指分开按两个键都能出字且按按下顺序() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float kx = view.centerXForTest("k");
+        float ky = view.centerYForTest("k");
+        float ex = view.centerXForTest("e");
+        float ey = view.centerYForTest("e");
+
+        // 手指 0 按下 k 且**不抬**，手指 1 接着按下 e
+        view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_DOWN,
+                new int[]{0}, new float[]{kx}, new float[]{ky}));
+        view.dispatchTouchEvent(multiTouch(pointerAction(MotionEvent.ACTION_POINTER_DOWN, 1),
+                new int[]{0, 1}, new float[]{kx, ex}, new float[]{ky, ey}));
+
+        // 新手指按下的那一刻，先按下的 k 就被结算了 —— "先按下的先触发"落在这儿。
+        // 新手指自己（e）要等它抬起来才出字，这正是普通点击原本的节奏。
+        assertEquals("先按下的「k」该先出字，实际：" + events, "letter:k", events.get(0));
+
+        // 各自抬起。手指 0 按下的 k 上面已经结算过了，这里抬起不该再出一次。
+        view.dispatchTouchEvent(multiTouch(pointerAction(MotionEvent.ACTION_POINTER_UP, 0),
+                new int[]{0, 1}, new float[]{kx, ex}, new float[]{ky, ey}));
+        view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_UP,
+                new int[]{1}, new float[]{ex}, new float[]{ey}));
+
+        assertTrue("第二根手指按下的「e」也该出字，实际：" + events, events.contains("letter:e"));
+        assertEquals("一共两个字母，不多不少：" + events, 2, events.size());
+        assertEquals("letter:k", events.get(0));
+        assertEquals("letter:e", events.get(1));
+    }
+
+    /**
+     * 两根手指按下，**后面那根先抬起**，出字顺序仍然是按下的顺序。
+     *
+     * 这条比上一条更接近用户遇到的实际情况：快速打字时两根手指的重叠段里，
+     * 谁先松手是不一定的。要是按"谁先抬起谁先出"来算，这里就会打成「ek」。
+     */
+    @Test
+    public void 后按下的手指先抬起也按按下顺序出字() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float kx = view.centerXForTest("k");
+        float ky = view.centerYForTest("k");
+        float ex = view.centerXForTest("e");
+        float ey = view.centerYForTest("e");
+
+        view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_DOWN,
+                new int[]{0}, new float[]{kx}, new float[]{ky}));
+        view.dispatchTouchEvent(multiTouch(pointerAction(MotionEvent.ACTION_POINTER_DOWN, 1),
+                new int[]{0, 1}, new float[]{kx, ex}, new float[]{ky, ey}));
+        // e（后按下的）先抬
+        view.dispatchTouchEvent(multiTouch(pointerAction(MotionEvent.ACTION_POINTER_UP, 1),
+                new int[]{0, 1}, new float[]{kx, ex}, new float[]{ky, ey}));
+        view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_UP,
+                new int[]{0}, new float[]{kx}, new float[]{ky}));
+
+        assertEquals("顺序乱了：" + events, 2, events.size());
+        assertEquals("先按下的仍然是先出：" + events, "letter:k", events.get(0));
+        assertEquals("letter:e", events.get(1));
+    }
+
+    /**
+     * 一根手指正在上滑，另一根手指按下来 —— 上滑照旧生效，不被顶掉。
+     *
+     * 多指打字时"先按下的先触发"是在**新手指按下的那一刻**结算前面那根的，
+     * 所以结算时必须看这根手指**自己**的滑动状态。要是随手抓一个全局状态来判，
+     * 这种"一根在滑、一根在按"的输入就会滑出个别的字来。
+     */
+    @Test
+    public void 一根手指在上滑时另一根手指按下不会打断它() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float kx = view.centerXForTest("k");
+        float ky = view.centerYForTest("k");
+        float ex = view.centerXForTest("e");
+        float ey = view.centerYForTest("e");
+
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_DOWN,
+                new int[]{0}, new float[]{kx}, new float[]{ky}));
+        // 手指 0 把 k 往上推出去（k 的上滑是「（」）
+        view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_MOVE,
+                new int[]{0}, new float[]{kx}, new float[]{ky - 60}));
+        // 手指 1 这时按下来，把上面那根结算掉
+        view.dispatchTouchEvent(multiTouch(pointerAction(MotionEvent.ACTION_POINTER_DOWN, 1),
+                new int[]{0, 1}, new float[]{kx, ex}, new float[]{ky - 60, ey}));
+        view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_UP,
+                new int[]{1}, new float[]{ex}, new float[]{ey}));
+
+        assertEquals("先出的是 k 的上滑结果，实际：" + events, "swipe:（", events.get(0));
+        assertEquals("再出第二根手指按下的 e，实际：" + events, "letter:e", events.get(1));
+        assertEquals("一共两个事件：" + events, 2, events.size());
+    }
+
+    /** 多指中途被打断（CANCEL）：还没结算的手指一个都不许出字。 */
+    @Test
+    public void 多指中途取消不出字() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float kx = view.centerXForTest("k");
+        float ky = view.centerYForTest("k");
+
+        view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_DOWN,
+                new int[]{0}, new float[]{kx}, new float[]{ky}));
+        view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_CANCEL,
+                new int[]{0}, new float[]{kx}, new float[]{ky}));
+
+        assertTrue("取消的这一次触摸不该出字，实际：" + events, events.isEmpty());
+    }
+
+    // ------------------------------------------------------ 横屏两端留白 ----
+
+    /**
+     * 横屏时按键两端各留一个导航栏厚度，键盘本身照旧铺满。
+     *
+     * 用户报的是："横屏模式需要两端都空出一个导航栏的高度，现在是[有]导航栏那一端
+     * 空出了，不好看，需要让键盘全屏然后把按键往中间的方式来做，两边留出空白。"
+     * 原来只有系统让开的那一侧是空的，另一侧按键顶到屏幕边，看着是歪的。
+     */
+    @Test
+    public void 横屏时按键两端各留一个导航栏厚度() {
+        KeyboardView view = newKeyboard();
+        float leftBefore = view.boundsForTest("q").left;
+        float rightBefore = view.boundsForTest("↵").right;
+
+        view.setLandscapeGutter(60);
+
+        assertEquals("左边该留出一个导航栏厚度", 60, view.sideInsetLeftForTest());
+        assertEquals("右边该留出一个导航栏厚度", 60, view.sideInsetRightForTest());
+        assertEquals("最左边的键该整体右移一个留白",
+                leftBefore + 60, view.boundsForTest("q").left, 0.01f);
+        assertEquals("最右边的键该整体左移一个留白",
+                rightBefore - 60, view.boundsForTest("↵").right, 0.01f);
+    }
+
+    /** 不留白时（竖屏）按键照旧铺满 —— 这条规则不能漏到竖屏去。 */
+    @Test
+    public void 不留白时按键照旧铺满() {
+        KeyboardView view = newKeyboard();
+        view.setLandscapeGutter(120);
+        view.setLandscapeGutter(0);
+
+        assertEquals("关掉留白后左内缩该归零", 0, view.sideInsetLeftForTest());
+        assertEquals("关掉留白后右内缩该归零", 0, view.sideInsetRightForTest());
+    }
+
+    /** 横屏开"拆两边"时，两半也各自留白，不能有一半顶到屏幕边。 */
+    @Test
+    public void 横屏拆两边时两端照样留白() {
+        KeyboardView view = newKeyboard();
+        view.setSplit(true);
+        relayout(view);
+        view.setLandscapeGutter(60);
+
+        float leftMost = Float.MAX_VALUE;
+        float rightMost = -Float.MAX_VALUE;
+        for (String label : new String[]{"q", "a", "z", "t", "g", "b", "空格", "↵"}) {
+            RectF bounds = view.boundsForTest(label);
+            if (bounds != null) {
+                leftMost = Math.min(leftMost, bounds.left);
+                rightMost = Math.max(rightMost, bounds.right);
+            }
+        }
+        int width = view.getWidth();
+        assertTrue("拆两边之后最左边的键该还在留白里，实际 " + leftMost, leftMost >= 60);
+        assertTrue("拆两边之后最右边的键该还在留白里，实际 " + rightMost,
+                rightMost <= width - 60);
+    }
+
+    /**
+     * 造一个多指的触摸事件。
+     *
+     * @param action 已经带上指针下标的动作（第几根手指按下/抬起要用
+     *               {@link #pointerAction} 拼进高位）
+     */
+    private static MotionEvent multiTouch(int action, int[] ids, float[] xs, float[] ys) {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[ids.length];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            props[i] = new MotionEvent.PointerProperties();
+            props[i].id = ids[i];
+            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = xs[i];
+            coords[i].y = ys[i];
+            coords[i].pressure = 1f;
+            coords[i].size = 1f;
+        }
+        long t = SystemClock.uptimeMillis();
+        return MotionEvent.obtain(t, t, action, ids.length, props, coords,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+    }
+
+    /** 把"第几根手指"编码进动作里（ACTION_POINTER_DOWN / UP 要这个）。 */
+    private static int pointerAction(int action, int index) {
+        return action | (index << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
     }
 
     @Test

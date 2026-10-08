@@ -1624,6 +1624,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (keyboard != null) {
             keyboard.setMaxHeightPx(landscape ? landscapeKeyboardMaxHeight() : 0);
             keyboard.setSplit(landscape && landscapeSplit);
+            // 横屏两端各留一个导航栏厚度。键盘的底色照旧铺满（它是画在 KeyboardView
+            // 整个区域上的），留白的只是按键 —— 见 KeyboardView.updateSideInsets。
+            keyboard.setLandscapeGutter(landscape ? navigationBarThicknessPx() : 0);
         }
         if (modifierBar != null) {
             modifierBar.setVisibility(landscape && landscapeFloat ? View.GONE : View.VISIBLE);
@@ -1656,6 +1659,26 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final float LANDSCAPE_PANEL_RATIO = 0.55f;
     /** 候选栏那一条 + 底部修饰键条大约占掉多少 dp。 */
     private static final int BARS_HEIGHT_DP = 86;
+
+    /**
+     * 导航栏的厚度（像素）。
+     *
+     * 横屏时它就是屏幕侧边那一条的宽度。键盘两端各留这么宽，才跟系统自己已经让出来的
+     * 那一条对称 —— 原来只有有导航栏的那一侧空着，另一侧按键顶到屏幕边，看着是歪的
+     * （用户原话："现在是[有]导航栏那一端空出了，不好看"）。
+     *
+     * 取不到这个资源（有的设备不出）就用 48dp 兜底，那是导航栏的常见厚度。
+     */
+    private int navigationBarThicknessPx() {
+        int id = getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+        if (id > 0) {
+            int px = getResources().getDimensionPixelSize(id);
+            if (px > 0) {
+                return px;
+            }
+        }
+        return dp(48);
+    }
 
     /**
      * 悬浮键盘的外观。
