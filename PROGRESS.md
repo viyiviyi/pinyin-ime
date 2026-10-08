@@ -1,0 +1,241 @@
+# 开发进度与注意事项
+
+这份文档记两件事：**做到哪儿了**、**有哪些坑不能再踩**。
+
+`README.md` 是设计文档（每一块为什么这么做、数据是多少）；这份是进度和工程纪律，
+是接着干活的入口。写的时候刻意只写能对得上的事实 —— 数字都是跑出来的，坑都是踩过的。
+
+---
+
+## 一、一页速览
+
+| | |
+|---|---|
+| 仓库 | `C:\apps\dsh_workspace\pinyin-ime` |
+| 模块 | `:engine` 纯 Java（切分、词库、模型、学习）／`:app` Android 外壳（键盘、面板、输入法服务） |
+| 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
+| 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
+| 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
+| 当前版本 | **1.0.69**（`versionCode 70`） |
+| 测试 | **344 个**（engine 138 + Android 层 206），全绿 |
+| 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
+| 设计文档 | `README.md` |
+| 最新提交 | `29f4a32`，tag `v1.0.69`，工作区干净 |
+
+装到手机（同一个 keystore，可以直接覆盖安装）：
+
+```
+adb install -r X:\apks\pinyin-ime-1.0.69-release.apk
+```
+
+---
+
+## 二、进度：1.0.55 之后的版本
+
+1.0.55 之前的历史看 git log；这一段是本次连续开发的全部内容，每一版都对应一个 tag。
+
+| 版本 | 做了什么 | 提交 |
+|---|---|---|
+| 1.0.55 | 界面改版：底排键位（空白键、逗号键兼上滑开数字页）、h/x 下滑、修饰键长按标识移到右上角、候选条左右键与修饰键联动 | `32b6cd8` |
+| 1.0.56 | 内容替换：光标面板入口 + 键盘上方浮层两个输入框，粘贴挪到顶栏 | `6626d35` |
+| 1.0.57 | 替换改成**只在选区内**做（不预填查找框）；光标面板删除键换成撤回、上滑重做 | `533f9d9` |
+| 1.0.58 | 修：替换浮层开着时退格退不动已输入的拼音 | `97c928c` |
+| 1.0.59 | 查找框内部右边加匹配数量 | `5a41e86` |
+| 1.0.60 | 修：撤回键在很多输入框里没反应（改成**先发 Ctrl+Z**） | `b1de0b8` |
+| 1.0.61 | 默认词序：常用字档位加成（不动词库） | `34c318a` |
+| 1.0.62 | 完整音节时精确同音字排在前缀字前面 | `7615f8c` |
+| 1.0.63 | 拼出来的候选不占候选栏第一屏；长输入解码提速一半 | `9bfe7e7` + `d210fd9`（tag 打在后者上） |
+| 1.0.64 | 三段及以上的组合必须含词库真词；没有精确答案时也限制拼出来的候选 | `360e216` |
+| 1.0.65 | 四字以内的组合必须**完全由词库的词**拼成 | `5cabb09` |
+| 1.0.66 | 剪贴板收藏：长按菜单（收藏/编辑/置顶）+ 收藏视图 + 标题栏切换 | `fa2b5fa` |
+| 1.0.67 | 收藏按钮挪到复制左边；候选底色之间留缝；浮层输入框自绘光标 | `cd97ae3` |
+| 1.0.68 | 剪贴板编辑改成独立界面（浮层里自绘的光标点不了） | `50f1e55` |
+| 1.0.69 | **修 1.0.67 引入的 bug**：候选底色把候选自己的左右留白也改掉了 | `29f4a32` |
+
+> 说明：1.0.69 那次是用户当场报的紧急修复，改完直接修、验证、出包，
+> **没有建计划树节点**（别的版本都有）。这里补记，免得以后翻计划树以为漏了一版。
+
+---
+
+## 三、注意事项
+
+### 3.1 词库和模型：有几个地方碰不得
+
+- **不要改词库里单字的 `freq`。** `Vocabulary.build` 按单字词频排序决定模型词表的
+  槽位顺序，而 `pinyin.model` 里存着 `vocabHash` —— 改一个单字分，模型**直接拒绝
+  加载**（不是静默出错，是加载失败）。所有排序相关的活都只能在 `ImeEngine` 的
+  评分和分层里做，词库一个字节都别动。
+- **词库条目质量这一轮没有清理。** 55299 条多字条目里 **36.8%** 是从 rime 词频表
+  补录的，抽样确实混着「回复日期」「题主」这类不是词的东西，但同一批里还有
+  「的时候」「都是」「自己」这种词典漏收的口语高频词（词频前 300 名里占 41 条）。
+  现有数据没有可靠信号能把"口语词"和"语料噪声"分开，按来源一刀砍掉的是口语词
+  不是噪声，所以**没动**。
+- **改词库要连模型一起重建**（`-RegenDict`），两者是绑定的。
+
+### 3.2 什么信号可靠，什么不可靠
+
+- **模型判断不了"这几个字是不是一个词"。** 实测逐字平均对数概率：
+  「富国亚」-7.80、「副歌呀」-7.93，而真词「浮华」-11.58、「腐化」-13.40 ——
+  **垃圾分更高**。这个 5M 字级模型学到的是"哪些字常见"，语料里没有成词这个监督
+  信号。候选集合内 softmax 那一项也救不了：它只表达这一小撮候选里的相对次序，
+  换个输入就不可比，设不了绝对阈值。
+  **所以"限制成自然语言"这件事只能靠结构判据**（每一段是词还是字 + 词库），
+  别再往"用模型分设门槛"上使劲。
+- **结构判据是可靠的**：组合候选的每一段在拼接那一刻就知道对应的是词还是单字
+  （`Chain.wordParts`）。**不能在事后拿整串汉字去查词库** ——「复古啊」能切出
+  "复古"来，可它是 `fu`+`gu`+`a` 三段各自选字凑的，跟"复古"这个词没有关系。
+- **分数只能表达"多可信"，表达不了"这是不是一类东西"。** 拼出来的候选那批垃圾
+  （-5.99 ~ -9.17）和真词（-2.33）差得不多，靠罚分永远分不开 —— 分层才是对的
+  做法（用户教过的 > 打完的 > 拼出来的 > 猜出来的）。
+
+### 3.3 构建与环境
+
+- **不要并发跑两个 gradle**：会锁住 `engine/build/test-results/test/binary/output.bin`，
+  构建以 "Unable to delete directory" 失败。真卡住了就杀掉残留的 `jdk17` java 进程再串行重跑。
+- **`--rerun-tasks` 才是真的全量重跑。** 有一次看日志写着 `:engine:test FROM-CACHE`、
+  结果目录里只剩 3 个 XML（早先按 `--tests` 过滤跑的报告测试残留），
+  也就是全量测试其实没在最终代码上跑过。**发布前认准 `--rerun-tasks`。**
+- **PowerShell 的 `Set-Content -Encoding UTF8` 会写 BOM**，javac 会报
+  `illegal character: '\ufeff'`。写文件用
+  `[System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))`，
+  而且**路径要给绝对路径**（PowerShell 的 `cd` 不影响 .NET 的当前目录）。
+- **PowerShell 里没有 `grep`**，用 `Select-String`；中文输出先
+  `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`，否则全是乱码。
+- **`git add -A` 会把临时文件一起提交。** 有一次临时写的 `commit-msg.txt` 被提交
+  进去了，事后 `git rm --cached` + `--amend` 才弄干净。用
+  `git add <具体文件列表>` 更稳。
+- 提交信息用**中文一行主题 + 详细正文**：正文写清根因、改法、数据，以及
+  "哪条测试在坏代码下会红"。
+
+### 3.4 Android 输入法环境的两条硬限制
+
+这两条一起决定了"输入框该放哪儿"，不是样式问题，绕不过去：
+
+1. **输入法窗口是 `FLAG_NOT_FOCUSABLE` 的**，里面的 View **永远拿不到真焦点**。
+2. 窗口里的 `EditText` 为了不变成输入目标，必须 `setInputType(TYPE_NULL)` +
+   `setKeyListener(null)`（否则系统会把输入法自己的输入框当成输入目标，
+   和输入法本身绕成一个圈）。而这让 `isTextEditable()` 为假。
+
+后果：**系统不可能在输入法窗口里画光标**（系统画光标要求"可编辑**且**有焦点"）。
+自己画一条能显示，但**做不出"点哪改哪"** —— 所以：
+
+- **需要点击定位/选中/粘贴的编辑 → 用独立 Activity**（剪贴板编辑就是这样，
+  见 `ClipboardEditActivity`；同进程回传，`startActivity` 要带
+  `FLAG_ACTIVITY_NEW_TASK`，调用方是服务不是 Activity）。
+- **只输几个字、不需要点回中间的 → 留在浮层**（内容替换的两个框，
+  自绘光标见 `PopupEditText`）。
+
+### 3.5 绘制：`InsetDrawable` 会把 inset 报成 View 的 padding
+
+**这是 1.0.67 出的事故，务必记住。** `InsetDrawable.getPadding()` 返回 true 且等于
+自己的 inset，而 `View.setBackground()` **恰好拿这个值去覆盖 View 自己的 padding**。
+于是候选左右各 14px 的留白被压成 3dp（6px），字几乎贴着色块边 ——
+用户看到的"底色宽度和字间距全没了"就是这个，一条改动干的两件事。
+
+要"收窄背景但不影响排版"，得让 drawable **不报告 padding**
+（下面这个是 `PinyinInputMethod` 里的嵌套类）：
+
+```java
+static final class CandidateHighlightDrawable extends InsetDrawable {
+    @Override public boolean getPadding(Rect padding) {
+        padding.set(0, 0, 0, 0);
+        return false;
+    }
+}
+```
+
+### 3.6 验证纪律：我在这里犯过两次错
+
+写下来是因为**这比写错代码更糟**：
+
+1. 1.0.67 那版的说明里写了"View 的 padding、宽度和点击范围一点没动" —— **是错的**，
+   偏偏就是被动掉了。
+2. 同一版还写了"把候选栏渲染成位图去数像素" —— **当时根本没做**。那条测试只断言了
+   `drawable` 自己的 `getPadding` 是 6/6，**而那个值正是会覆盖 padding 的元凶** ——
+   等于把 bug 当成正确行为钉在了测试里。
+
+由此定下两条规矩：
+
+- **断言要落在"用户看到的东西"上，不是"我设进去的值"上。** 要断言候选 View 的
+  `getPaddingLeft/Right`，不是断言背景 drawable 的 inset。
+- **没做过的验证不许写进说明。** 渲染过就说渲染过（并给出图片路径），没渲染就不要提。
+  现在候选底色那两条测试是真的：
+  - `候选的底色不许改掉候选自己的留白`：直接断言候选 View 的四个 padding；
+  - `候选底色的实际渲染有缝且留白不变`：measure / layout / draw 到 Bitmap、在最上面
+    一行逐像素数色块边界（三个相邻色块应出现 6 次边界），并把图写到
+    `app/build/candidate-highlight.png` 供人直接打开看。
+
+### 3.7 语言与测试基础设施的小坑
+
+- **`"#".split("#")` 返回的是长度 0 的数组**（整串都是分隔符、尾部空串又被去掉），
+  取 `[0]` 直接越界。处理注释行用 `indexOf('#')`。
+- **Java 字符串里别混进 ASCII 双引号**（想写中文引号时尤其容易），会截断字符串。
+- **基准测试先 `engine.decoder().invalidate()`**：解码器只缓存最后一次输入，
+  不先失效就重复测同一串，第二遍起全程命中缓存，耗时会量成实际值的 1/5。
+  第一版耗时报告就是这么被带偏的。
+- **报告类测试不写死断言**（命中率是模型质量的函数，写死数字只会在每次重训后变红），
+  只钉"样本够不够""有没有整个坏掉"这类硬事实，其余输出到 `engine/build/*.txt` 看趋势。
+
+### 3.8 现成的"尺子"都在哪
+
+改行为之前先跑一遍这些，改完再跑一遍对比 —— 这是这个项目一贯的做法：
+
+| 尺子 | 产出 | 看什么 |
+|---|---|---|
+| `WordOrderReportTest` | `engine/build/word-order-report.txt` | 常见 2/3 字词全拼后真词排第几 |
+| `CandidateScreenReportTest` | `candidate-screen-report.txt` | 候选栏第一屏真正摆出来的是什么 |
+| `CommonCharRankTest` | `common-char-rank-report.txt` | 519 个常用字的默认排名 |
+| `InputLatencyTest` | `input-latency-report.txt` | 2/3/5/8 音节逐字加长的耗时 |
+| `DecoderProfileTest` | `phase-profile-report.txt`、`decoder-profile-report.txt` | 解码耗时花在哪、模型前向多少次 |
+| `InputProbeTest` | `probe-report.txt` | **任意输入串**的逐条候选（来路/分段/语义分/成词覆盖率），输入写在 `engine/build/probe-inputs.txt` |
+| `tools/dict/analyze_dict_quality.py` | `dict-quality-report.txt` | 词库条目来源与抽样 |
+| `RankingQualityTest` | `decode-report.txt` | 整句解码质量 |
+
+---
+
+## 四、待办与已知问题
+
+按"用户提过、但还没解决"和"知道的限制"排：
+
+1. **整串只打首字母的长句还是不行。** `wysdshzge` 这类输入，字格解码会给出一屏像
+   「我也是的是这个」「有一定是」这样的候选。原因和信息量少 + 模型只会挑常见字有关
+   （见 3.2），和"限制成自然语言"那个问题同源。这类输入目前仍要靠逐字选。
+2. **词库里那 36.8% 的补录词没有清理**（原因见 3.1）。要清就得先找到能把"口语词"
+   和"语料噪声"分开的信号，目前没有。
+3. **候选栏一屏实际能显示几个没有在真机上确认过。** 第一屏的规则（`SCREEN_SLOTS`）
+   是按 12 位写的，如果真机上不是 12 个，这些规则的分界就要跟着调。
+4. **词库里没有的四字以内短词，整串打不出来。** 这是按用户明确要求换来的
+   （"4 个字以内的不在词库的不能作为候选"）：拿单字排列出来的短候选
+   （「一抖」这类）一条都不进候选栏。出口是**分开打**（逐字选）或者
+   **选一次就记住**（自动攒成词条，下次整串直接出来）。
+5. **打开剪贴板编辑界面时输入法会先收起来**（新界面抢焦点），关掉之后要重新点一下
+   输入框。这是独立界面的固有代价（见 3.4），别的输入法也这样。
+6. **光标粗细（2dp）和闪烁节奏（500ms）是写死的**，不跟随系统主题 ——
+   只影响替换浮层那两个框。
+
+---
+
+## 五、常用命令
+
+```powershell
+# 全量测试 + 打 release 包 + 落到 dist\
+powershell -File tools\build.ps1
+
+# 只跑引擎侧（快）
+$cache='C:\apps\dsh_workspace\pinyin-ime\tools-cache'
+$env:JAVA_HOME="$cache\jdk17"; $env:ANDROID_HOME="$cache\android-sdk"
+$env:GRADLE_USER_HOME="$cache\gradle-home"
+& "$cache\gradle-8.7\bin\gradle.bat" -p . --no-daemon --console=plain :engine:test
+
+# 发布前：确认是真的全量重跑
+& "$cache\gradle-8.7\bin\gradle.bat" -p . --no-daemon --console=plain `
+    :engine:test :app:testDebugUnitTest --rerun-tasks
+
+# 看任意输入串的候选长什么样（先把拼音写进 engine/build/probe-inputs.txt）
+& "$cache\gradle-8.7\bin\gradle.bat" -p . --no-daemon --console=plain `
+    :engine:test --tests "*InputProbeTest*"
+
+# 出包之后
+Copy-Item dist\pinyin-ime-<版本>-release.apk X:\apks\ -Force
+adb install -r X:\apks\pinyin-ime-<版本>-release.apk
+```
