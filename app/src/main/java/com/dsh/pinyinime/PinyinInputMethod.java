@@ -1411,12 +1411,34 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return view;
     }
 
+    /**
+     * 让按键类的文字**真正**垂直居中。
+     *
+     * 两个动作缺一不可，也都不能拿 padding 顶替：
+     *
+     *   {@code Gravity.CENTER} —— 按可用高度居中。原来有些键是靠上下 padding 把字
+     *   "挤"到中间，键一被压矮（横屏会按屏高限制键盘高度）字就顶到可显示范围之外。
+     *   用户报的就是这个："居中效果都不能用 padding，要不然在横屏压缩高度时字会
+     *   超出可显示范围。"
+     *
+     *   {@code setIncludeFontPadding(false)} —— 系统默认在文字上下各留一块字体额外
+     *   留白（本来是给声调符号那种东西用的），中文看过去会整体偏下；关掉之后 CENTER
+     *   才是视觉上的居中，能用的文字高度也多出那两块。
+     *
+     * 主键盘和数字符号页的键是自绘的（{@code KeyboardView.drawKey} 里按 FontMetrics
+     * 算基线），本来就是居中的，不在这里管。
+     */
+    private static void centerKeyText(TextView view) {
+        view.setGravity(Gravity.CENTER);
+        view.setIncludeFontPadding(false);
+    }
+
     private View toolButton(String label, View.OnClickListener onClick) {
         TextView view = new TextView(this);
         view.setText(label);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         view.setTextColor(theme.barSubText);
-        view.setGravity(Gravity.CENTER);
+        centerKeyText(view);
         view.setContentDescription(label);
         view.setOnClickListener(onClick);
         return view;
@@ -1433,7 +1455,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setText(label);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         view.setTextColor(theme.barSubText);
-        view.setGravity(Gravity.CENTER);
+        centerKeyText(view);
         view.setContentDescription(label);
         view.setPadding(dp(10), 0, dp(10), 0);
         view.setOnClickListener(onClick);
@@ -1449,9 +1471,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setText(candidate.fromCorrection ? "★" + candidate.word : candidate.word);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         view.setTextColor(candidate.fromCorrection ? theme.accent : theme.barText);
-        // 上下留 4dp 就够。原来是 9dp —— 那时候选栏还是 46dp，装得下
-        // "20sp 字（行高约 26dp）+ 18dp"；栏压到 37dp 之后这一条就超了，
-        // 候选词的下半截被裁掉。留白不能比内容还占地方。
+        // 上下留 4dp 只当**最小留白**，字的位置交给居中：候选栏高度是定死的，
+        // 靠上下 padding 把字顶到中间的话，栏一被压矮字就出界（用户报过这个）。
+        centerKeyText(view);
         view.setPadding(dp(14), dp(4), dp(14), dp(4));
         if (candidate.appPreferred) {
             // 在当前应用里特别常用的词，底色浅一点
@@ -1627,9 +1649,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             // 横屏两端各留一个导航栏厚度。键盘的底色照旧铺满（它是画在 KeyboardView
             // 整个区域上的），留白的只是按键 —— 见 KeyboardView.updateSideInsets。
             keyboard.setLandscapeGutter(landscape ? navigationBarThicknessPx() : 0);
+            // 横屏把排间距收到一半：屏幕本来就矮，四行键加上原来的空隙占得太满
+            keyboard.setRowGapScale(landscape ? LANDSCAPE_ROW_GAP_SCALE : 1f);
         }
         if (modifierBar != null) {
-            modifierBar.setVisibility(landscape && landscapeFloat ? View.GONE : View.VISIBLE);
+            // **横屏整条修饰键排都收起来**，不只是悬浮模式 —— 用户的要求：
+            // "横屏时去掉最底下有 ctrl 键那一排"。横屏的竖向空间要留给四行键，
+            // Ctrl/Alt/Shift 在横屏本来就基本用不上（那是外接键盘才需要的）。
+            modifierBar.setVisibility(landscape ? View.GONE : View.VISIBLE);
         }
         applyFloatChrome();
         // 悬浮按钮只在横屏出现，得强制重建这一排
@@ -1657,6 +1684,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 横屏时整块输入面板占屏高的比例（"半屏"这个方案的由来）。 */
     private static final float LANDSCAPE_PANEL_RATIO = 0.55f;
+    /** 横屏时行间距相对竖屏的比例：排与排之间的空隙正好减半。 */
+    private static final float LANDSCAPE_ROW_GAP_SCALE = 0.5f;
     /** 候选栏那一条 + 底部修饰键条大约占掉多少 dp。 */
     private static final int BARS_HEIGHT_DP = 86;
 
@@ -2242,7 +2271,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         TextView view = new TextView(this);
         view.setText(label);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        view.setGravity(Gravity.CENTER);
+        centerKeyText(view);
         view.setTag(label);
         return view;
     }
@@ -2688,7 +2717,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setText(label);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         view.setTextColor(theme.panelText);
-        view.setGravity(Gravity.CENTER);
+        centerKeyText(view);
         view.setPadding(dp(8), dp(8), dp(8), dp(8));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(theme.panelKey);
@@ -2785,7 +2814,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         ModifierKeyView view = new ModifierKeyView(this);
         view.setText(label);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        view.setGravity(Gravity.CENTER);
+        centerKeyText(view);
         view.setTag(tag);
         if (which >= 0) {
             // 点一下 = 点亮（用完即灭），已经持续亮着的时候点一下 = 取消持续；
@@ -4326,6 +4355,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     int candidateScrollXForTest() {
         return candidateScroll == null ? 0 : candidateScroll.getScrollX();
+    }
+
+    /** 候选栏里第 index 个候选的 View —— 测试用它看对齐方式和底色。 */
+    View candidateViewForTest(int index) {
+        if (candidateBar == null || index < 0 || index >= candidateBar.getChildCount()) {
+            return null;
+        }
+        return candidateBar.getChildAt(index);
     }
 
     /** 当前候选词的原始文本（不带界面上的修饰符号）。 */

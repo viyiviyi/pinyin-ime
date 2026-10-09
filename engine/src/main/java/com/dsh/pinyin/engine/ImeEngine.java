@@ -1929,7 +1929,7 @@ public final class ImeEngine {
             learning.recordPair(lastCommittedWord, word);
         }
         train(word, fix);
-        rememberForCompounding(word);
+        rememberForCompounding(word, selectedPinyinOf(word));
 
         precedingText = precedingText + word;
         lastCommittedWord = word;
@@ -1957,7 +1957,8 @@ public final class ImeEngine {
 
         learning.recordCommit(packageName, word);
         train(word, null);
-        rememberForCompounding(word);
+        // 联想里点出来的词没有拼音输入，只能按字反推
+        rememberForCompounding(word, null);
 
         precedingText = precedingText + word;
         lastCommittedWord = word;
@@ -1984,8 +1985,12 @@ public final class ImeEngine {
      *
      * 三道闸门防止记下一堆没意义的组合：两次上屏之间不能隔太久（跨句不算连着打）、
      * 组合后不能太长、内置词库里已经有的不记。
+     *
+     * @param selectedPinyin 用户这次**实际敲出来的**那个拼音（从上次的候选里带过来），
+     *                       取不到时传 null。为什么不能一律按字反推，见
+     *                       {@link #phoneticPinyin}。
      */
-    private void rememberForCompounding(String word) {
+    private void rememberForCompounding(String word, String selectedPinyin) {
         long now = System.currentTimeMillis();
         if (now - lastCommitTime > COMPOUND_WINDOW_MS) {
             // 隔了一会儿才接着打，多半是新的一句话，不能和前面的拼
@@ -1994,7 +1999,7 @@ public final class ImeEngine {
         }
         lastCommitTime = now;
 
-        String pinyin = canonicalPinyin(word);
+        String pinyin = phoneticPinyin(word, selectedPinyin);
         if (pinyin == null || pinyin.isEmpty()) {
             // 有字查不到读音，宁可这次不记，也别拿错的拼音去建词条
             recentWords.clear();
@@ -2041,9 +2046,61 @@ public final class ImeEngine {
     }
 
     /**
+     * 建词条时到底该用哪个拼音。
+     *
+     * **优先用用户实际敲出来的那个**（{@code selectedPinyin}，从上次算的候选里带过来），
+     * 因为按字反推会错，而且是错得很隐蔽的那一种：词库里「单」的 shan 那条词频更高，
+     * 于是 {@code charPinyin("单")} 返回 shan —— 用户打 `bao` + `dan` 想造「报单」，
+     * 词条却被记到了 **`bao'shan`** 下面：回头打 baodan 永远出不来，打 baoshan 反而
+     * 会冒出「报单」。所有多音字（行、重、长、了、都……）都中这一枪，而用户根本
+     * 没办法知道自己的词被记到哪儿去了。
+     *
+     * 只在带过来的拼音"对得上"时才用它：**音节数要等于字数**，而且每一段都是合法
+     * 音节。对不上就说明它来自组合候选或整句解码候选（那两种候选的 pinyin 字段存的是
+     * 整个输入串，只有一个音节的样子），这时候退回按字反推。
+     */
+    private String phoneticPinyin(String word, String selectedPinyin) {
+        if (selectedPinyin != null && !selectedPinyin.isEmpty()
+                && !word.isEmpty() && word.length() > 0) {
+            String[] parts = selectedPinyin.split("'");
+            if (parts.length == word.length()) {
+                boolean allValid = true;
+                for (String part : parts) {
+                    if (!PinyinSyllables.isValid(part)) {
+                        allValid = false;
+                        break;
+                    }
+                }
+                if (allValid) {
+                    return selectedPinyin;
+                }
+            }
+        }
+        return canonicalPinyin(word);
+    }
+
+    /**
+     * 上一次算候选时，这个词对应的是哪个拼音；不在上次的候选里就返回 null。
+     *
+     * 这是 {@link #phoneticPinyin} 的取数处：用户是从候选栏里选的词，所以"他敲的是
+     * 哪个拼音"这件事，候选自己记得最准 —— 比事后拿汉字去查读音可靠得多。
+     */
+    private String selectedPinyinOf(String word) {
+        for (Candidate candidate : lastCandidates) {
+            if (candidate.word.equals(word)) {
+                return candidate.pinyin;
+            }
+        }
+        return null;
+    }
+
+    /**
      * 把汉字翻译回规范拼音（逐字取最常用的读音）。
      * 只要有一个字查不到读音就返回 null —— 拿一个不对的拼音去建词条，
      * 比不建更糟，它会在错误的输入下冒出来。
+     *
+     * **注意这是兜底手段，不是首选。** 它取的是"单字最常用的读音"，用户敲的可能是
+     * 另一个读音，见 {@link #phoneticPinyin}。只在拿不到用户实际拼音时才用它。
      */
     private String canonicalPinyin(String word) {
         if (word == null || word.isEmpty()) {

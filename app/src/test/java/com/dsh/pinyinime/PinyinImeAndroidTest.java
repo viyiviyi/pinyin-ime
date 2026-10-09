@@ -18,6 +18,7 @@ import android.graphics.drawable.InsetDrawable;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
@@ -4580,18 +4581,23 @@ public class PinyinImeAndroidTest {
                 service.keyboardAreaForTest().getMeasuredHeight(), taller);
     }
 
-    /** 悬浮键盘：整块面板缩进一圈浮起来，底部那条修饰键（Ctrl/Alt/Shift）整个不出现。 */
+    /**
+     * 横屏：底部那条修饰键（Ctrl/Alt/Shift）整个不出现 —— **不管是不是悬浮模式**。
+     *
+     * 用户的要求是"横屏时去掉最底下有 ctrl 键那一排"。原来是"只在悬浮时才收起来"，
+     * 所以横屏正常模式下它还占着一整排 —— 而横屏的竖向空间本来就紧，那四行键要占满。
+     */
     @Test
     @Config(qualifiers = "land")
-    public void 悬浮键盘不带底部修饰键条() throws Exception {
+    public void 横屏不带底部修饰键条() throws Exception {
         PinyinInputMethod service = startService();
         View modifierBar = service.modifierBarForTest();
-        assertEquals(View.VISIBLE, modifierBar.getVisibility());
+        assertEquals("横屏（普通模式）底部那条 Ctrl/Alt/Shift 就不该出现",
+                View.GONE, modifierBar.getVisibility());
 
         service.toggleFloatForTest();
         assertTrue(service.landscapeFloatForTest());
-        assertEquals("悬浮时底部那条 Ctrl/Alt/Shift 不该出现",
-                View.GONE, modifierBar.getVisibility());
+        assertEquals("悬浮时同样不出现", View.GONE, modifierBar.getVisibility());
         assertTrue("悬浮时整块界面要缩进一圈：left="
                         + service.rootViewForTest().getPaddingLeft(),
                 service.rootViewForTest().getPaddingLeft() > 0);
@@ -4600,11 +4606,75 @@ public class PinyinImeAndroidTest {
 
         service.toggleFloatForTest();
         assertFalse(service.landscapeFloatForTest());
-        assertEquals(View.VISIBLE, modifierBar.getVisibility());
+        assertEquals("取消悬浮之后它也还是不出现（横屏一律没有）",
+                View.GONE, modifierBar.getVisibility());
         assertEquals("取消悬浮之后不留缩进", 0,
                 service.rootViewForTest().getPaddingLeft());
         assertTrue("按钮该变回「悬浮键盘」：" + service.visibleToolsForTest(),
                 service.visibleToolsForTest().contains("悬浮键盘"));
+    }
+
+    /** 竖屏照旧：底部那条修饰键在，别被横屏的改动带走了。 */
+    @Test
+    public void 竖屏照旧带底部修饰键条() throws Exception {
+        PinyinInputMethod service = startService();
+        assertEquals("竖屏的 Ctrl/Alt/Shift 一直都在",
+                View.VISIBLE, service.modifierBarForTest().getVisibility());
+    }
+
+    /**
+     * 横屏时排与排之间的空隙减半，而按键**左右**之间的间隙一点都不动。
+     *
+     * 用户的要求是"减少每一排之间的间隙为现在的一半"。只该动纵向 —— keyGap 是横竖
+     * 共用的，直接改它会把左右间隙也带着窄下去，那不是要改的东西。
+     */
+    @Test
+    @Config(qualifiers = "land")
+    public void 横屏行间距减半() throws Exception {
+        PinyinInputMethod service = startService();
+        KeyboardView keyboard = service.keyboardForTest();
+        keyboard.measure(
+                View.MeasureSpec.makeMeasureSpec(1024, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        assertEquals("横屏的行间距该是键间距的一半", 0.5f,
+                keyboard.rowGapScaleForTest(), 0.001f);
+        assertEquals("量出来的行间距也得真的是一半",
+                keyboard.keyGapForTest() / 2f, keyboard.rowGapForTest(), 0.01f);
+    }
+
+    /** 竖屏的行间距保持原样，别被横屏那一条带走了。 */
+    @Test
+    public void 竖屏行间距不变() throws Exception {
+        PinyinInputMethod service = startService();
+        KeyboardView keyboard = service.keyboardForTest();
+        keyboard.measure(
+                View.MeasureSpec.makeMeasureSpec(1024, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        assertEquals(1f, keyboard.rowGapScaleForTest(), 0.001f);
+        assertEquals("竖屏行间距和键间距一样", keyboard.keyGapForTest(),
+                keyboard.rowGapForTest(), 0.01f);
+    }
+
+    /**
+     * 候选词的文字靠**居中**定位，不是靠上下 padding 顶到中间。
+     *
+     * 用户报的是："居中效果都不能用 padding，要不然在横屏压缩高度时字会超出可显示
+     * 范围。" 候选栏高度是定死的，靠 padding 顶的话栏一压矮字就出界；改成居中之后
+     * 文字也不会因为字体额外留白而偏下。
+     */
+    @Test
+    public void 候选词的文字靠居中对齐() throws Exception {
+        PinyinInputMethod service = startService();
+        for (char c : "ni".toCharArray()) {
+            service.onLetter(c);
+        }
+        View first = service.candidateViewForTest(0);
+        assertNotNull("该有候选才对", first);
+        assertTrue("候选词该按可用高度居中（gravity 里要有 CENTER_VERTICAL），实际是 "
+                        + ((TextView) first).getGravity(),
+                (((TextView) first).getGravity() & Gravity.CENTER_VERTICAL) != 0);
+        assertFalse("要关掉字体额外留白，否则中文看着偏下、还白占高度",
+                ((TextView) first).getIncludeFontPadding());
     }
 
     // ------------------------------------------------------ 带底色的候选 ----

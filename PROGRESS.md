@@ -16,11 +16,11 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.70**（`versionCode 71`） |
-| 测试 | **351 个**（engine 138 + Android 层 213），全绿 |
+| 当前版本 | **1.0.71**（`versionCode 72`） |
+| 测试 | **356 个**（engine 139 + Android 层 217），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
-| 最新提交 | `1bcb78c`，tag `v1.0.70`，工作区干净 |
+| 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
 
 装到手机（同一个 keystore，可以直接覆盖安装）：
 
@@ -52,6 +52,7 @@ adb install -r X:\apks\pinyin-ime-1.0.70-release.apk
 | 1.0.68 | 剪贴板编辑改成独立界面（浮层里自绘的光标点不了） | `50f1e55` |
 | 1.0.69 | **修 1.0.67 引入的 bug**：候选底色把候选自己的左右留白也改掉了 | `29f4a32` |
 | 1.0.70 | 键盘多点触控（按 pointerId 跟踪、按按下顺序出字）；横屏两端各留一个导航栏厚度 | `1bcb78c` |
+| 1.0.71 | 修自建词条的拼音 bug（多音字被记到错误拼音下）；横屏去掉修饰键排 + 行距减半；按键文字改成真正的垂直居中 | 见 git log |
 
 > 说明：1.0.69 那次是用户当场报的紧急修复，改完直接修、验证、出包，
 > **没有建计划树节点**（别的版本都有）。这里补记，免得以后翻计划树以为漏了一版。
@@ -88,6 +89,12 @@ adb install -r X:\apks\pinyin-ime-1.0.70-release.apk
 - **分数只能表达"多可信"，表达不了"这是不是一类东西"。** 拼出来的候选那批垃圾
   （-5.99 ~ -9.17）和真词（-2.33）差得不多，靠罚分永远分不开 —— 分层才是对的
   做法（用户教过的 > 打完的 > 拼出来的 > 猜出来的）。
+- **建词条要用"用户实际敲的拼音"，不能拿字反推读音。** 词库里多音字的"最常用
+  读音"经常不是用户打的那个：`canonicalPinyin("单")` 返回 **shan**（词库里 shan
+  那条词频更高），于是用户打 `bao`+`dan` 造出来的「报单」被记到 `bao'shan` 下面，
+  打 baodan 永远出不来，反而打 baoshan 会冒出来。改成从"上屏时选中的那个候选"
+  取拼音（`ImeEngine.selectedPinyinOf`，见 1.0.71）。凡是"从汉字反推读音"的地方
+  都要留这个心眼。
 
 ### 3.3 构建与环境
 

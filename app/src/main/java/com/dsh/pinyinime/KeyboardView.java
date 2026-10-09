@@ -574,6 +574,16 @@ public class KeyboardView extends View {
     private Key pressedKey;
     private float rowHeight;
     private float keyGap;
+    /**
+     * 行与行之间的间隙。
+     *
+     * 默认跟 {@link #keyGap} 一样，横屏时按 {@link #rowGapScale} 收窄 —— 用户要的是
+     * "每一排之间的间隙减为现在的一半"。**不能直接改 keyGap**：它是横竖共用的，
+     * 改下去连按键的左右间隙也会跟着窄，那不是要改的东西。
+     */
+    private float rowGap;
+    /** 行间距相对键间距的比例：竖屏 1，横屏 0.5（排与排之间的空隙正好减半）。 */
+    private float rowGapScale = 1f;
 
     /** 网格页那一次触摸：按下的位置和"往哪边推出了多远"，用来判断上滑 / 下滑。 */
     private float downY;
@@ -743,6 +753,36 @@ public class KeyboardView extends View {
         return split;
     }
 
+    /**
+     * 行与行之间的空隙按什么比例算：横屏传 0.5（排间距减半），竖屏传 1。
+     *
+     * 只动**纵向**的空隙，按键左右之间的 keyGap 一点不变 —— 用户要改的只是
+     * "每一排之间的间隙"，横向跟着窄下去会让整排键挤在一起。
+     */
+    public void setRowGapScale(float scale) {
+        if (rowGapScale == scale) {
+            return;
+        }
+        rowGapScale = scale;
+        requestLayout();
+        invalidate();
+    }
+
+    /** 当前行间距相对键间距的比例，测试用。 */
+    float rowGapScaleForTest() {
+        return rowGapScale;
+    }
+
+    /** 摆好之后某一行键的纵向空隙，测试用来确认横屏确实窄了一半。 */
+    float rowGapForTest() {
+        return rowGap;
+    }
+
+    /** 按键之间的横向空隙（行间距的参照物），测试用。 */
+    float keyGapForTest() {
+        return keyGap;
+    }
+
     /** 下边两个角做成圆角（dp），悬浮键盘用；0 恢复直角。 */
     public void setBottomRadiusDp(int radiusDp) {
         if (bottomRadiusDp == radiusDp) {
@@ -779,6 +819,7 @@ public class KeyboardView extends View {
         int rows = rowCount();
         rowHeight = rowHeightForWidth(width, rows);
         keyGap = rowHeight * 0.09f;
+        rowGap = keyGap * rowGapScale;
         swipeThreshold = rowHeight * 0.35f;
         int height = Math.round(rowHeight * rows);
         setMeasuredDimension(width, height);
@@ -792,6 +833,7 @@ public class KeyboardView extends View {
             int rows = page == PAGE_GRID ? GRID_CONTENT_ROWS : activeLayout.length;
             rowHeight = h / (float) rows;
             keyGap = rowHeight * 0.09f;
+            rowGap = keyGap * rowGapScale;
             swipeThreshold = rowHeight * 0.35f;
         }
         updateSideInsets();
@@ -869,8 +911,8 @@ public class KeyboardView extends View {
             if (r > 0 && r == activeLayout.length - 1) {
                 row = bottomRowSpecs(row, activeLayout[r - 1], usable);
             }
-            float top = r * rowHeight + keyGap;
-            float bottom = (r + 1) * rowHeight - keyGap;
+            float top = r * rowHeight + rowGap;
+            float bottom = (r + 1) * rowHeight - rowGap;
             layoutRow(row, top, bottom, width, r == activeLayout.length - 1);
         }
     }
@@ -1056,18 +1098,18 @@ public class KeyboardView extends View {
         float cellWidth = (gridRight - gridLeft - keyGap * (columns - 1)) / columns;
 
         for (int i = 0; i < GRID_TABS.length; i++) {
-            float top = i * rowHeight + keyGap - tabScroll;
+            float top = i * rowHeight + rowGap - tabScroll;
             Key key = new Key(GRID_TABS[i], CODE_GRID_TAB - i, AREA_TAB);
-            key.bounds.set(keyGap, top, keyGap + tabWidth, top + rowHeight - keyGap);
+            key.bounds.set(keyGap, top, keyGap + tabWidth, top + rowHeight - rowGap);
             tabKeys.add(key);
         }
 
         if (hasSideColumn()) {
             for (int i = 0; i < GRID_SIDE_LABELS.length; i++) {
-                float top = i * rowHeight + keyGap;
+                float top = i * rowHeight + rowGap;
                 Key key = new Key(GRID_SIDE_LABELS[i], GRID_SIDE_CODES[i], AREA_SIDE);
                 key.bounds.set(width - keyGap - sideWidth, top, width - keyGap,
-                        top + rowHeight - keyGap);
+                        top + rowHeight - rowGap);
                 sideKeys.add(key);
             }
         }
@@ -1077,9 +1119,9 @@ public class KeyboardView extends View {
             int column = i % columns;
             int row = i / columns;
             float left = gridLeft + column * (cellWidth + keyGap);
-            float top = row * rowHeight + keyGap - gridScroll;
+            float top = row * rowHeight + rowGap - gridScroll;
             Key key = new Key(items[i], AREA_GRID);
-            key.bounds.set(left, top, left + cellWidth, top + rowHeight - keyGap);
+            key.bounds.set(left, top, left + cellWidth, top + rowHeight - rowGap);
             gridKeys.add(key);
         }
 
@@ -1088,8 +1130,8 @@ public class KeyboardView extends View {
         }
         // 符号屏的最后一排：空格、删除、回键盘。它横跨整条内容区 ——
         // 符号屏没有右边那一列，回字母页就靠这一个出口
-        float top = (GRID_CONTENT_ROWS - 1) * rowHeight + keyGap;
-        float bottom = GRID_CONTENT_ROWS * rowHeight - keyGap;
+        float top = (GRID_CONTENT_ROWS - 1) * rowHeight + rowGap;
+        float bottom = GRID_CONTENT_ROWS * rowHeight - rowGap;
         float totalWeight = 0f;
         for (float weight : GRID_FUNCTION_WEIGHTS) {
             totalWeight += weight;

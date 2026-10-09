@@ -606,6 +606,46 @@ public class ImeEngineTest {
                 rankOf(screen, "夫") >= 0 || rankOf(screen, "福") >= 0);
     }
 
+    /**
+     * 自建词条记的必须是**用户实际敲出来的**那个拼音，不能按字反推。
+     *
+     * 用户报的是："输入过很多次 baodan 报单，但是这个词一直不能直接打出来。"
+     *
+     * 根因：`rememberForCompounding` 原来用 `canonicalPinyin`（逐字取最常用读音）
+     * 拼拼音，而词库里「单」的 **shan** 那条词频更高 —— 用户打 `bao` + `dan` 造出来
+     * 的「报单」被记到了 `bao'shan` 下面。于是打 baodan 永远出不来，打 baoshan 反而
+     * 会冒出「报单」。所有多音字都中这一枪，而且用户完全看不见自己的词去哪了。
+     *
+     * 这条测试连"坑的来源"一起钉住：中间那句断言就是在确认「单」的最常用读音确实
+     * 不是 dan。哪天词库重建把这个前提改了，这里会红，提醒该重新想一遍。
+     */
+    @Test
+    public void 自建词条记的是用户实际敲的拼音() throws IOException {
+        ImeEngine engine = newEngine();
+
+        assertFalse("词库里本来不该有「报单」，否则这条测的就不是自建了",
+                dictHas(engine, "bao'dan", "报单"));
+        assertEquals("「单」在词库里最常用的读音是 shan —— 这正是那个坑的来源",
+                "shan", engine.dict().charPinyin("单"));
+
+        // 走真实流程：打字 → 出候选 → 选中（直接 commit 不经过候选，就复现不出这个 bug）
+        assertTrue("打 bao 该出「报」", contains(engine.candidates("bao", 60), "报"));
+        engine.commit("bao", "报");
+        assertTrue("打 dan 该出「单」", contains(engine.candidates("dan", 60), "单"));
+        engine.commit("dan", "单");
+
+        assertTrue("词条该记在 bao'dan 下面，实际是 " + engine.userDictionary().entries(),
+                engine.userDictionary().contains("bao'dan", "报单"));
+        assertFalse("不该跑到 bao'shan 下面去：" + engine.userDictionary().entries(),
+                engine.userDictionary().contains("bao'shan", "报单"));
+
+        List<ImeEngine.Candidate> baodan = engine.candidates("baodan", 120);
+        assertTrue("打 baodan 该能直接打出「报单」：" + baodan, contains(baodan, "报单"));
+
+        List<ImeEngine.Candidate> baoshan = engine.candidates("baoshan", 120);
+        assertFalse("打 baoshan 不该冒出「报单」：" + baoshan, contains(baoshan, "报单"));
+    }
+
     @Test
     public void 混拼能打出内置词() throws IOException {
         ImeEngine engine = newEngine();
