@@ -2480,7 +2480,8 @@ public class PinyinImeAndroidTest {
         return view.getTop() + view.getHeight() / 2;
     }
 
-    /** 在顶栏里按文字找一个直接子 View（面板标题就摆在那儿）。 */
+    /**
+     * 在顶栏里按文字找一个直接子 View（面板标题就摆在那儿）。 */
     private static View findTextInBar(View topBar, String text) {
         ViewGroup group = (ViewGroup) topBar;
         for (int i = 0; i < group.getChildCount(); i++) {
@@ -4841,6 +4842,34 @@ public class PinyinImeAndroidTest {
         shadowOf(Looper.getMainLooper()).idle();
         assertEquals("lxygwqf", service.composingForTest());
         assertEquals("还没滑，不该进编辑模式", -1, service.editCursorForTest());
+
+        // **这条断言是防回归的关键，不是凑数的。** 真机上候选项是一堆可点击的
+        // TextView，它们会把 ACTION_DOWN 消费掉；而 ViewGroup 只有"没有任何子 View
+        // 消费"时才会把事件交给自己的 OnTouchListener —— 上一版就是挂在
+        // setOnTouchListener 上，于是连 DOWN 都收不到、方向永远判成"向右滑"，
+        // 用户报的正是"两个方向都没用"。这里先确认候选条里确实摆着可点击的候选项，
+        // 后面的滑动才是走真机那条路径。
+        View scroll = service.candidateScrollForTest();
+        assertNotNull("该有候选条", scroll);
+        ViewGroup bar = (ViewGroup) ((ViewGroup) scroll).getChildAt(0);
+        assertTrue("候选条里该摆着候选项，否则测不出真机那条路径", bar.getChildCount() > 0);
+        assertTrue("候选项该是可点击的（正是它会消费 DOWN）", bar.getChildAt(0).isClickable());
+
+        // **这条才是真正守住那个 bug 的断言。**
+        //
+        // 光靠下面几条行为断言在 Robolectric 里抓不住它 —— 实测过：把实现改回
+        // setOnTouchListener，下面几条照样全绿（Robolectric 的事件分发和真机不一样，
+        // 这里子 View 消费了 DOWN 之后事件仍会落到 OnTouchListener 上）。可在真机上
+        // ViewGroup 只有在"没有任何子 View 消费"时才会把事件交给自己的 OnTouchListener，
+        // 而候选项恰恰会把 DOWN 吃掉 —— 于是 DOWN 收不到、方向永远判成右滑。
+        //
+        // 所以这里直接钉住**结构**：候选条必须是个覆写过 dispatchTouchEvent 的子类
+        // （事件进这个 View 的第一站），而不是光秃秃的 HorizontalScrollView
+        // 再挂一个 OnTouchListener。改回后者这条立刻红。
+        assertTrue("候选条该自己覆写 dispatchTouchEvent 来跟踪滑动，不能靠 OnTouchListener"
+                        + "（真机上候选项会消费 DOWN，OnTouchListener 连 DOWN 都收不到）。"
+                        + "当前类型：" + scroll.getClass().getName(),
+                scroll.getClass() != android.widget.HorizontalScrollView.class);
 
         // 向左滑 = 看后面的候选 → 光标落在第一个拼音（l）后面
         service.swipeCandidateBarForTest(-40f);

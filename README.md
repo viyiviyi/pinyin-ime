@@ -700,10 +700,25 @@ zhe'ge'shi   ←   zhegeshi | zheges | zhegs | zgs | zges | zgshi | zgeshi
 | 向右滑（`dx > 0`，看**前面**的候选） | 想改末尾那一段 | **整串末尾**（`composing.length()`） |
 
 方向**按手指位移判，不看候选条 scrollX 的增减** —— 程序自己也会把候选条滚回开头
-（选完词之后），那一下会被误认成"用户往右滑了"。所以候选条挂了 `OnTouchListener`
-记方向（`ACTION_DOWN` 记起点、`ACTION_MOVE` 里超过阈值才定方向、只定一次），触摸
-来源的滚动按方向处理；没有触摸来源的滚动（滚轮、无障碍、程序自身）走
-`OnScrollChangedListener` 兜底，行为跟改动前一致。
+（选完词之后），那一下会被误认成"用户往右滑了"。所以候选条自己覆写
+`dispatchTouchEvent` 来记方向（`ACTION_DOWN` 记起点、`ACTION_MOVE` 里超过阈值才定
+方向、只定一次）；触摸来源的滚动按方向处理，没有触摸来源的滚动（滚轮、无障碍、
+程序自身）走 `OnScrollChangedListener` 兜底，行为跟改动前一致。
+
+> ⚠️ **这个跟踪必须挂在 `dispatchTouchEvent` 上，不能挂 `setOnTouchListener` ——
+> 挂错的版本上线过一次，两个方向全都不工作。**
+>
+> 原因是 `HorizontalScrollView` 是个 ViewGroup，它的子 View（候选项就是一堆可点击的
+> `TextView`）会把 `ACTION_DOWN` 消费掉；而 ViewGroup **只有"没有任何子 View 消费"
+> 时才会把事件交给自己的 OnTouchListener**。于是 DOWN 收不到、`candidateDownX`
+> 一直是初值，算出来的位移永远是大正数，方向恒为"向右滑"。`dispatchTouchEvent`
+> 是事件进这个 View 的第一站，无论最后谁消费都一定经过它。
+>
+> 更值得记的是**这条 bug 当时没被测出来**：把实现改回 `setOnTouchListener`，
+> 原来那几条行为断言在 Robolectric 里**照样全绿** —— 模拟环境的事件分发和真机不一样，
+> 子 View 消费了 DOWN 之后事件仍然落到了 OnTouchListener 上。所以现在测试里多了一条
+> 结构断言：**候选条必须是覆写过 `dispatchTouchEvent` 的子类**，改回旧写法它立刻红
+> （实测过）。行为测不出来的真实差异，就直接钉住那个事实。
 
 已经在编辑模式里时也照样挪（原实现有"`editCursor >= 0` 就返回"的早退），不然用户
 没法用滑动在两个位置之间来回切。轻轻碰一下（位移小于阈值）不算滑动，不改光标。

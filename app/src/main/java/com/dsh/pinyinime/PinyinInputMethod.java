@@ -568,13 +568,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         candidateBar.setOrientation(LinearLayout.HORIZONTAL);
         candidateBar.setGravity(Gravity.CENTER_VERTICAL);
 
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setBackgroundColor(theme.barBackground);
-        scroll.addView(candidateBar, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        candidateScroll = scroll;
-
         // 横向滑候选条有两个作用：换一屏看后面/前面的候选，以及**把拼音的光标
         // 挪到这一串的开头或末尾**，好接着补字。
         //
@@ -583,35 +576,29 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         //   向右滑（看前面的候选）→ 光标移到**整串末尾**，接着往后打。
         // 两头的语义是一致的：往哪个方向翻候选，就把光标送到那一头去。
         //
-        // 返回 false 不消费事件：滚动本身还是交给 ScrollView 做，这里只是搭个便车
-        // 看看方向。用 ViewTreeObserver 判 scrollX 的增减是不行的 —— 程序自己也会
-        // 把候选条滚回开头（选完词之后），那一下会被误认成"用户往右滑了"。
-        scroll.setOnTouchListener((v, event) -> {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    candidateTouching = true;
-                    candidateDownX = event.getX();
-                    candidateSwipeDir = 0;
-                    break;
-                case MotionEvent.ACTION_MOVE:
-                    if (candidateSwipeDir == 0) {
-                        float dx = event.getX() - candidateDownX;
-                        if (Math.abs(dx) > swipeUpSlop) {
-                            candidateSwipeDir = dx < 0 ? -1 : 1;
-                            moveEditCursorTo(candidateSwipeDir < 0);
-                        }
-                    }
-                    break;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    candidateTouching = false;
-                    candidateSwipeDir = 0;
-                    break;
-                default:
-                    break;
+        // **跟踪挂在 dispatchTouchEvent 上，不能挂 setOnTouchListener。**
+        // 挂 OnTouchListener 的版本上线过一次，两个方向全都不工作 —— 原因是
+        // HorizontalScrollView 是个 ViewGroup，它的子 View（候选项就是一堆可点击的
+        // TextView）会把 ACTION_DOWN 消费掉；而 ViewGroup 只有**没有任何子 View
+        // 消费**时才会把事件交给自己的 OnTouchListener。于是 DOWN 收不到、
+        // candidateDownX 一直是初值，方向判出来永远是"向右滑"。dispatchTouchEvent
+        // 是事件进这个 View 的第一站，无论最后谁消费都一定经过这里。
+        //
+        // 不消费事件（super 照常返回）：滚动本身还是交给 ScrollView 做，这里只是
+        // 搭个便车看方向。用 ViewTreeObserver 判 scrollX 的增减也不行 —— 程序自己
+        // 也会把候选条滚回开头（选完词之后），那一下会被误认成"用户往右滑了"。
+        HorizontalScrollView scroll = new HorizontalScrollView(this) {
+            @Override
+            public boolean dispatchTouchEvent(MotionEvent event) {
+                trackCandidateSwipe(event);
+                return super.dispatchTouchEvent(event);
             }
-            return false;
-        });
+        };
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setBackgroundColor(theme.barBackground);
+        scroll.addView(candidateBar, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        candidateScroll = scroll;
 
         // 用户开始横向滑候选 = 他在挑字，这时候进入"补全当前这一段"的编辑模式。
         // 用 ViewTreeObserver 而不是 setOnScrollChangeListener：后者要 API 23，
@@ -1160,6 +1147,41 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         editCursor = segmentEnd();
         refreshComposing();
+    }
+
+    /**
+     * 候选条上的手指轨迹：横向位移第一次超过阈值时定方向，并把编辑光标送过去。
+     *
+     * 只认**第一次**定下来的方向（`candidateSwipeDir` 一旦非 0 就不再改）：一次滑动
+     * 中途手指难免有回抖，反复改方向会让光标在两头之间跳。
+     *
+     * 为什么这个方法挂在 `dispatchTouchEvent` 上而不是 `setOnTouchListener`：
+     * 见 buildTopBar 里那段说明 —— 挂 OnTouchListener 会连 DOWN 都收不到。
+     */
+    private void trackCandidateSwipe(MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                candidateTouching = true;
+                candidateDownX = event.getX();
+                candidateSwipeDir = 0;
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (candidateSwipeDir == 0) {
+                    float dx = event.getX() - candidateDownX;
+                    if (Math.abs(dx) > swipeUpSlop) {
+                        candidateSwipeDir = dx < 0 ? -1 : 1;
+                        moveEditCursorTo(candidateSwipeDir < 0);
+                    }
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                candidateTouching = false;
+                candidateSwipeDir = 0;
+                break;
+            default:
+                break;
+        }
     }
 
     /**

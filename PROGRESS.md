@@ -16,7 +16,7 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.72**（`versionCode 73`） |
+| 当前版本 | **1.0.73**（`versionCode 74`） |
 | 测试 | **365 个**（engine 139 + Android 层 226），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
@@ -25,7 +25,7 @@
 装到手机（同一个 keystore，可以直接覆盖安装）：
 
 ```
-adb install -r X:\apks\pinyin-ime-1.0.72-release.apk
+adb install -r X:\apks\pinyin-ime-1.0.73-release.apk
 ```
 
 ---
@@ -54,6 +54,7 @@ adb install -r X:\apks\pinyin-ime-1.0.72-release.apk
 | 1.0.70 | 键盘多点触控（按 pointerId 跟踪、按按下顺序出字）；横屏两端各留一个导航栏厚度 | `1bcb78c` |
 | 1.0.71 | 修自建词条的拼音 bug（多音字被记到错误拼音下）；横屏去掉修饰键排 + 行距减半；按键文字改成真正的垂直居中 | 见 git log |
 | 1.0.72 | 候选条滑动按方向决定光标位置；横屏改成量窗口在屏幕里的实际位置反算内缩（上一版的窗口 flag 其实没写）；崩溃日志记录/查看/导出 | `25e8840` |
+| 1.0.73 | **修 1.0.72 引入的 bug**：候选条滑动的跟踪挂错了地方（setOnTouchListener 收不到 DOWN），两个方向全失效；改挂 dispatchTouchEvent | 见 git log |
 
 > 说明：1.0.69 那次是用户当场报的紧急修复，改完直接修、验证、出包，
 > **没有建计划树节点**（别的版本都有）。这里补记，免得以后翻计划树以为漏了一版。
@@ -153,7 +154,7 @@ static final class CandidateHighlightDrawable extends InsetDrawable {
 }
 ```
 
-### 3.6 验证纪律：我在这里犯过两次错
+### 3.6 验证纪律：我在这里犯过三次错，外加一次"测试全绿但 bug 还在"
 
 写下来是因为**这比写错代码更糟**：
 
@@ -169,9 +170,27 @@ static final class CandidateHighlightDrawable extends InsetDrawable {
    **量出窗口在屏幕里的实际位置再反算内缩**的办法。
 
 三次都是同一个毛病：**写下了"我打算做/我以为做了"的事，而不是"我验证过的"事。**
-所以下面这两条不是建议，是硬规矩。
+所以下面这几条不是建议，是硬规矩。
 
-由此定下两条规矩：
+**第四条是另一种病：测试全绿，功能全废。** 1.0.72 的候选条滑动改成了按方向定位，
+测试写了、跑通了、三条行为断言全绿 —— 可用户装上之后反馈"两个方向都没用"。根因是
+跟踪挂在了 `setOnTouchListener` 上，而 `HorizontalScrollView` 的子 View（候选项就是
+可点击的 `TextView`）会消费 `ACTION_DOWN`，ViewGroup 只有"没有任何子 View 消费"时
+才会把事件交给自己的 OnTouchListener。**把实现改回旧写法，那三条断言在 Robolectric
+里照样全绿** —— 模拟环境的事件分发和真机不一样，消费了 DOWN 之后事件仍然落到了
+OnTouchListener 上。
+
+结论：**当一个 bug 的真实机制在模拟环境里复现不出来时，就直接断言那个结构事实**，
+别指望行为断言。现在候选条多了这一条：
+
+```java
+assertTrue("候选条该自己覆写 dispatchTouchEvent 来跟踪滑动，不能靠 OnTouchListener",
+        scroll.getClass() != android.widget.HorizontalScrollView.class);
+```
+
+改回旧写法它立刻红（实测过）。这不优雅，但它守住的是一个**行为断言守不住的真机差异**。
+
+由此定下的规矩：
 
 - **断言要落在"用户看到的东西"上，不是"我设进去的值"上。** 要断言候选 View 的
   `getPaddingLeft/Right`，不是断言背景 drawable 的 inset。
@@ -181,6 +200,8 @@ static final class CandidateHighlightDrawable extends InsetDrawable {
   - `候选底色的实际渲染有缝且留白不变`：measure / layout / draw 到 Bitmap、在最上面
     一行逐像素数色块边界（三个相邻色块应出现 6 次边界），并把图写到
     `app/build/candidate-highlight.png` 供人直接打开看。
+- **模拟环境测不出来的真机差异，要另想办法守住**（钉结构、或者写进"必须真机确认"的
+  遗留清单），并且在汇报里**明确说这条没在真机上验过**。
 
 ### 3.7 语言与测试基础设施的小坑
 
