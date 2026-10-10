@@ -26,6 +26,8 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.EditText;
@@ -427,6 +429,19 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private int editCursor = -1;
     /** 下一次刷新候选栏时，无条件把候选栏的横向滚动退回开头。 */
     private boolean snapCandidateBar;
+    /**
+     * 候选条上手指这次滑动的方向：0 = 还没定，-1 = 向左（看后面的候选），
+     * 1 = 向右（看前面的候选）。
+     *
+     * 方向按**手指的位移**判，不按候选条 scrollX 的增减。理由是程序自己也会把
+     * 候选条滚回开头（选完词之后，见 refreshCandidates），那个动作和用户没关系，
+     * 只看 scrollX 会把它误当成"往右滑了一下"。
+     */
+    private int candidateSwipeDir;
+    /** 手指是不是还按在候选条上（按着时的滚动才算用户在滑）。 */
+    private boolean candidateTouching;
+    /** 手指按下时在候选条里的横坐标，用来看位移方向。 */
+    private float candidateDownX;
     private boolean english;
     private List<ImeEngine.Candidate> currentCandidates = Collections.emptyList();
     /** 联想开关。默认开着 —— 一个中文输入法上屏之后不接着猜下一个词是说不过去的。 */
@@ -560,10 +575,55 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         candidateScroll = scroll;
 
+        // 横向滑候选条有两个作用：换一屏看后面/前面的候选，以及**把拼音的光标
+        // 挪到这一串的开头或末尾**，好接着补字。
+        //
+        // 方向按手指位移分（见 candidateSwipeDir 的说明）：
+        //   向左滑（看后面的候选）→ 光标移到**第一个拼音**后面，接着补首字；
+        //   向右滑（看前面的候选）→ 光标移到**整串末尾**，接着往后打。
+        // 两头的语义是一致的：往哪个方向翻候选，就把光标送到那一头去。
+        //
+        // 返回 false 不消费事件：滚动本身还是交给 ScrollView 做，这里只是搭个便车
+        // 看看方向。用 ViewTreeObserver 判 scrollX 的增减是不行的 —— 程序自己也会
+        // 把候选条滚回开头（选完词之后），那一下会被误认成"用户往右滑了"。
+        scroll.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    candidateTouching = true;
+                    candidateDownX = event.getX();
+                    candidateSwipeDir = 0;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (candidateSwipeDir == 0) {
+                        float dx = event.getX() - candidateDownX;
+                        if (Math.abs(dx) > swipeUpSlop) {
+                            candidateSwipeDir = dx < 0 ? -1 : 1;
+                            moveEditCursorTo(candidateSwipeDir < 0);
+                        }
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    candidateTouching = false;
+                    candidateSwipeDir = 0;
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        });
+
         // 用户开始横向滑候选 = 他在挑字，这时候进入"补全当前这一段"的编辑模式。
         // 用 ViewTreeObserver 而不是 setOnScrollChangeListener：后者要 API 23，
         // 而这个输入法 minSdk 是 21。
+        //
+        // 手指按着的那种滚动已经在上面按方向处理过了，这里只兜底"没有触摸来源的
+        // 滚动"（鼠标滚轮、无障碍、程序自身），行为保持改动前那样：进入编辑模式、
+        // 光标停在开头这一段后面。
         scroll.getViewTreeObserver().addOnScrollChangedListener(() -> {
+            if (candidateTouching) {
+                return;
+            }
             if (scroll.getScrollX() > 0) {
                 enterEditModeAtCurrentSegment();
             }
@@ -1099,6 +1159,28 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         editCursor = segmentEnd();
+        refreshComposing();
+    }
+
+    /**
+     * 把拼音串的编辑光标送到**开头那一段之后**，或者**整串末尾**。
+     *
+     * 候选条往左滑（看后面的候选）时送到开头：用户多半是想补首字 —— 打 `xygwqf`
+     * 想拼「霞」，左滑之后光标落在 `x` 后面，再敲 `ia` 就成了 `xia...`。
+     * 往右滑（看前面的候选）时送到末尾：前面已经看过了，那是"接着往后打"。
+     *
+     * 和 {@link #enterEditModeAtCurrentSegment} 的区别有两点：一是按方向挑位置，
+     * 二是**已经在编辑模式里也照样挪** —— 不然用户没法用滑动在两个位置之间来回切。
+     */
+    private void moveEditCursorTo(boolean atStart) {
+        if (composing.isEmpty()) {
+            return;
+        }
+        int target = atStart ? segmentEnd() : composing.length();
+        if (editCursor == target) {
+            return;
+        }
+        editCursor = target;
         refreshComposing();
     }
 
@@ -1643,6 +1725,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 竖屏时这三样全部复位（横屏的方案不该影响竖屏），悬浮按钮也不出现在工具栏上。
      */
     private void applyLandscapeMode() {
+        applyWindowLayoutFlags();
         if (keyboard != null) {
             keyboard.setMaxHeightPx(landscape ? landscapeKeyboardMaxHeight() : 0);
             keyboard.setSplit(landscape && landscapeSplit);
@@ -1707,6 +1790,92 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             }
         }
         return dp(48);
+    }
+
+    /**
+     * 横屏时让输入法窗口铺满整屏（包括侧边导航栏那一条）。
+     *
+     * 为什么需要它：系统给输入法窗口的宽度**可能已经避开了侧边的导航栏**。那种情况下
+     * 键盘再怎么"两端内缩"也补不回那一条 —— 窗口根本画不到那里，用户看到的就是
+     * "有任务栏/导航栏那一侧是空的"（用户原话："手机任务栏那部分还是没有内容"）。
+     *
+     * 两手一起上，各管一件事：
+     *   1. 这里加 {@code FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS}，让窗口可以
+     *      越过常规的屏幕边界 —— 决定"键盘底色能不能铺到导航栏下面"的是这一步；
+     *   2. 键盘那边仍按**屏幕坐标**各自补差（{@code KeyboardView.updateSideInsets}）——
+     *      万一第 1 步在某些 ROM 上被忽略，按键的位置照样是对称的。
+     *
+     * 第 2 步是兜底，第 1 步才是那一条空白的正主。竖屏不加这个标志：竖屏的窗口本来
+     * 就不该伸到导航栏下面去。
+     */
+    private void applyWindowLayoutFlags() {
+        if (getWindow() == null) {
+            return;
+        }
+        Window window = getWindow().getWindow();
+        if (window == null) {
+            return;
+        }
+        WindowManager.LayoutParams params = window.getAttributes();
+        int wanted = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+        if (landscape) {
+            if ((params.flags & wanted) == wanted && params.horizontalMargin == 0f) {
+                return;
+            }
+            params.flags |= wanted;
+            params.horizontalMargin = 0f;
+        } else {
+            if ((params.flags & WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS) == 0) {
+                return;
+            }
+            params.flags &= ~WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+        }
+        window.setAttributes(params);
+    }
+
+    /**
+     * 当前布局的几何数字，给崩溃日志和设置页的"导出诊断信息"用。
+     *
+     * 这些数字存在的理由：布局类的问题（横屏键盘没铺满屏幕是最典型的一个）在开发机
+     * 和模拟器上复现不出来 —— 它们取决于那台设备的系统给了输入法窗口多大。把屏幕、
+     * 窗口、根布局、键盘四层的尺寸和位置都记下来，用户导出一份就能定位。
+     */
+    String layoutDiagnostics() {
+        StringBuilder sb = new StringBuilder();
+        DisplayMetrics metrics = getResources().getDisplayMetrics();
+        sb.append("横竖屏: ").append(landscape ? "横屏" : "竖屏").append('\n');
+        sb.append("导航栏厚度: ").append(navigationBarThicknessPx()).append("px\n");
+        sb.append("屏幕(横x竖): ")
+                .append(Math.max(metrics.widthPixels, metrics.heightPixels)).append('x')
+                .append(Math.min(metrics.widthPixels, metrics.heightPixels))
+                .append(" density=").append(metrics.density).append('\n');
+        if (rootView != null) {
+            int[] location = new int[2];
+            rootView.getLocationOnScreen(location);
+            sb.append("根布局: 屏幕位置=(").append(location[0]).append(',').append(location[1])
+                    .append(") 尺寸=").append(rootView.getWidth()).append('x')
+                    .append(rootView.getHeight()).append('\n');
+        } else {
+            sb.append("根布局: 还没建\n");
+        }
+        if (keyboard != null) {
+            int[] location = new int[2];
+            keyboard.getLocationOnScreen(location);
+            sb.append("键盘: 屏幕位置=").append(location[0])
+                    .append(" 宽度=").append(keyboard.getWidth())
+                    .append(" 按键内缩 左=").append(keyboard.sideInsetLeftForTest())
+                    .append(" 右=").append(keyboard.sideInsetRightForTest()).append('\n');
+        } else {
+            sb.append("键盘: 还没建\n");
+        }
+        if (getWindow() != null && getWindow().getWindow() != null) {
+            WindowManager.LayoutParams params = getWindow().getWindow().getAttributes();
+            sb.append("窗口: 宽=").append(params.width).append(" 高=").append(params.height)
+                    .append(" flags=0x").append(Integer.toHexString(params.flags))
+                    .append('\n');
+        }
+        return sb.toString();
     }
 
     /**
@@ -3600,6 +3769,23 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 测试用：当前拼音编辑光标的位置；-1 表示没在编辑。 */
     int editCursorForTest() {
         return editCursor;
+    }
+
+    /**
+     * 测试用：在候选条上滑一下。
+     *
+     * @param dx 手指的横向位移，负数是向左滑（看后面的候选），正数是向右滑
+     */
+    void swipeCandidateBarForTest(float dx) {
+        long t = SystemClock.uptimeMillis();
+        float x = 200f;
+        float y = 12f;
+        candidateScroll.dispatchTouchEvent(
+                MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        candidateScroll.dispatchTouchEvent(
+                MotionEvent.obtain(t, t + 10, MotionEvent.ACTION_MOVE, x + dx, y, 0));
+        candidateScroll.dispatchTouchEvent(
+                MotionEvent.obtain(t, t + 20, MotionEvent.ACTION_UP, x + dx, y, 0));
     }
 
     /** 测试用：候选栏上方那行拼音此刻显示成什么样（含光标竖线）。 */

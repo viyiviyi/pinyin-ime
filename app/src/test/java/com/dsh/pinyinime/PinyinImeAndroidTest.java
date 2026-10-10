@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Application;
@@ -23,6 +24,7 @@ import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -4817,5 +4819,99 @@ public class PinyinImeAndroidTest {
         assertTrue("替换浮层的输入框该会自己画光标，实际是 "
                         + service.replaceFindBoxForTest().getClass().getSimpleName(),
                 service.replaceFindBoxForTest() instanceof PopupEditText);
+    }
+
+    /**
+     * 候选条往哪边滑，拼音的光标就送到哪一头。
+     *
+     * 用户的要求是这么定的：向左滑（看后面的候选）→ 移到**第一个拼音**；
+     * 向右滑（看前面的候选）→ 移到**整串末尾**。
+     *
+     * 这条和 {@link #滑一下候选栏就能就地补全拼音} 的分工：那条管"横向滑了会进编辑
+     * 模式"，这条管"进编辑模式时光标停在哪儿"。方向按**手指位移**算，不按候选条
+     * scrollX 的增减 —— 程序自己也会把候选条滚回开头（选完词之后），只看 scrollX
+     * 会把它误认成"用户往右滑了"。
+     */
+    @Test
+    public void 候选条按滑动方向决定光标位置() throws Exception {
+        PinyinInputMethod service = startService();
+        for (char c : "lxygwqf".toCharArray()) {
+            service.onLetter(c);
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals("lxygwqf", service.composingForTest());
+        assertEquals("还没滑，不该进编辑模式", -1, service.editCursorForTest());
+
+        // 向左滑 = 看后面的候选 → 光标落在第一个拼音（l）后面
+        service.swipeCandidateBarForTest(-40f);
+        assertEquals("向左滑该把光标送到第一个拼音后面", 1, service.editCursorForTest());
+        assertEquals("l|xygwqf", service.composingViewTextForTest());
+
+        // 向右滑 = 看前面的候选 → 光标落到整串末尾
+        service.swipeCandidateBarForTest(40f);
+        assertEquals("向右滑该把光标送到整串末尾", 7, service.editCursorForTest());
+        assertEquals("lxygwqf|", service.composingViewTextForTest());
+
+        // 再往左滑能回到开头 —— 两个位置之间可以来回切
+        service.swipeCandidateBarForTest(-40f);
+        assertEquals("再向左滑该回到第一个拼音后面", 1, service.editCursorForTest());
+
+        // 位移小于判定的阈值时不算滑动，光标不动
+        int before = service.editCursorForTest();
+        service.swipeCandidateBarForTest(-2f);
+        assertEquals("轻轻碰一下不该改光标", before, service.editCursorForTest());
+    }
+
+    /**
+     * 横屏要给输入法窗口加"铺满整屏"的标志。
+     *
+     * 用户报过两次"横屏键盘没占满屏幕宽度、有任务栏那一侧是空的"。根因是系统给
+     * 输入法窗口的宽度可能已经避开了侧边导航栏 —— 那种情况下键盘再怎么两端内缩也
+     * 补不回那一条，因为窗口根本画不到那里。这两个标志就是让窗口越过常规边界。
+     *
+     * 竖屏不能带 FLAG_LAYOUT_NO_LIMITS：竖屏的窗口本来就不该伸到导航栏下面去。
+     */
+    @Test
+    @Config(qualifiers = "land")
+    public void 横屏给窗口加上铺满整屏的标志() throws Exception {
+        PinyinInputMethod service = startService();
+        assumeTrue("Robolectric 下拿不到软键盘窗口就跳过", service.getWindow() != null);
+        WindowManager.LayoutParams params =
+                service.getWindow().getWindow().getAttributes();
+        assertTrue("横屏该带 FLAG_LAYOUT_NO_LIMITS（当前 flags=0x"
+                        + Integer.toHexString(params.flags) + "）",
+                (params.flags & WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS) != 0);
+        assertTrue("横屏该带 FLAG_LAYOUT_IN_SCREEN",
+                (params.flags & WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN) != 0);
+    }
+
+    /** 竖屏不铺满：那条标志不该出现在竖屏的窗口上。 */
+    @Test
+    public void 竖屏不加铺满整屏的标志() throws Exception {
+        PinyinInputMethod service = startService();
+        assumeTrue("Robolectric 下拿不到软键盘窗口就跳过", service.getWindow() != null);
+        WindowManager.LayoutParams params =
+                service.getWindow().getWindow().getAttributes();
+        assertFalse("竖屏不该带 FLAG_LAYOUT_NO_LIMITS",
+                (params.flags & WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS) != 0);
+    }
+
+    /**
+     * 布局诊断信息要能把四层几何都吐出来。
+     *
+     * 这是给"导出崩溃日志"用的：布局类的问题（横屏没铺满最典型）在开发机上复现不出来，
+     * 只有真机的这些数字能说明系统到底给了输入法多大窗口。所以这几个字段一个都不能少 ——
+     * 少一个，用户导出回来的东西就少一条线索。
+     */
+    @Test
+    @Config(qualifiers = "land")
+    public void 布局诊断信息包含四层几何() throws Exception {
+        PinyinInputMethod service = startService();
+        String diag = service.layoutDiagnostics();
+        assertTrue("要有横竖屏：" + diag, diag.contains("横屏"));
+        assertTrue("要有导航栏厚度：" + diag, diag.contains("导航栏厚度:"));
+        assertTrue("要有屏幕尺寸：" + diag, diag.contains("屏幕(横x竖):"));
+        assertTrue("要有根布局那一段：" + diag, diag.contains("根布局:"));
+        assertTrue("要有键盘那一段（含按键内缩）：" + diag, diag.contains("按键内缩"));
     }
 }

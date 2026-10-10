@@ -1,6 +1,7 @@
 package com.dsh.pinyinime;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.util.TypedValue;
@@ -39,6 +40,7 @@ public class SettingsActivity extends Activity {
 
     private TextView statsView;
     private TextView appsView;
+    private TextView crashCountView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -118,7 +120,51 @@ public class SettingsActivity extends Activity {
         root.addView(reset, resetParams);
         root.addView(hint("清空后模型回到内置的出厂状态，内置词库不受影响。"));
 
+        root.addView(section("崩溃日志"));
+        crashCountView = body("");
+        root.addView(crashCountView);
+        root.addView(hint("输入法崩了之后系统会立刻把它拉起来，看着就像「闪了一下」。\n"
+                + "这里记下了每一次的现场（版本、机型、屏幕和窗口尺寸、异常堆栈），"
+                + "导出成文本发给开发者就能定位。"));
+
+        LinearLayout crashRow = new LinearLayout(this);
+        crashRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button shareCrash = new Button(this);
+        shareCrash.setText("导出");
+        shareCrash.setOnClickListener(v -> shareCrashLog());
+        Button clearCrash = new Button(this);
+        clearCrash.setText("清空");
+        clearCrash.setOnClickListener(v -> {
+            CrashLog.clear(this);
+            reloadStats();
+        });
+        LinearLayout.LayoutParams crashParams = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        crashParams.topMargin = dp(16);
+        crashRow.addView(shareCrash, crashParams);
+        crashRow.addView(clearCrash, crashParams);
+        root.addView(crashRow);
+
         return scroll;
+    }
+
+    /**
+     * 把崩溃日志导出成一段文本发出去。
+     *
+     * 走 {@code ACTION_SEND} 的纯文本，不带附件 —— 不用配 FileProvider，用户发到
+     * 微信、邮件、备忘录哪儿都行，开发者收到直接能看。末尾再附一份**当前**的诊断
+     * 信息（屏幕、窗口、键盘的尺寸和位置）：很多问题（比如横屏键盘没铺满）并不伴随
+     * 崩溃，用户"导出一次"就能连这个一起带上。
+     */
+    private void shareCrashLog() {
+        String logs = CrashLog.readAll(this);
+        String text = (logs.isEmpty() ? "（还没有记录到崩溃）\n" : logs)
+                + "\n===== 当前诊断信息 =====\n" + CrashLog.snapshot(this);
+        Intent intent = new Intent(Intent.ACTION_SEND);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_SUBJECT, "拼音输入法崩溃日志");
+        intent.putExtra(Intent.EXTRA_TEXT, text);
+        startActivity(Intent.createChooser(intent, "导出崩溃日志"));
     }
 
     // ------------------------------------------------------------ 统计 ----
@@ -161,6 +207,11 @@ public class SettingsActivity extends Activity {
             sb.append(pkg).append("：").append(String.join("、", top)).append('\n');
         }
         appsView.setText(sb.length() == 0 ? "还没有学到任何应用偏好。" : sb.toString().trim());
+
+        int crashes = CrashLog.count(this);
+        crashCountView.setText(crashes == 0
+                ? "还没有记录到崩溃。"
+                : "记录了 " + crashes + " 次崩溃，导出后可以发给开发者分析。");
     }
 
     private UserDictionary loadUserDictionary() {
