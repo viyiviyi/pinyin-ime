@@ -202,6 +202,32 @@ public final class UserDictionary {
         return byPinyin.isEmpty();
     }
 
+    /**
+     * 删掉用户造过的这个词 —— 它在**所有拼音下**的记录都删。
+     *
+     * 长按候选词"移除自造词"走这里。只删用户自己造的这一份；内置词库里本来有没有
+     * 这个词跟这件事无关（那是词库的事，见 {@code ImeEngine.forget} 的说明）。
+     *
+     * 每个拼音下留一个空桶不清理：查的时候拿到空表就等于没这个词，而桶的数量
+     * 上限是用户造过的拼音种类，清不清都不影响正确性。
+     *
+     * @return 真的删掉了什么返回 true（界面用它区分"移除了自造词"和"只是还原了词频"）
+     */
+    public boolean forget(String word) {
+        if (word == null || word.isEmpty()) {
+            return false;
+        }
+        boolean removed = false;
+        for (Map<String, Integer> bucket : byPinyin.values()) {
+            if (bucket.remove(word) != null) {
+                removed = true;
+            }
+        }
+        words.remove(word);
+        bestCount.remove(word);
+        return removed;
+    }
+
     public void clear() {
         byPinyin.clear();
         words.clear();

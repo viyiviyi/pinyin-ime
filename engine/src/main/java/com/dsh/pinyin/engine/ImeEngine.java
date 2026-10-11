@@ -2254,4 +2254,53 @@ public final class ImeEngine {
         decoder.invalidate();
         dirty = true;
     }
+
+    /**
+     * 把这个词"当没教过"：删掉用户自造的词条、清掉学习账本里跟它有关的痕迹。
+     *
+     * 用户长按候选词选"移除"时走这里。**内置词库的词条本身一个字节都不动** ——
+     * 那是词库的事，这里只是把它头上那些"你教过它"的加成抹掉，让它回到词库本来的
+     * 分数。所以同一个操作在两种情况下含义不同：自造词是"删掉"，词库词是"还原"。
+     *
+     * 自动建词那个"最近几个词"的窗口也要清：不清的话下一次上屏又会把它重新组合
+     * 出来，用户会觉得"明明删了它怎么又回来了"。
+     *
+     * @return 是不是真的删掉了一条自造词条（界面靠它决定提示文案）
+     */
+    public boolean forget(String word) {
+        if (word == null || word.isEmpty()) {
+            return false;
+        }
+        boolean removedUserWord = userDict.forget(word);
+        learning.forget(word);
+        if (removedUserWord) {
+            // 用户词条也是 trie 里的一批枝，删完得重建（rebuildTrie 会把词库和
+            // 剩下的用户词条一起重新插进去，所以顺带就把它清掉了）
+            rebuildTrie();
+        }
+        // 两个队列是并行的（同一个下标是同一个词的两半），必须一起删
+        java.util.Iterator<String> words = recentWords.iterator();
+        java.util.Iterator<String> pinyins = recentPinyin.iterator();
+        while (words.hasNext() && pinyins.hasNext()) {
+            String pending = words.next();
+            pinyins.next();
+            if (pending.equals(word)) {
+                words.remove();
+                pinyins.remove();
+            }
+        }
+        decoder.invalidate();
+        dirty = true;
+        return removedUserWord;
+    }
+
+    /** 这个词是不是用户自己造的（在用户词库里）。 */
+    public boolean isUserWord(String word) {
+        return userDict.containsWord(word);
+    }
+
+    /** 这个词在不在内置词库里（含单字）。 */
+    public boolean isDictionaryWord(String word) {
+        return dict.hasWord(word);
+    }
 }

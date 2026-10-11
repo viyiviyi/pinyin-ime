@@ -16,8 +16,8 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.73**（`versionCode 74`） |
-| 测试 | **365 个**（engine 139 + Android 层 226），全绿 |
+| 当前版本 | **1.0.74**（`versionCode 75`） |
+| 测试 | **370 个**（engine 141 + Android 层 229），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
@@ -25,7 +25,7 @@
 装到手机（同一个 keystore，可以直接覆盖安装）：
 
 ```
-adb install -r X:\apks\pinyin-ime-1.0.73-release.apk
+adb install -r X:\apks\pinyin-ime-1.0.74-release.apk
 ```
 
 ---
@@ -55,6 +55,7 @@ adb install -r X:\apks\pinyin-ime-1.0.73-release.apk
 | 1.0.71 | 修自建词条的拼音 bug（多音字被记到错误拼音下）；横屏去掉修饰键排 + 行距减半；按键文字改成真正的垂直居中 | 见 git log |
 | 1.0.72 | 候选条滑动按方向决定光标位置；横屏改成量窗口在屏幕里的实际位置反算内缩（上一版的窗口 flag 其实没写）；崩溃日志记录/查看/导出 | `25e8840` |
 | 1.0.73 | **修 1.0.72 引入的 bug**：候选条滑动的跟踪挂错了地方（setOnTouchListener 收不到 DOWN），两个方向全失效；改挂 dispatchTouchEvent | 见 git log |
+| 1.0.74 | 候选词长按移除：自造词删除，词库词还原默认词频（清学习痕迹并同步减总数） | 见 git log |
 
 > 说明：1.0.69 那次是用户当场报的紧急修复，改完直接修、验证、出包，
 > **没有建计划树节点**（别的版本都有）。这里补记，免得以后翻计划树以为漏了一版。

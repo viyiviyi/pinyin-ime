@@ -40,6 +40,7 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.dsh.pinyin.engine.AppSlots;
 import com.dsh.pinyin.engine.ImeEngine;
@@ -355,6 +356,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 长按条目浮出来的那个小菜单（收藏 / 编辑 / 置顶）。 */
     private PopupWindow clipboardMenu;
+    /** 长按候选词浮出来的小菜单（移除自造词 / 还原默认词频），同一时刻只会有一个。 */
+    private PopupWindow candidateMenu;
 
     /**
      * 编辑走的是**独立的 Activity**（{@link ClipboardEditActivity}），不在这儿留状态。
@@ -1220,6 +1223,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (candidateBar == null) {
             return;
         }
+        // 候选一重画，原来那个锚点 View 就没了 —— 菜单再浮着就没地方可依（位置会
+        // 停在旧坐标上）。所以重画之前先把它收掉。
+        hideCandidateMenu();
         candidateBar.removeAllViews();
         // 候选重算之后要把横向滚动退回开头。用户刚选掉一个词，接下来这一屏是
         // 全新的候选，停在上一轮的滚动位置上没有意义，还会让人以为前面没词了。
@@ -1585,7 +1591,95 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         view.setTag(TAG_CANDIDATE);
         view.setOnClickListener(v -> commitCandidate(candidate));
+        // 长按 = 移除这个词（自造词删掉、词库词还原默认词频），见 showCandidateMenu。
+        // 返回 true 表示这次长按被吃掉了，不再往下传 —— 候选条是横向滚动容器，
+        // 长按不移动手指本来也不会滚，这里只是把意图说清楚。
+        view.setOnLongClickListener(v -> {
+            showCandidateMenu(view, candidate.word);
+            return true;
+        });
         return view;
+    }
+
+    // ------------------------------------------------------ 候选词长按菜单 ----
+
+    /**
+     * 长按一个候选词，浮出小菜单。
+     *
+     * 菜单项跟着"这个词是从哪来的"走：
+     *   **用户自己造的词条** → 「移除自造词」，从用户词库里删掉，以后不再出现；
+     *   **内置词库里的词**   → 「还原默认词频」，清掉学习账本里的那些加成
+     *                          （应用内高频、纠错学来的、容错救回来的、词对），
+     *                          让它回到词库本来的分数 —— 词条本身一个字节都不动。
+     *
+     * 两样都不是的（按词接龙拼出来的、整句解码出来的）**不给菜单**：那些不是
+     * "被记住的词"，本来就没有东西可移除，给个菜单反而让人以为删掉了什么。
+     */
+    private void showCandidateMenu(View anchor, String word) {
+        hideCandidateMenu();
+        if (engine == null || word == null || word.isEmpty()) {
+            return;
+        }
+        boolean userWord = engine.isUserWord(word);
+        boolean dictWord = engine.isDictionaryWord(word);
+        if (!userWord && !dictWord) {
+            return;
+        }
+
+        LinearLayout menu = panelColumn();
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelBackground);
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), theme.panelKeyPressed);
+        menu.setBackground(bg);
+        menu.setPadding(dp(4), dp(4), dp(4), dp(4));
+        // 自造词优先报"移除"：万一某个词既在用户词库里又在词库里，删掉自造的那份
+        // 才是用户长按想要的，"还原词频"对他没有意义。
+        addCandidateMenuItem(menu, userWord ? "移除自造词" : "还原默认词频", word);
+
+        int width = dp(130);
+        menu.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        candidateMenu = new PopupWindow(menu, width,
+                Math.max(menu.getMeasuredHeight(), dp(40)));
+        candidateMenu.setClippingEnabled(false);
+        // 和剪贴板菜单一样**不抢焦点**：一抢输入法窗口就失去焦点，键盘跟着收起来
+        candidateMenu.setFocusable(false);
+        candidateMenu.setTouchable(true);
+        candidateMenu.setBackgroundDrawable(null);
+        candidateMenu.setOutsideTouchable(true);
+        candidateMenu.showAsDropDown(anchor, 0, 0);
+    }
+
+    /** 候选菜单里的那一项：点了就执行移除，然后重算候选并提示结果。 */
+    private void addCandidateMenuItem(LinearLayout menu, String label, String word) {
+        TextView item = new TextView(this);
+        item.setText(label);
+        item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        item.setTextColor(theme.panelText);
+        item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setPadding(dp(14), 0, dp(14), 0);
+        item.setSingleLine(true);
+        item.setTag(label);
+        item.setOnClickListener(v -> {
+            hideCandidateMenu();
+            boolean removedUserWord = engine.forget(word);
+            // 分数变了，候选得重新算一遍，不然用户还看着刚才那一屏
+            refreshCandidates();
+            Toast.makeText(this, removedUserWord
+                            ? "已移除自造词「" + word + "」"
+                            : "「" + word + "」已还原默认词频",
+                    Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+        menu.addView(item, params);
+    }
+
+    private void hideCandidateMenu() {
+        if (candidateMenu != null && candidateMenu.isShowing()) {
+            candidateMenu.dismiss();
+        }
     }
 
     // -------------------------------------------------------- 键盘区的面板 ----
@@ -1652,6 +1746,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (panel != PANEL_KEYBOARD) {
             hideReplacePopup();
             hideClipboardMenu();
+            hideCandidateMenu();
         }
         // 顶栏左边那一格是"面板标题 / 拼音串"共用的，换页时两个一起刷：
         // 标题只在面板打开时露出来，拼音串反过来只在键盘上露出来
@@ -3878,6 +3973,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /** 候选栏里此刻显示的词（不含没候选时那排工具按钮）。 */
+    /** 测试用：拿到引擎，用来直接造词条、查学习账本。 */
+    ImeEngine engineForTest() {
+        return engine;
+    }
+
     List<String> visibleCandidatesForTest() {
         java.util.List<String> out = new java.util.ArrayList<>();
         if (candidateBar == null) {
@@ -4527,6 +4627,53 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         View item = clipboardMenu.getContentView().findViewWithTag(label);
+        if (item != null) {
+            item.performClick();
+        }
+    }
+
+    /** 测试用：长按候选条上的某个词（找不到那个词就什么都不做，菜单不会弹出来）。 */
+    void longPressCandidateForTest(String word) {
+        if (candidateBar == null) {
+            return;
+        }
+        for (int i = 0; i < candidateBar.getChildCount(); i++) {
+            View child = candidateBar.getChildAt(i);
+            if (!(child instanceof TextView)) {
+                continue;
+            }
+            String shown = ((TextView) child).getText().toString();
+            // 纠错学来的词前面有个 ★ 记号（见 makeCandidateView），比对时去掉
+            if (shown.equals(word) || shown.equals("★" + word)) {
+                showCandidateMenu(child, word);
+                return;
+            }
+        }
+    }
+
+    /** 测试用：候选菜单开着吗；开着的话里面有哪些项（按显示顺序）。 */
+    List<String> candidateMenuLabelsForTest() {
+        List<String> labels = new ArrayList<>();
+        if (candidateMenu == null || !candidateMenu.isShowing()
+                || candidateMenu.getContentView() == null) {
+            return labels;
+        }
+        ViewGroup menu = (ViewGroup) candidateMenu.getContentView();
+        for (int i = 0; i < menu.getChildCount(); i++) {
+            View child = menu.getChildAt(i);
+            if (child instanceof TextView) {
+                labels.add(((TextView) child).getText().toString());
+            }
+        }
+        return labels;
+    }
+
+    /** 测试用：点候选菜单里的某一项。 */
+    void clickCandidateMenuForTest(String label) {
+        if (candidateMenu == null || candidateMenu.getContentView() == null) {
+            return;
+        }
+        View item = candidateMenu.getContentView().findViewWithTag(label);
         if (item != null) {
             item.performClick();
         }

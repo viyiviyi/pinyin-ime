@@ -2418,6 +2418,96 @@ public class PinyinImeAndroidTest {
         service.selectCandidateForTest(index);
     }
 
+    // ------------------------------------------------------ 候选词长按移除 ----
+
+    /**
+     * 长按一个**自造词**：菜单是「移除自造词」，点了之后它就不再出现。
+     *
+     * 走真实流程造词（打字 → 选中），因为词条的拼音是从候选里取的
+     * （见 `自建词条记的是用户实际敲的拼音`）。
+     */
+    @Test
+    public void 长按候选能移除自造词() throws Exception {
+        PinyinInputMethod service = startService();
+        ImeEngine engine = service.engineForTest();
+
+        // 造词直接用引擎调，不走 service 打字：自动建词有个 8 秒的"连着打"时间窗
+        // （见 ImeEngine.COMPOUND_WINDOW_MS），跑整个测试类时机器一忙，两次上屏
+        // 之间就可能超过它，词条建不出来 —— 那是**测试的**时序问题，不是功能问题。
+        // 这个测试要验的是长按菜单，前提就造得干脆一点。
+        engine.candidates("bao", 60);
+        engine.commit("bao", "报");
+        engine.candidates("dan", 60);
+        engine.commit("dan", "单");
+        assertTrue("前提：该造出「报单」这条自造词，实际词条：" + engine.userDictionary().entries()
+                        + "，用户词条数 " + engine.userDictionary().size(),
+                engine.isUserWord("报单"));
+
+        clearComposing(service);
+        for (char c : "baodan".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertTrue("前提：造完之后候选里该有它：" + service.currentCandidatesForTest(),
+                service.currentCandidatesForTest().contains("报单"));
+
+        service.longPressCandidateForTest("报单");
+        assertEquals("自造词的菜单该是「移除自造词」",
+                java.util.Collections.singletonList("移除自造词"),
+                service.candidateMenuLabelsForTest());
+
+        service.clickCandidateMenuForTest("移除自造词");
+        assertFalse("移除之后引擎里不该还有这条自造词", engine.isUserWord("报单"));
+        assertFalse("候选里也不该再有：" + service.currentCandidatesForTest(),
+                service.currentCandidatesForTest().contains("报单"));
+    }
+
+    /**
+     * 长按一个**词库词**：菜单是「还原默认词频」，点了之后**词还在** ——
+     * 还原的是学习账本里的加成，不是删词。
+     */
+    @Test
+    public void 长按候选能还原词库词的默认词频() throws Exception {
+        PinyinInputMethod service = startService();
+        ImeEngine engine = service.engineForTest();
+        assertTrue("前提：「水果」在内置词库里", engine.isDictionaryWord("水果"));
+        assertFalse("前提：它不是自造词", engine.isUserWord("水果"));
+
+        clearComposing(service);
+        for (char c : "shuiguo".toCharArray()) {
+            service.onLetter(c);
+        }
+        service.longPressCandidateForTest("水果");
+        assertEquals("词库词的菜单该是「还原默认词频」",
+                java.util.Collections.singletonList("还原默认词频"),
+                service.candidateMenuLabelsForTest());
+
+        service.clickCandidateMenuForTest("还原默认词频");
+        assertTrue("词库里的词条一个字节都不能动", engine.isDictionaryWord("水果"));
+        assertTrue("它还得在候选里：" + service.currentCandidatesForTest(),
+                service.currentCandidatesForTest().contains("水果"));
+    }
+
+    /**
+     * 既不是自造词、也不在词库里的候选（按词接龙拼的、整句解码出来的）**不给菜单**。
+     *
+     * 那些不是"被记住的词"，本来就没有东西可移除；给个菜单反而让人以为删掉了什么。
+     */
+    @Test
+    public void 拼出来的候选不给长按菜单() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        for (char c : "mingtianwoyaoqugongsi".toCharArray()) {
+            service.onLetter(c);
+        }
+        String decoded = "明天我要去公司";
+        assertTrue("前提：整句解出来的候选在候选栏上：" + service.currentCandidatesForTest(),
+                service.currentCandidatesForTest().contains(decoded));
+        assertFalse("前提：它不在词库里", service.engineForTest().isDictionaryWord(decoded));
+
+        service.longPressCandidateForTest(decoded);
+        assertTrue("拼出来的候选不该弹菜单", service.candidateMenuLabelsForTest().isEmpty());
+    }
+
     /** 把攒着的拼音清掉，回到可以重新输入的状态。 */
     private static void clearComposing(PinyinInputMethod service) {
         int guard = 0;

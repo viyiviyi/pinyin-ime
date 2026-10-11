@@ -646,6 +646,69 @@ public class ImeEngineTest {
         assertFalse("打 baoshan 不该冒出「报单」：" + baoshan, contains(baoshan, "报单"));
     }
 
+    /**
+     * 长按移除：自造词条要真的没掉，而且**当场**就不能再打出来。
+     *
+     * 走的是真实流程（打字 → 出候选 → 选中），因为词条的拼音是从候选里取的
+     * （见 `自建词条记的是用户实际敲的拼音`），直接调 commit 反而测不到那条路。
+     */
+    @Test
+    public void 按词遗忘能删掉自造词条() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.setPackage("com.test.app");
+
+        engine.candidates("bao", 60);
+        engine.commit("bao", "报");
+        engine.candidates("dan", 60);
+        engine.commit("dan", "单");
+
+        assertTrue("前提：造完之后该有这条自造词", engine.isUserWord("报单"));
+        assertTrue("前提：造完就该能打出来", contains(engine.candidates("baodan", 120), "报单"));
+        assertFalse("自造词当然不在内置词库里", engine.isDictionaryWord("报单"));
+
+        assertTrue("长按移除该报告确实删掉了一条自造词", engine.forget("报单"));
+
+        assertFalse("自造词条该没了", engine.isUserWord("报单"));
+        assertFalse("候选栏里也不该再有它", contains(engine.candidates("baodan", 120), "报单"));
+    }
+
+    /**
+     * 长按移除：内置词库的词**不能删**，只是把它头上那些"你教过它"的加成抹掉。
+     *
+     * 断言落在学习账本上而不是候选分数上：分数里还混着模型那一项，而模型是被
+     * 在线训练过的，没法"还原"—— 能精确还原的就是这些账本加成。
+     */
+    @Test
+    public void 按词遗忘能把词库词的加成清零() throws IOException {
+        ImeEngine engine = newEngine();
+        assertTrue("前提：它在内置词库里", engine.isDictionaryWord("水果"));
+        assertFalse("前提：它不是自造词", engine.isUserWord("水果"));
+
+        // 应用内偏好算的是"这个应用里的实际占比 对比 全局占比"（见 appBoost 的说明），
+        // 所以必须先在**另一个应用**里打点别的东西 —— 只在一个应用里打字的话两边
+        // 永远相等，学不到任何偏好，这个前提立不住。
+        engine.setPackage("com.other.app");
+        for (int i = 0; i < 20; i++) {
+            engine.candidates("mingtian", 60);
+            engine.commit("mingtian", "明天");
+        }
+        engine.setPackage("com.test.app");
+        for (int i = 0; i < 12; i++) {
+            engine.candidates("shuiguo", 60);
+            engine.commit("shuiguo", "水果");
+        }
+        float learnt = engine.learning().appBoost("com.test.app", "水果");
+        assertTrue("前提：反复用之后该有应用内偏好加成，实际 " + learnt, learnt > 0f);
+
+        assertFalse("词库词不算自造词，移除报告 false", engine.forget("水果"));
+
+        assertEquals("移除之后应用内偏好该归零", 0f,
+                engine.learning().appBoost("com.test.app", "水果"), 0.001f);
+        assertTrue("词库里的词条一个字节都不该动", engine.isDictionaryWord("水果"));
+        assertTrue("它还得在候选里（只是回到默认分数）",
+                contains(engine.candidates("shuiguo", 60), "水果"));
+    }
+
     @Test
     public void 混拼能打出内置词() throws IOException {
         ImeEngine engine = newEngine();

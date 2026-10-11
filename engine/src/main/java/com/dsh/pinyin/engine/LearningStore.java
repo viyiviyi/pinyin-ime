@@ -71,6 +71,48 @@ public final class LearningStore {
 
     // ------------------------------------------------------------ 记录 ----
 
+    /**
+     * 把某个词的学习痕迹全部清掉，让它回到"没被教过"的状态。
+     *
+     * 用户长按一个候选词选"移除"时走这里（见 {@code ImeEngine.forget}）：自造的词条
+     * 由 {@link UserDictionary} 那边删，而"这个词在我这儿特别常用""这个词是纠错学来的"
+     * "这个词是容错救回来的"这些加成记在本类里，必须一起清 —— 只清一半的话，用户会
+     * 觉得"明明移除了它怎么还排在前面"。
+     *
+     * **各处的总数要跟着减。** {@link #appBoost} 算的是"实际次数 对比 按全局比例得出的
+     * 期望次数"，只删词的次数而不减总数，比例就偏了，受影响的会是**别的词**：
+     * 分母变小，其他词会显得比实际更常用。所以 appTotals 和 globalTotal 都要同步减。
+     */
+    public void forget(String word) {
+        if (word == null || word.isEmpty()) {
+            return;
+        }
+        Integer globalGone = globalCounts.remove(word);
+        if (globalGone != null) {
+            globalTotal = Math.max(0, globalTotal - globalGone);
+        }
+        for (Map.Entry<String, Map<String, Integer>> entry : appCounts.entrySet()) {
+            Integer gone = entry.getValue().remove(word);
+            if (gone != null) {
+                appTotals.merge(entry.getKey(), -gone, Integer::sum);
+            }
+        }
+        forgetIn(corrections, word);
+        forgetIn(rejections, word);
+        forgetIn(inputFixes, word);
+        forgetIn(pairs, word);
+        // 它作为"上一个词"的那一份也清掉：那份记的是"这个词后面接过谁"，
+        // 词本身都移除了，再拿它去联想没有意义。
+        pairs.remove(word);
+    }
+
+    /** 把 word 从"上下文 → 词 → 次数"这张表的每个内层里删掉。 */
+    private static void forgetIn(Map<String, Map<String, Integer>> table, String word) {
+        for (Map<String, Integer> inner : table.values()) {
+            inner.remove(word);
+        }
+    }
+
     /** 记一次上屏。 */
     public void recordCommit(String packageName, String word) {
         if (word == null || word.isEmpty()) {

@@ -276,6 +276,23 @@ public final class PinyinDict {
         return charPinyin.get(hanzi);
     }
 
+    /**
+     * 这个词（含单字）在不在内置词库里。
+     *
+     * 和 {@link #wordFreq} 的区别：那个只认多字词（单字的"成词加成"没有意义），
+     * 而这里要回答的是"这是不是词库本来就有的条目" —— 长按候选移除时靠它区分
+     * "词库词，还原词频就行"和"什么都不用做"。
+     */
+    public boolean hasWord(String word) {
+        if (word == null || word.isEmpty()) {
+            return false;
+        }
+        if (word.length() == 1) {
+            return charPinyin.containsKey(word);
+        }
+        return wordFreq.containsKey(word);
+    }
+
     /** 词库里是否已经有这一条（拼音与汉字都对得上）。 */
     public boolean hasExact(String pinyinKey, String word) {
         List<Entry> list = byPinyin.get(pinyinKey);
