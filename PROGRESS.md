@@ -57,6 +57,7 @@ adb install -r X:\apks\pinyin-ime-1.0.75-release.apk
 | 1.0.73 | **修 1.0.72 引入的 bug**：候选条滑动的跟踪挂错了地方（setOnTouchListener 收不到 DOWN），两个方向全失效；改挂 dispatchTouchEvent | 见 git log |
 | 1.0.74 | 候选词长按移除：自造词删除，词库词还原默认词频（清学习痕迹并同步减总数） | 见 git log |
 | 1.0.75 | **修真机崩溃**：落盘线程遍历词库/账本/槽位表/剪贴板时被主线程改动，抛 `ConcurrentModificationException`（1.0.73 就在） | 见 git log |
+| 1.0.76 | 在 Genymotion 上逐项实测此前没验过的界面行为（键盘 / 候选条 / 横屏 / 光标面板与替换 / 剪贴板 / 崩溃日志），并把点击热区与可见范围对照了一遍。**本轮没有发现需要修的代码问题**，改动只有版本号与文档 | 见 git log |
 
 > 说明：1.0.69 那次是用户当场报的紧急修复，改完直接修、验证、出包，
 > **没有建计划树节点**（别的版本都有）。这里补记，免得以后翻计划树以为漏了一版。
@@ -282,6 +283,53 @@ java.util.ConcurrentModificationException
 
 ---
 
+### 3.10 在 Genymotion 上做验证：能用的办法和四个坑
+
+模拟器序列号 `192.168.56.102:5555`（Genymobile Phone / Android 12 / API 31 / x86_64 / 570x1230）。
+验机脚本 `tools/device.ps1`，子命令：`ktap / klong / kswipe`（点输入法窗口）、
+`tap / long / swipe`（点应用界面）、`search`（进输入靶子）、`ink`（数候选栏墨量）、
+`boxtxt`（读输入框文字）、`shot`、`rot`、`key`、`text`、`status`。坐标一律用设备物理像素。
+
+四个必须知道的坑：
+
+1. **`show_ime_with_hard_keyboard` 必须是 1**。Genymotion 模拟了硬件键盘，而系统这条设置
+   默认是 0，意思就是"有硬件键盘时不弹软键盘"。表现很有迷惑性：`dumpsys input_method`
+   里 `mInputShown=true`、`mCurMethodId` 也对，但屏幕上根本没有键盘，输入法窗口
+   `mViewVisibility=0x8`。一条命令解决：`settings put secure show_ime_with_hard_keyboard 1`。
+
+2. **adb 的 `input tap` 点不动输入法窗口**。Android 有意不让注入的触摸事件分发给输入法
+   （防止应用伪造输入法按键），但 `input keyevent` 反而能被输入法收到。所以点键盘必须
+   直接写内核输入设备：`sendevent /dev/input/event5 ...`。选 event5 的依据：它是
+   "Genymotion Virtual Input"，`getevent -pl` 显示 ABS 范围 0-569 / 0-1229 正好等于屏幕
+   分辨率（不用换算），且 `/dev/input/event*` 是 `crw-rw---- root input`、adb shell 用户
+   属于 input 组，可写。
+
+3. **`uiautomator dump` 拿不到输入法窗口里的任何节点**。键盘、候选栏、剪贴板面板、光标面板
+   在 UI 树里全是空的，只有应用侧的控件可见。所以输入法界面只能靠截图判读，或者用像素判据
+   （`ink` 数候选栏那一行的墨量；`boxtxt` 读搜索框文字）。
+
+4. **`am start` 对已在栈顶的 Activity 只投递 intent、不触发 `onStartInput`**，输出是
+   `Warning: Activity not started, intent has been delivered to currently running top-most instance.`
+   要强制重建得加 `-f 0x04000000`（CLEAR_TOP）。这条直接卡住过剪贴板的验证：历史是在
+   `onStartInput` 里调 `captureClipboard()` 读系统剪贴板记下来的，Activity 不重建就永远捕不到，
+   看起来像"剪贴板功能坏了"。
+
+另外三条测出来的事实，避免误判：
+
+- **候选行的 y 会随候选内容变**（实测出现过 750/751/757/760/771），键盘也整体跟着下移。
+  用记忆里的坐标会点错键。现量的办法：在 x=200~560 里找暗像素最多的那一行。
+- **`input text` 不是直接写编辑器**，它注入的是按键事件、被输入法收下当拼音（所以搜索框
+  看着还是空的）。要真正上屏必须点候选；在搜索框里按回车不会上屏拼音。
+- **判断"系统剪贴板有没有内容"**：长按空输入框。只出 Paste 说明剪贴板空；出现
+  Cut/Copy/Paste/Share 说明输入框里确实有选中的文字。
+
+**多点触控在这台模拟器上验不了**，不是功能问题：`getevent -pl` 显示 event5 只有
+`ABS_MT_POSITION_X/Y` 与 `ABS_MT_PRESSURE`，**没有 `ABS_MT_SLOT`、没有 `ABS_MT_TRACKING_ID`**，
+是个单点设备。注入的第二根手指会被内核当成"按下后移动"，所以先按 1 再按 2 得到的是 1 而不是 2。
+用 `settings put system pointer_location 1` 可以独立确认屏幕上只有一个触点。要验多点触控只能用真机。
+
+---
+
 ## 四、待办与已知问题
 
 按"用户提过、但还没解决"和"知道的限制"排：
@@ -301,10 +349,10 @@ java.util.ConcurrentModificationException
    输入框。这是独立界面的固有代价（见 3.4），别的输入法也这样。
 6. **光标粗细（2dp）和闪烁节奏（500ms）是写死的**，不跟随系统主题 ——
    只影响替换浮层那两个框。
-7. **横屏按键对称性仍待真机确认。** 1.0.72 改成"量出窗口在屏幕里的实际位置反算内缩"
-   之后，对称性**不再依赖系统给多大的窗口**（纯计算，三种窗口形态都有测试），
-   所以这一条的风险比上一版小得多；但"面板本身有没有铺满整屏"仍然取决于系统对 IME
-   窗口的处置。如果哪端还是不对称，需要的是实际现象（哪端多了或少了、大概多宽）。
+7. **横屏按键对称性已在 Genymotion 上确认**（1.0.76 实测）。横屏 1230x570、导航栏在右侧宽 70：
+   按键区横跨 x=71..1092，左留白 71、右留白 68，两端对称且都约等于一个导航栏厚度；键盘背景
+   从 x=0 铺到 x=1160（导航栏左缘），没有哪一侧留空。修饰键排在横屏不显示、行距从竖屏的
+   15px 收到 6px，也都与 1.0.71 的设计一致。
 8. **崩溃日志已经就位，等用户导出。** 输入法崩溃会被系统自动拉起，用户看到的是
    "闪一下又好了"；现在每次崩溃都会留下一条记录（含版本、机型、屏幕、完整堆栈），
    设置页可以导出成文本。下次拿到崩溃日志就能直接定位，不用再靠猜。
@@ -334,5 +382,14 @@ $env:GRADLE_USER_HOME="$cache\gradle-home"
 
 # 出包之后
 Copy-Item dist\pinyin-ime-<版本>-release.apk X:\apks\ -Force
+
+# 在 Genymotion 上验输入法（模拟器先跑起来，并设好软键盘开关）
+#   adb shell settings put secure show_ime_with_hard_keyboard 1
+# 坑与用法见 §3.10：点键盘必须 ktap（input tap 到不了输入法窗口）
+powershell -File tools\device.ps1 status       # 设备、默认输入法、软键盘开关
+powershell -File tools\device.ps1 search       # 打开设置搜索页当输入靶子
+powershell -File tools\device.ps1 ktap 31 830  # 点 q 键
+powershell -File tools\device.ps1 ink          # 数候选栏墨量，判断键盘有没有被点动
+powershell -File tools\device.ps1 shot "$env:TEMP\pinyin-ime\x.png"
 adb install -r X:\apks\pinyin-ime-<版本>-release.apk
 ```
