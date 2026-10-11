@@ -10,10 +10,10 @@ import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 用户行为的显式统计：应用内词频 + 输错纠正表。
@@ -40,15 +40,23 @@ public final class LearningStore {
     /** 词对表最多记多少个不同的上文。 */
     private static final int MAX_PAIR_CONTEXTS = 6000;
 
-    private final Map<String, Map<String, Integer>> appCounts = new HashMap<>();
-    private final Map<String, Integer> appTotals = new HashMap<>();
-    private final Map<String, Integer> globalCounts = new HashMap<>();
+    /**
+     * 这几张表都用并发容器，理由和 {@link UserDictionary} 完全一样：落盘发生在
+     * 后台线程（{@code PinyinInputMethod.saveNow}），它要遍历这些表，而主线程
+     * 随时在往里记新的一笔。普通 HashMap 会当场抛 ConcurrentModificationException。
+     *
+     * 写入方只有输入法主线程一个，所以需要的是"一边写一边读不许炸"，不是多写方
+     * 之间的原子性；weakly consistent 的迭代器正好够用。
+     */
+    private final Map<String, Map<String, Integer>> appCounts = new ConcurrentHashMap<>();
+    private final Map<String, Integer> appTotals = new ConcurrentHashMap<>();
+    private final Map<String, Integer> globalCounts = new ConcurrentHashMap<>();
     private long globalTotal;
 
     /** 上下文键 → 最终被选中的词 → 次数。 */
-    private final Map<String, Map<String, Integer>> corrections = new HashMap<>();
+    private final Map<String, Map<String, Integer>> corrections = new ConcurrentHashMap<>();
     /** 上下文键 → 被用户否掉的词 → 次数。 */
-    private final Map<String, Map<String, Integer>> rejections = new HashMap<>();
+    private final Map<String, Map<String, Integer>> rejections = new ConcurrentHashMap<>();
     /**
      * 输入串 → 词 → 次数。
      *
@@ -56,7 +64,7 @@ public final class LearningStore {
      * 猜了出来，他选走了。这件事值得记下来：同一个输入串下次再出现，
      * 就不用再"猜"一遍了，直接把它顶上去。
      */
-    private final Map<String, Map<String, Integer>> inputFixes = new HashMap<>();
+    private final Map<String, Map<String, Integer>> inputFixes = new ConcurrentHashMap<>();
 
     /**
      * 上一个词 → 下一个词 → 次数。
@@ -67,7 +75,7 @@ public final class LearningStore {
      *
      * 它也是"连续联想"能越用越准的原因：每点一次联想词，就往这张表里记一笔。
      */
-    private final Map<String, Map<String, Integer>> pairs = new HashMap<>();
+    private final Map<String, Map<String, Integer>> pairs = new ConcurrentHashMap<>();
 
     // ------------------------------------------------------------ 记录 ----
 
@@ -119,7 +127,7 @@ public final class LearningStore {
             return;
         }
         String pkg = packageName == null ? "" : packageName;
-        Map<String, Integer> counts = appCounts.computeIfAbsent(pkg, k -> new HashMap<>());
+        Map<String, Integer> counts = appCounts.computeIfAbsent(pkg, k -> new ConcurrentHashMap<>());
         counts.merge(word, 1, Integer::sum);
         appTotals.merge(pkg, 1, Integer::sum);
         globalCounts.merge(word, 1, Integer::sum);
@@ -144,11 +152,11 @@ public final class LearningStore {
         }
         String key = contextKey(precedingText, pinyin);
         if (rejected != null && !rejected.isEmpty() && !rejected.equals(accepted)) {
-            Map<String, Integer> rej = rejections.computeIfAbsent(key, k -> new HashMap<>());
+            Map<String, Integer> rej = rejections.computeIfAbsent(key, k -> new ConcurrentHashMap<>());
             rej.merge(rejected, 1, Integer::sum);
             trimSmallest(rej, MAX_CORRECTIONS);
         }
-        Map<String, Integer> acc = corrections.computeIfAbsent(key, k -> new HashMap<>());
+        Map<String, Integer> acc = corrections.computeIfAbsent(key, k -> new ConcurrentHashMap<>());
         acc.merge(accepted, 1, Integer::sum);
         trimSmallest(acc, MAX_CORRECTIONS);
     }
@@ -164,7 +172,7 @@ public final class LearningStore {
             return;
         }
         Map<String, Integer> words = inputFixes.computeIfAbsent(normalizeInput(input),
-                k -> new HashMap<>());
+                k -> new ConcurrentHashMap<>());
         words.merge(word, 1, Integer::sum);
         trimSmallest(words, MAX_CORRECTIONS);
     }
@@ -180,7 +188,7 @@ public final class LearningStore {
                 || previous.equals(word)) {
             return;
         }
-        Map<String, Integer> next = pairs.computeIfAbsent(previous, k -> new HashMap<>());
+        Map<String, Integer> next = pairs.computeIfAbsent(previous, k -> new ConcurrentHashMap<>());
         next.merge(word, 1, Integer::sum);
         trimSmallest(next, MAX_PAIRS_PER_WORD);
         if (pairs.size() > MAX_PAIR_CONTEXTS) {
@@ -533,22 +541,22 @@ public final class LearningStore {
             }
             switch (parts[0]) {
                 case "A":
-                    appCounts.computeIfAbsent(key, k -> new HashMap<>()).merge(word, count, Integer::sum);
+                    appCounts.computeIfAbsent(key, k -> new ConcurrentHashMap<>()).merge(word, count, Integer::sum);
                     appTotals.merge(key, count, Integer::sum);
                     globalCounts.merge(word, count, Integer::sum);
                     globalTotal += count;
                     break;
                 case "C":
-                    corrections.computeIfAbsent(key, k -> new HashMap<>()).merge(word, count, Integer::sum);
+                    corrections.computeIfAbsent(key, k -> new ConcurrentHashMap<>()).merge(word, count, Integer::sum);
                     break;
                 case "R":
-                    rejections.computeIfAbsent(key, k -> new HashMap<>()).merge(word, count, Integer::sum);
+                    rejections.computeIfAbsent(key, k -> new ConcurrentHashMap<>()).merge(word, count, Integer::sum);
                     break;
                 case "F":
-                    inputFixes.computeIfAbsent(key, k -> new HashMap<>()).merge(word, count, Integer::sum);
+                    inputFixes.computeIfAbsent(key, k -> new ConcurrentHashMap<>()).merge(word, count, Integer::sum);
                     break;
                 case "P":
-                    pairs.computeIfAbsent(key, k -> new HashMap<>()).merge(word, count, Integer::sum);
+                    pairs.computeIfAbsent(key, k -> new ConcurrentHashMap<>()).merge(word, count, Integer::sum);
                     break;
                 default:
                     break;

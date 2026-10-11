@@ -9,11 +9,10 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 用户自己长出来的词条。
@@ -60,8 +59,19 @@ public final class UserDictionary {
         }
     }
 
-    /** 拼音 → 词 → 次数。 */
-    private final Map<String, Map<String, Integer>> byPinyin = new HashMap<>();
+    /**
+     * 拼音 → 词 → 次数。
+     *
+     * 这里用并发容器，是为了**落盘**：输入法把存盘放在后台线程
+     * （{@code PinyinInputMethod.saveNow}），那条线程会遍历这本词库，而主线程
+     * 随时可能又造出一个新词。普通 HashMap 的迭代器要求"遍历期间结构不许变"，
+     * 一变就抛 ConcurrentModificationException —— 1.0.73 的真机崩溃就是这么来的
+     * （堆栈落在本类的 save 上）。
+     *
+     * 写入方其实只有一个（输入法主线程），所以这里要的不是多写方之间的原子性，
+     * 而是"一边写一边读不许炸"：迭代器弱一致、读到的是某一刻的近似全貌，足矣。
+     */
+    private final Map<String, Map<String, Integer>> byPinyin = new ConcurrentHashMap<>();
 
     /**
      * 全部词的集合，只为了 O(1) 回答"这个词是不是用户造过的"。
@@ -69,7 +79,7 @@ public final class UserDictionary {
      * 这个查询在每一次算候选时都要对几百条候选各问一遍（用户词条有一笔很重的
      * 加成），逐条去遍历 byPinyin 是 O(词条数) —— 那是每次按键都要付的代价。
      */
-    private final Set<String> words = new HashSet<>();
+    private final Set<String> words = ConcurrentHashMap.newKeySet();
 
     /**
      * 词 → 它在任何拼音下最高的那个次数。
@@ -78,7 +88,7 @@ public final class UserDictionary {
      * 刚打完的短语，回头打首字母时在字格里拿不到任何加成，就还是出不来。
      * 同一个词可能挂在多个拼音下（多音字），取次数最高的那个。
      */
-    private final Map<String, Integer> bestCount = new HashMap<>();
+    private final Map<String, Integer> bestCount = new ConcurrentHashMap<>();
 
     /** 次数换算成参与排序的词频。 */
     public static int freqFor(int count) {
@@ -94,7 +104,8 @@ public final class UserDictionary {
         if (pinyin == null || pinyin.isEmpty() || word == null || word.isEmpty()) {
             return 0;
         }
-        Map<String, Integer> bucket = byPinyin.computeIfAbsent(pinyin, k -> new HashMap<>());
+        Map<String, Integer> bucket = byPinyin.computeIfAbsent(pinyin,
+                k -> new ConcurrentHashMap<>());
         int count = bucket.merge(word, 1, Integer::sum);
         words.add(word);
         Integer old = bestCount.get(word);
@@ -285,7 +296,8 @@ public final class UserDictionary {
             if (pinyin.isEmpty() || word.isEmpty()) {
                 continue;
             }
-            byPinyin.computeIfAbsent(pinyin, k -> new HashMap<>()).merge(word, count, Integer::sum);
+            byPinyin.computeIfAbsent(pinyin, k -> new ConcurrentHashMap<>())
+                    .merge(word, count, Integer::sum);
             words.add(word);
             Integer merged = byPinyin.get(pinyin).get(word);
             Integer old = bestCount.get(word);

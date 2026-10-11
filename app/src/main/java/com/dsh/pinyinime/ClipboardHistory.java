@@ -7,6 +7,7 @@ import java.io.Writer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * 剪贴板历史与收藏。
@@ -42,10 +43,18 @@ public final class ClipboardHistory {
      */
     public static final int MAX_FAVORITES = 200;
 
-    /** 剪贴板历史，最新在前。 */
-    private final List<String> entries = new ArrayList<>();
+    /**
+     * 剪贴板历史，最新在前。
+     *
+     * 两个名单都用写时复制的实现，理由和引擎那边一样：落盘在后台线程上遍历
+     * 名单（{@code PinyinInputMethod.saveNow}），而主线程随时可能因为用户又复制了
+     * 一段东西往名单里写。普通 ArrayList 的迭代器会在遍历途中被改写时抛
+     * ConcurrentModificationException。这里的写入很少（一次复制、一次收藏），
+     * 读很多，写时复制正合适 —— 读的一方永远不会看到改了一半的名单。
+     */
+    private final List<String> entries = new CopyOnWriteArrayList<>();
     /** 收藏，最前的那条就是列表里最靠上的。顺序由"收藏/置顶"决定。 */
-    private final List<String> favorites = new ArrayList<>();
+    private final List<String> favorites = new CopyOnWriteArrayList<>();
 
     // ------------------------------------------------------------ 历史 ----
 

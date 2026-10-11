@@ -16,8 +16,8 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.74**（`versionCode 75`） |
-| 测试 | **370 个**（engine 141 + Android 层 229），全绿 |
+| 当前版本 | **1.0.75**（`versionCode 76`） |
+| 测试 | **376 个**（engine 145 + Android 层 231），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
@@ -25,7 +25,7 @@
 装到手机（同一个 keystore，可以直接覆盖安装）：
 
 ```
-adb install -r X:\apks\pinyin-ime-1.0.74-release.apk
+adb install -r X:\apks\pinyin-ime-1.0.75-release.apk
 ```
 
 ---
@@ -56,6 +56,7 @@ adb install -r X:\apks\pinyin-ime-1.0.74-release.apk
 | 1.0.72 | 候选条滑动按方向决定光标位置；横屏改成量窗口在屏幕里的实际位置反算内缩（上一版的窗口 flag 其实没写）；崩溃日志记录/查看/导出 | `25e8840` |
 | 1.0.73 | **修 1.0.72 引入的 bug**：候选条滑动的跟踪挂错了地方（setOnTouchListener 收不到 DOWN），两个方向全失效；改挂 dispatchTouchEvent | 见 git log |
 | 1.0.74 | 候选词长按移除：自造词删除，词库词还原默认词频（清学习痕迹并同步减总数） | 见 git log |
+| 1.0.75 | **修真机崩溃**：落盘线程遍历词库/账本/槽位表/剪贴板时被主线程改动，抛 `ConcurrentModificationException`（1.0.73 就在） | 见 git log |
 
 > 说明：1.0.69 那次是用户当场报的紧急修复，改完直接修、验证、出包，
 > **没有建计划树节点**（别的版本都有）。这里补记，免得以后翻计划树以为漏了一版。
@@ -229,6 +230,45 @@ assertTrue("候选条该自己覆写 dispatchTouchEvent 来跟踪滑动，不能
 | `InputProbeTest` | `probe-report.txt` | **任意输入串**的逐条候选（来路/分段/语义分/成词覆盖率），输入写在 `engine/build/probe-inputs.txt` |
 | `tools/dict/analyze_dict_quality.py` | `dict-quality-report.txt` | 词库条目来源与抽样 |
 | `RankingQualityTest` | `decode-report.txt` | 整句解码质量 |
+
+### 3.9 并发：落盘是在后台线程上，主线程随时在改同一批数据
+
+**1.0.75 修的就是这个。** 真机崩溃日志：
+
+```
+java.util.ConcurrentModificationException
+    at java.util.HashMap$HashIterator.nextNode(HashMap.java:1603)
+    at com.dsh.pinyin.engine.UserDictionary.save(UserDictionary.java:223)
+    at com.dsh.pinyinime.PinyinInputMethod.lambda$saveNow$5(PinyinInputMethod.java:970)
+    at java.lang.Thread.run(Thread.java:1119)          // 线程名 ime-engine-save
+```
+
+`saveNow()` 把整段落盘丢给一个后台线程（为了不卡键盘），而输入法主线程在
+造词、记学习账本、切应用分配槽位、往剪贴板里塞东西。后台线程遍历的正是那几个
+普通 `HashMap` / `ArrayList`，主线程一改结构，迭代器下一次 `next()` 就抛。
+
+两个要记住的点：
+
+1. **`synchronized (engine)` 那种"看起来在互斥"的写法，如果没有写入方去拿同一把锁，
+   就是一句空话。** 1.0.75 之前 `saveNow` 里确实有 `synchronized (target)`，而且注释
+   写着"和在线训练互斥、避免读到改了一半的权重" —— 但 `grep synchronized` 全仓只有
+   那一处，没有任何一个写入方拿过这把锁。**这条注释是假的**，1.0.75 直接把它删了。
+   （删掉之后没有改成"真的锁上"：`learn` 是每次上屏都在主线程跑的，锁在模型对象上
+   意味着主线程要等后台把几 MB 权重写完，那是拿键盘卡顿换一个没意义的保证 ——
+   权重是一个个 float 改的，读写单个 float 是原子的，混进紧邻一两步的训练结果
+   对模型没有任何影响。这个取舍写在 `saveNow` 的注释里。）
+2. **写入方只有一个（输入法主线程），读出方只有落盘线程** —— 这种"一写多读"要的是
+   **弱一致遍历**，不是多写方之间的原子性。所以用 `ConcurrentHashMap` /
+   `CopyOnWriteArrayList`，不加锁。**别再改回 `HashMap`**：它省不了多少内存，却会让
+   落盘随机炸一次，而这种现象在模拟环境里几乎复现不出来（要靠数据量大到缓冲区中途
+   刷出去才会撞上）。
+
+守住这条的是 `SaveWhileWritingTest`：构造一个"第一次被写入时就去改数据"的 `Writer`
+交给 `save()` —— `save` 内部包了 `BufferedWriter`，回调被调到就说明缓冲区满过一次，
+只要总输出比缓冲区大，这次调用必然发生在**遍历还没结束**的时候。改回 `HashMap`，
+这条测试当场红（1.0.75 之前把四个文件还原成修复前的版本实测：引擎 4 条 + 剪贴板 2 条
+共 6 条全红，堆栈和真机一样）。测试里另有一句
+`assertTrue(writer.calls >= 2)`，专门防止"数据量太小、缓冲没满"导致的假绿。
 
 ---
 

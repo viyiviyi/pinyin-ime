@@ -949,41 +949,52 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         final File favoritesFile = new File(getFilesDir(), FILE_CLIPBOARD_FAVORITES);
         final AppSlots slots = target.appSlots();
         new Thread(() -> {
-            // 在线训练发生在主线程，落盘时和它互斥一下，避免读到改了一半的权重
-            synchronized (target) {
-                if (!target.isDirty()) {
-                    return;
+            // 这里原先有一句 synchronized (target)，注释写着"在线训练发生在主线程，
+            // 落盘时和它互斥一下，避免读到改了一半的权重"。那句话是**假的**：全项目
+            // 只有这一处 synchronized，没有任何一个写入方去拿这把锁，它连一次互斥
+            // 都没产生过（见 PROGRESS.md）。
+            //
+            // 真实情况是：落盘线程读权重的时候，主线程可能正在做一次在线训练，所以
+            // 写出去的模型文件里可能混着紧邻的两步训练结果。这件事可以接受 ——
+            // 权重是一个个 float 改的，读写单个 float 是原子的，写不出坏值，混一两步
+            // 对模型没有任何意义；为此在主线程上停一下、复制一份权重反而不值当。
+            //
+            // 真正会炸的是下面那几份"按词统计"的数据：它们和主线程的写入是**结构性**
+            // 冲突，遍历到一半被改就会抛 ConcurrentModificationException（1.0.73 的
+            // 真机崩溃）。那些集合已经换成允许并发遍历的实现，见 UserDictionary、
+            // LearningStore、ClipboardHistory 三处的说明。
+            if (!target.isDirty()) {
+                return;
+            }
+            try {
+                try (FileOutputStream out = new FileOutputStream(modelFile)) {
+                    ModelSerializer.save(target.ranker(), target.vocabulary(), out);
                 }
-                try {
-                    try (FileOutputStream out = new FileOutputStream(modelFile)) {
-                        ModelSerializer.save(target.ranker(), target.vocabulary(), out);
-                    }
-                    try (Writer writer = new OutputStreamWriter(
-                            new FileOutputStream(learningFile), "UTF-8")) {
-                        target.learning().save(writer);
-                    }
-                    try (PrintWriter writer = new PrintWriter(new OutputStreamWriter(
-                            new FileOutputStream(appsFile), "UTF-8"))) {
-                        for (Map.Entry<String, Integer> entry : slots.snapshot().entrySet()) {
-                            writer.println(entry.getValue() + "\t" + entry.getKey());
-                        }
-                    }
-                    try (Writer writer = new OutputStreamWriter(
-                            new FileOutputStream(userDictFile), "UTF-8")) {
-                        target.userDictionary().save(writer);
-                    }
-                    try (Writer writer = new OutputStreamWriter(
-                            new FileOutputStream(clipboardFile), "UTF-8")) {
-                        clipboardHistory.save(writer);
-                    }
-                    try (Writer writer = new OutputStreamWriter(
-                            new FileOutputStream(favoritesFile), "UTF-8")) {
-                        clipboardHistory.saveFavorites(writer);
-                    }
-                    target.markClean();
-                } catch (IOException e) {
-                    Log.w(TAG, "学习数据保存失败", e);
+                try (Writer writer = new OutputStreamWriter(
+                        new FileOutputStream(learningFile), "UTF-8")) {
+                    target.learning().save(writer);
                 }
+                try (PrintWriter writer = new PrintWriter(new OutputStreamWriter(
+                        new FileOutputStream(appsFile), "UTF-8"))) {
+                    for (Map.Entry<String, Integer> entry : slots.snapshot().entrySet()) {
+                        writer.println(entry.getValue() + "\t" + entry.getKey());
+                    }
+                }
+                try (Writer writer = new OutputStreamWriter(
+                        new FileOutputStream(userDictFile), "UTF-8")) {
+                    target.userDictionary().save(writer);
+                }
+                try (Writer writer = new OutputStreamWriter(
+                        new FileOutputStream(clipboardFile), "UTF-8")) {
+                    clipboardHistory.save(writer);
+                }
+                try (Writer writer = new OutputStreamWriter(
+                        new FileOutputStream(favoritesFile), "UTF-8")) {
+                    clipboardHistory.saveFavorites(writer);
+                }
+                target.markClean();
+            } catch (IOException e) {
+                Log.w(TAG, "学习数据保存失败", e);
             }
         }, "ime-engine-save").start();
     }

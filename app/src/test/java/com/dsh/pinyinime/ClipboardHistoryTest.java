@@ -221,6 +221,69 @@ public class ClipboardHistoryTest {
         assertEquals("乙", history.get(0));
     }
 
+    /**
+     * 落盘被放在后台线程（见 {@code PinyinInputMethod.saveNow}），而主线程随时
+     * 可能因为用户又复制了一段东西往名单里写。遍历的过程中被改写不许抛异常 ——
+     * 1.0.73 的崩溃日志就是同一个毛病（那次炸在用户词库上）。
+     */
+    @Test
+    public void 落盘途中剪贴板还在加内容不许抛异常() throws Exception {
+        ClipboardHistory history = new ClipboardHistory();
+        history.add("甲");
+        history.add("乙");
+
+        int[] calls = {0};
+        java.io.Writer mutating = new java.io.Writer() {
+            @Override
+            public void write(char[] cbuf, int off, int len) {
+                if (calls[0]++ == 0) {
+                    history.add("落盘期间新复制的一段");
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        history.save(mutating);
+        assertTrue("回调没被调用过，这条测试没盖住目标路径", calls[0] >= 2);
+        assertEquals("落盘期间新复制的那条应当照常记下", 3, history.size());
+    }
+
+    @Test
+    public void 收藏落盘途中被改动不许抛异常() throws Exception {
+        ClipboardHistory history = new ClipboardHistory();
+        history.favorite("甲");
+        history.favorite("乙");
+
+        int[] calls = {0};
+        java.io.Writer mutating = new java.io.Writer() {
+            @Override
+            public void write(char[] cbuf, int off, int len) {
+                if (calls[0]++ == 0) {
+                    history.favorite("落盘期间新收藏的一条");
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        history.saveFavorites(mutating);
+        assertTrue("回调没被调用过，这条测试没盖住目标路径", calls[0] >= 2);
+        assertEquals("落盘期间新收藏的那条应当照常记下", 3, history.favoriteCount());
+    }
+
     @Test
     public void 收藏能存盘读回且顺序不变() throws Exception {
         ClipboardHistory history = new ClipboardHistory();

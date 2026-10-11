@@ -2,6 +2,7 @@ package com.dsh.pinyin.engine;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 应用槽位表：把包名映射成模型里的一个固定下标。
@@ -22,7 +23,16 @@ public final class AppSlots {
     public static final String UNKNOWN_PACKAGE = "";
 
     private final int capacity;
-    private final Map<String, Integer> slotOf = new HashMap<>();
+    /**
+     * 包名 → 槽位下标。
+     *
+     * 用并发容器是因为 {@link #snapshot()} 是在**落盘线程**上跑的：它要遍历这张
+     * 表复制一份出来，而主线程随时可能因为切到新应用而分配槽位（那会 put 一个、
+     * 淘汰时再 remove 一个）。普通 HashMap 被这么一边遍历一边改，会抛
+     * ConcurrentModificationException —— 和 1.0.73 崩溃日志里用户词库那一处是
+     * 同一个毛病。
+     */
+    private final Map<String, Integer> slotOf = new ConcurrentHashMap<>();
     private final String[] owner;
     private final long[] lastUsed;
     private long clock;
