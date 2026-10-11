@@ -80,8 +80,13 @@ public class SaveWhileWritingTest {
             dict.record("pinyin" + i, "词组" + i);
         }
 
-        MutatingWriter writer = new MutatingWriter(
-                () -> dict.record("zzz", "落盘期间新造的词"));
+        MutatingWriter writer = new MutatingWriter(() -> {
+            // 门槛是打满 3 次才算记住（见 UserDictionary.MIN_COUNT）。这里打满它，
+            // 好让下面那句断言测的是"记下了"，而不是"到没到门槛"。
+            for (int i = 0; i < UserDictionary.MIN_COUNT; i++) {
+                dict.record("zzz", "落盘期间新造的词");
+            }
+        });
         dict.save(writer);
 
         assertMutatedInFlight(writer);
@@ -114,14 +119,18 @@ public class SaveWhileWritingTest {
     public void 一边造词一边落盘不许抛异常() throws Exception {
         final UserDictionary dict = new UserDictionary();
         for (int i = 0; i < 200; i++) {
-            dict.record("pinyin" + i, "词组" + i);
+            for (int r = 0; r < UserDictionary.MIN_COUNT; r++) {
+                dict.record("pinyin" + i, "词组" + i);
+            }
         }
 
         final AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread writer = new Thread(() -> {
             try {
                 for (int i = 0; i < 3000; i++) {
-                    dict.record("late" + i, "后造的词" + i);
+                    for (int r = 0; r < UserDictionary.MIN_COUNT; r++) {
+                        dict.record("late" + i, "后造的词" + i);
+                    }
                 }
             } catch (Throwable t) {
                 failure.compareAndSet(null, t);
@@ -141,6 +150,7 @@ public class SaveWhileWritingTest {
         if (failure.get() != null) {
             throw new AssertionError("一边造词一边落盘，炸了：" + failure.get(), failure.get());
         }
+        // 每条都打满了门槛，所以"记住的条数"等于"写进去的条数"
         assertEquals(3200, dict.size());
     }
 

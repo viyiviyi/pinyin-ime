@@ -11,16 +11,15 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 用户自己长出来的词条。
  *
  * 内置词库再全，也装不下「张三」「我们组的项目代号」这类东西。所以除了内置词库，
- * 还有这一本：当用户把几个词连着打出来、而它们连起来正好是词库里没有的一个词时
- * （比如先打「这个」再打「是」），就把「这个是」连同它的完整拼音一起记下来。
- * 记下来之后，它就和内置词条一样能被 zgs、zhegs、zhegeshi 这些写法命中。
+ * 还有这一本：当用户把几个词连着打出来、连起来正好是词库里没有的一个词时，
+ * 就把这个词连同它的完整拼音一起记下来，累计到 {@link #MIN_COUNT} 次才生效。
+ * 生效之后，它就和内置词条一样能被 zgs、zhegs、zhegeshi 这些写法命中。
  *
  * 词频给的是一个中等偏上的固定区间而不是真实次数，目的是：在它自己的拼音下
  * 能排到前面（那里通常没有竞争者），但不要去和内置的高频词抢别的位置。
@@ -35,6 +34,21 @@ public final class UserDictionary {
     private static final int FREQ_STEP = 80;
     /** 计数封顶，避免反复打同一个词把它顶到不合理的高度。 */
     private static final int MAX_COUNT = 20;
+
+    /**
+     * 累计到这个次数才算"记住了"，之前只计数、不出现在候选里。
+     *
+     * 原来是打一次就插进音节树、立刻生效，于是用户随手一次输入留下的字组合
+     * （「起去」「看电」这种跨词边界的碎片）也变成了自造词，自造词库很快被
+     * 垃圾塞满。用户给的口径是"连续输入多次的才记"：前两次只累计，第三次起
+     * 才真正进候选，也只有到那时它才是一个"用户确实常打"的词。
+     */
+    public static final int MIN_COUNT = 3;
+
+    /** 累计次数够不够"记住"。 */
+    private static boolean active(Integer count) {
+        return count != null && count >= MIN_COUNT;
+    }
 
     /** 一个用户词条。 */
     public static final class Entry {
@@ -70,16 +84,11 @@ public final class UserDictionary {
      *
      * 写入方其实只有一个（输入法主线程），所以这里要的不是多写方之间的原子性，
      * 而是"一边写一边读不许炸"：迭代器弱一致、读到的是某一刻的近似全貌，足矣。
+     *
+     * 注意这里存的是**全部计数**，包含还没到 {@link #MIN_COUNT} 的那些：
+     * 它们要留着继续累计，也要跟着落盘，只是对外不算"记住"。
      */
     private final Map<String, Map<String, Integer>> byPinyin = new ConcurrentHashMap<>();
-
-    /**
-     * 全部词的集合，只为了 O(1) 回答"这个词是不是用户造过的"。
-     *
-     * 这个查询在每一次算候选时都要对几百条候选各问一遍（用户词条有一笔很重的
-     * 加成），逐条去遍历 byPinyin 是 O(词条数) —— 那是每次按键都要付的代价。
-     */
-    private final Set<String> words = ConcurrentHashMap.newKeySet();
 
     /**
      * 词 → 它在任何拼音下最高的那个次数。
@@ -87,6 +96,8 @@ public final class UserDictionary {
      * 解码器的成词加成按"这个词有多常用"给分，用户词条也要参与 —— 不然用户
      * 刚打完的短语，回头打首字母时在字格里拿不到任何加成，就还是出不来。
      * 同一个词可能挂在多个拼音下（多音字），取次数最高的那个。
+     *
+     * 它同时是本类判断"记没记住"的唯一依据（{@link #active}）。
      */
     private final Map<String, Integer> bestCount = new ConcurrentHashMap<>();
 
@@ -107,7 +118,6 @@ public final class UserDictionary {
         Map<String, Integer> bucket = byPinyin.computeIfAbsent(pinyin,
                 k -> new ConcurrentHashMap<>());
         int count = bucket.merge(word, 1, Integer::sum);
-        words.add(word);
         Integer old = bestCount.get(word);
         if (old == null || count > old) {
             bestCount.put(word, count);
@@ -118,12 +128,35 @@ public final class UserDictionary {
         return count;
     }
 
+    /** 全部条目数（含还没到门槛的），只在淘汰和统计内部用。 */
     private int totalWords() {
         int total = 0;
         for (Map<String, Integer> words : byPinyin.values()) {
             total += words.size();
         }
         return total;
+    }
+
+    /**
+     * 真正"记住"的条目数。
+     *
+     * 设置页显示的「自动建立的词条」用的就是这个数：只计到了门槛、会出现在
+     * 候选里的那些，没到门槛的半成品不算。
+     */
+    public int size() {
+        int total = 0;
+        for (Map<String, Integer> bucket : byPinyin.values()) {
+            for (Integer count : bucket.values()) {
+                if (active(count)) {
+                    total++;
+                }
+            }
+        }
+        return total;
+    }
+
+    public boolean isEmpty() {
+        return size() == 0;
     }
 
     private void trim() {
@@ -145,16 +178,14 @@ public final class UserDictionary {
                 }
             }
         }
-        rebuildWordSet();
+        rebuildBestCount();
     }
 
-    /** 淘汰之后重建"全部词"的索引。 */
-    private void rebuildWordSet() {
-        words.clear();
+    /** 淘汰之后重建"词 → 最高次数"的索引。 */
+    private void rebuildBestCount() {
         bestCount.clear();
         for (Map<String, Integer> bucket : byPinyin.values()) {
             for (Map.Entry<String, Integer> entry : bucket.entrySet()) {
-                words.add(entry.getKey());
                 Integer old = bestCount.get(entry.getKey());
                 if (old == null || entry.getValue() > old) {
                     bestCount.put(entry.getKey(), entry.getValue());
@@ -164,17 +195,17 @@ public final class UserDictionary {
     }
 
     /**
-     * 用户造过的这个词该按多少词频参与排序；没造过返回 null。
+     * 用户造过的这个词该按多少词频参与排序；没造过、或者还没打够次数，返回 null。
      *
      * 返回的是次数换算出来的**等效词频**，和内置词库的词频放在同一个尺度上比 ——
      * 解码器的成词加成就是拿它去加分的。
      */
     public Integer freqOf(String word) {
         Integer count = word == null ? null : bestCount.get(word);
-        return count == null ? null : freqFor(count);
+        return active(count) ? freqFor(count) : null;
     }
 
-    /** 这个拼音下学到的词，按次数降序。 */
+    /** 这个拼音下学到的词，按次数降序；没到门槛的不列。 */
     public List<Entry> lookup(String pinyin) {
         Map<String, Integer> words = byPinyin.get(pinyin);
         if (words == null || words.isEmpty()) {
@@ -182,7 +213,9 @@ public final class UserDictionary {
         }
         List<Entry> out = new ArrayList<>(words.size());
         for (Map.Entry<String, Integer> entry : words.entrySet()) {
-            out.add(new Entry(pinyin, entry.getKey(), entry.getValue()));
+            if (active(entry.getValue())) {
+                out.add(new Entry(pinyin, entry.getKey(), entry.getValue()));
+            }
         }
         out.sort((a, b) -> Integer.compare(b.count, a.count));
         return out;
@@ -190,31 +223,25 @@ public final class UserDictionary {
 
     public boolean contains(String pinyin, String word) {
         Map<String, Integer> words = byPinyin.get(pinyin);
-        return words != null && words.containsKey(word);
+        return words != null && active(words.get(word));
     }
 
-    /** 全部词条，按次数降序。 */
+    /** 全部生效词条，按次数降序。 */
     public List<Entry> entries() {
         List<Entry> out = new ArrayList<>();
         for (Map.Entry<String, Map<String, Integer>> entry : byPinyin.entrySet()) {
             for (Map.Entry<String, Integer> word : entry.getValue().entrySet()) {
-                out.add(new Entry(entry.getKey(), word.getKey(), word.getValue()));
+                if (active(word.getValue())) {
+                    out.add(new Entry(entry.getKey(), word.getKey(), word.getValue()));
+                }
             }
         }
         out.sort((a, b) -> Integer.compare(b.count, a.count));
         return out;
     }
 
-    public int size() {
-        return totalWords();
-    }
-
-    public boolean isEmpty() {
-        return byPinyin.isEmpty();
-    }
-
     /**
-     * 删掉用户造过的这个词 —— 它在**所有拼音下**的记录都删。
+     * 删掉用户造过的这个词 —— 它在**所有拼音下**的记录都删，没到门槛的半成品也一并删。
      *
      * 长按候选词"移除自造词"走这里。只删用户自己造的这一份；内置词库里本来有没有
      * 这个词跟这件事无关（那是词库的事，见 {@code ImeEngine.forget} 的说明）。
@@ -234,25 +261,28 @@ public final class UserDictionary {
                 removed = true;
             }
         }
-        words.remove(word);
         bestCount.remove(word);
         return removed;
     }
 
     public void clear() {
         byPinyin.clear();
-        words.clear();
         bestCount.clear();
     }
 
-    /** 这个词是不是用户自己造过的（不关心它挂在哪个拼音下）。 */
+    /** 这个词是不是用户自己造过、并且已经打够次数了。 */
     public boolean containsWord(String word) {
-        return word != null && !word.isEmpty() && words.contains(word);
+        return word != null && !word.isEmpty() && active(bestCount.get(word));
     }
 
     // ------------------------------------------------------------ 落盘 ----
 
-    /** 文本格式，一行一条：拼音&lt;TAB&gt;词&lt;TAB&gt;次数。字段做 URL 编码。 */
+    /**
+     * 文本格式，一行一条：拼音&lt;TAB&gt;词&lt;TAB&gt;次数。字段做 URL 编码。
+     *
+     * **没到门槛的条目也要写出去**：次数得跨重启接着累计，不然用户每次开机都
+     * 从零开始，永远到不了 {@link #MIN_COUNT}。
+     */
     public void save(Writer rawOut) throws IOException {
         BufferedWriter out = new BufferedWriter(rawOut, 1 << 15);
         out.write("# pinyin-ime user dictionary v1");
@@ -298,7 +328,6 @@ public final class UserDictionary {
             }
             byPinyin.computeIfAbsent(pinyin, k -> new ConcurrentHashMap<>())
                     .merge(word, count, Integer::sum);
-            words.add(word);
             Integer merged = byPinyin.get(pinyin).get(word);
             Integer old = bestCount.get(word);
             if (old == null || merged > old) {

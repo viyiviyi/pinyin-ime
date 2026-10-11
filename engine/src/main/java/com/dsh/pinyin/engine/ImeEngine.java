@@ -2006,6 +2006,17 @@ public final class ImeEngine {
             recentPinyin.clear();
             return;
         }
+
+        // 一、这一次上屏的整串，自己就是一个短语候选。
+        //
+        // 用户一次打出一整串（整句上屏，或者一次选了一个长词）时，老逻辑根本记不下：
+        // 下面那个循环的 span 从 2 起算，只记"这一次"和"之前几次"的拼接，单次上屏
+        // 自己永远进不去。用户说的"经常连续输入 2 到 10 个字"主要就是这种打法，
+        // 而且他报的正是"连续打了很多次却始终打不出来"。
+        if (isPhraseLength(word) && !dict.hasExact(pinyin, word)) {
+            rememberPhrase(pinyin, word);
+        }
+
         recentWords.addLast(word);
         recentPinyin.addLast(pinyin);
         while (recentWords.size() > MAX_COMPOUND_WORDS) {
@@ -2026,22 +2037,75 @@ public final class ImeEngine {
                 }
                 combinedPinyin.append(pinyins.get(i));
             }
-            if (combinedWord.length() > MAX_USER_WORD_CHARS) {
+            String newWord = combinedWord.toString();
+            if (!isPhraseLength(newWord)) {
                 continue;
             }
-            String newWord = combinedWord.toString();
+            // 二、"同一个片段重复若干遍"是拼接路径的副作用，不是用户想打的词。
+            //
+            // 用户连打三次「报单」时，这个循环把上一次的「报单」和这一次的「报单」
+            // 拼成了「报单报单」——他从来没打过这个词。上面第一条路径不过这道闸门，
+            // 因为「研究研究」这种重叠式确实有人这么打。
+            if (isRepeatedPattern(newWord)) {
+                continue;
+            }
             String newPinyin = combinedPinyin.toString();
             if (dict.hasExact(newPinyin, newWord)) {
                 continue;
             }
-            int count = userDict.record(newPinyin, newWord);
-            if (count == 1) {
-                trie.insert(newPinyin, newWord, UserDictionary.freqFor(count));
-                // 新词条必须**当场**能用：解码器的成词加成是查用户词库的，
-                // 这一步不做，用户会看到"刚打完的词，回头打首字母还是出不来"。
-                decoder.invalidate();
-                dirty = true;
+            rememberPhrase(newPinyin, newWord);
+        }
+    }
+
+    /**
+     * 这个串的长度够不够当一个短语来记：2 到 {@link #MAX_USER_WORD_CHARS} 个汉字。
+     *
+     * 下限挡的是单字（见 {@link #MIN_PHRASE_CHARS}），上限挡的是整句。
+     */
+    private static boolean isPhraseLength(String word) {
+        return word.length() >= MIN_PHRASE_CHARS && word.length() <= MAX_USER_WORD_CHARS;
+    }
+
+    /**
+     * 这个串是不是"同一个片段重复若干遍"。
+     *
+     * 只看最小的那个重复单元：「报单报单」是「报单」两遍、「我我我」是「我」三遍。
+     * 「今天天气」不是重复，「研究研究」是重复。
+     */
+    private static boolean isRepeatedPattern(String word) {
+        int len = word.length();
+        for (int unit = 1; unit <= len / 2; unit++) {
+            if (len % unit != 0) {
+                continue;
             }
+            boolean same = true;
+            for (int i = unit; i < len; i++) {
+                if (word.charAt(i) != word.charAt(i % unit)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 记一次短语。
+     *
+     * 累计到 {@link UserDictionary#MIN_COUNT} 次才插进音节树生效，之前只计数：
+     * 用户随手一次输入留下的字组合不该被当成词（他给的口径是"连续输入多次的才记"）。
+     * 插树那一步必须**当场**做：解码器的成词加成是查用户词库的，这一步不做，
+     * 用户会看到"刚打完的词，回头打首字母还是出不来"。
+     */
+    private void rememberPhrase(String pinyin, String word) {
+        int count = userDict.record(pinyin, word);
+        if (count == UserDictionary.MIN_COUNT) {
+            trie.insert(pinyin, word, UserDictionary.freqFor(count));
+            decoder.invalidate();
+            dirty = true;
         }
     }
 
@@ -2231,14 +2295,21 @@ public final class ImeEngine {
     }
 
     /**
-     * 自动造词时最多往回看几个词。
+     * 自动造词时最多往回看几个上屏单位。
      *
-     * 用户的原话是"选完一次后自动生成新词或短语"，而自动建词正是逐字输入唯一的
-     * 意义：第一次靠手选，第二次就该直接出来。所以放到 8，够覆盖常见诗句和短语。
+     * 用户说他经常连续输入 2 到 10 个字；逐字上屏时一个字就是一个单位，所以放到 10，
+     * 正好让"打满 10 个字"这一串能整段拼出来。
      */
-    private static final int MAX_COMPOUND_WORDS = 8;
-    /** 自动造出来的词条最长几个字。跟着上面一起放，不然回看得再远也拼不出来。 */
-    private static final int MAX_USER_WORD_CHARS = 12;
+    private static final int MAX_COMPOUND_WORDS = 10;
+    /** 自动造出来的短语最多几个汉字 —— 用户给的上限是 10 个字，再长就是整句了。 */
+    private static final int MAX_USER_WORD_CHARS = 10;
+    /**
+     * 自动造出来的短语最少几个汉字。
+     *
+     * 单字没有"自造"一说：那个字本来就在内置词库里，记进来只会让用户在自己造的词
+     * 里看见一堆单字（他报的正是这个）。所以下限是 2。
+     */
+    private static final int MIN_PHRASE_CHARS = 2;
     /** 两次上屏间隔超过这个时间就不算"连着打"，不再拼词。 */
     private static final long COMPOUND_WINDOW_MS = 8000L;
 

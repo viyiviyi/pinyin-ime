@@ -174,8 +174,11 @@ public class ModelPersistenceTest {
         ImeEngine engine = ImeEngine.create(new ByteArrayInputStream(dictBytes),
                 new ByteArrayInputStream(modelBytes), false);
         int freshRank = rankOf(engine.candidates("yidou", 20), "一抖");
-        engine.commit("yi", "一");
-        engine.commit("dou", "抖");
+        // 打满门槛，见 UserDictionary.MIN_COUNT —— 同一串要连着打够次数才算记住
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.commit("yi", "一");
+            engine.commit("dou", "抖");
+        }
         int learnedRank = rankOf(engine.candidates("yidou", 20), "一抖");
 
         // ---- 落盘：完全按 PinyinInputMethod.saveNow 的那几样 ----

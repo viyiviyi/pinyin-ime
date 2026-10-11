@@ -628,11 +628,14 @@ public class ImeEngineTest {
         assertEquals("「单」在词库里最常用的读音是 shan —— 这正是那个坑的来源",
                 "shan", engine.dict().charPinyin("单"));
 
-        // 走真实流程：打字 → 出候选 → 选中（直接 commit 不经过候选，就复现不出这个 bug）
-        assertTrue("打 bao 该出「报」", contains(engine.candidates("bao", 60), "报"));
-        engine.commit("bao", "报");
-        assertTrue("打 dan 该出「单」", contains(engine.candidates("dan", 60), "单"));
-        engine.commit("dan", "单");
+        // 走真实流程：打字 → 出候选 → 选中（直接 commit 不经过候选，就复现不出这个 bug）。
+        // 打满 MIN_COUNT 轮：按新口径，同一串要连着打够次数才算记住。
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            assertTrue("打 bao 该出「报」", contains(engine.candidates("bao", 60), "报"));
+            engine.commit("bao", "报");
+            assertTrue("打 dan 该出「单」", contains(engine.candidates("dan", 60), "单"));
+            engine.commit("dan", "单");
+        }
 
         assertTrue("词条该记在 bao'dan 下面，实际是 " + engine.userDictionary().entries(),
                 engine.userDictionary().contains("bao'dan", "报单"));
@@ -657,10 +660,13 @@ public class ImeEngineTest {
         ImeEngine engine = newEngine();
         engine.setPackage("com.test.app");
 
-        engine.candidates("bao", 60);
-        engine.commit("bao", "报");
-        engine.candidates("dan", 60);
-        engine.commit("dan", "单");
+        // 打满门槛才生效，见 UserDictionary.MIN_COUNT
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.candidates("bao", 60);
+            engine.commit("bao", "报");
+            engine.candidates("dan", 60);
+            engine.commit("dan", "单");
+        }
 
         assertTrue("前提：造完之后该有这条自造词", engine.isUserWord("报单"));
         assertTrue("前提：造完就该能打出来", contains(engine.candidates("baodan", 120), "报单"));
@@ -730,9 +736,12 @@ public class ImeEngineTest {
         // 得换一个确实不在词库里的组合，否则测的就不是"自动建词"而是"查词"了。
         assertFalse("词库里本来不该有这个词", dictHas(engine, "zhe'ge'la", "这个啦"));
 
-        // 用户分两步打出来（有了组合之后一步也行，但自造词条这条路必须还在）
-        engine.commit("zhege", "这个");
-        engine.commit("la", "啦");
+        // 用户分两步打出来（有了组合之后一步也行，但自造词条这条路必须还在）。
+        // 连着打满 MIN_COUNT 遍 —— 按新口径，同一串打够次数才算记住。
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.commit("zhege", "这个");
+            engine.commit("la", "啦");
+        }
 
         assertEquals("应该自动建了一个词条", 1, engine.userDictionary().size());
         UserDictionary.Entry made = engine.userDictionary().entries().get(0);
@@ -751,9 +760,11 @@ public class ImeEngineTest {
     public void 逐字打三个字也能组出词条() throws IOException {
         ImeEngine engine = newEngine();
 
-        engine.commit("zhe", "这");
-        engine.commit("ge", "个");
-        engine.commit("la", "啦");
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.commit("zhe", "这");
+            engine.commit("ge", "个");
+            engine.commit("la", "啦");
+        }
 
         boolean hasFull = false;
         for (UserDictionary.Entry entry : engine.userDictionary().entries()) {
@@ -768,8 +779,10 @@ public class ImeEngineTest {
     @Test
     public void 自造词条能存能读() throws IOException {
         ImeEngine engine = newEngine();
-        engine.commit("zhege", "这个");
-        engine.commit("la", "啦");
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.commit("zhege", "这个");
+            engine.commit("la", "啦");
+        }
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         java.io.Writer writer = new java.io.OutputStreamWriter(out, "UTF-8");
@@ -800,8 +813,10 @@ public class ImeEngineTest {
     @Test
     public void 清空学习数据会连自造词条一起清掉() throws IOException {
         ImeEngine engine = newEngine();
-        engine.commit("zhege", "这个");
-        engine.commit("la", "啦");
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.commit("zhege", "这个");
+            engine.commit("la", "啦");
+        }
         assertTrue(engine.userDictionary().size() > 0);
 
         engine.resetLearning();
@@ -1302,10 +1317,12 @@ public class ImeEngineTest {
         assertTrue("单打 yi 时「一」该在候选里", contains(engine.candidates("yi", 60), "一"));
         assertTrue("单打 dou 时「抖」该在候选里", contains(engine.candidates("dou", 60), "抖"));
 
-        // 出口二：选一次就记住，下次整串直接出来。（这条路径另有一条测试专门盯着，
+        // 出口二：选够次数就记住，下次整串直接出来。（这条路径另有一条测试专门盯着，
         // 这里只确认组合被砍之后它没有被牵连。）
-        engine.commit("yi", "一");
-        engine.commit("dou", "抖");
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.commit("yi", "一");
+            engine.commit("dou", "抖");
+        }
         assertTrue("逐字选完之后，整串 yidou 该能直接给出「一抖」：" + engine.candidates("yidou", 60),
                 contains(engine.candidates("yidou", 60), "一抖"));
     }
@@ -1337,6 +1354,13 @@ public class ImeEngineTest {
 
         for (int i = 1; i < chars.length; i++) {
             engine.commit(pinyins[i], chars[i]);
+        }
+
+        // 整串再打两遍：按新口径，同一串要连着打满 UserDictionary.MIN_COUNT 次才算记住
+        for (int round = 1; round < UserDictionary.MIN_COUNT; round++) {
+            for (int i = 0; i < chars.length; i++) {
+                engine.commit(pinyins[i], chars[i]);
+            }
         }
 
         // 第 2 件事：七个字攒成一条词
@@ -1684,9 +1708,11 @@ public class ImeEngineTest {
         assertFalse("打之前简拼里不该有它",
                 contains(engine.candidates("yd", 60), "一抖"));
 
-        // 用户逐字打一遍
-        engine.commit("yi", "一");
-        engine.commit("dou", "抖");
+        // 用户逐字打，打满门槛才生效（见 UserDictionary.MIN_COUNT）
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.commit("yi", "一");
+            engine.commit("dou", "抖");
+        }
         assertTrue("该自动建出词条", engine.userDictionary().contains("yi'dou", "一抖"));
 
         List<ImeEngine.Candidate> full = engine.candidates("yidou", 60);

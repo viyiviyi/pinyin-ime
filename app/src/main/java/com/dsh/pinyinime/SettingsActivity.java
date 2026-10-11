@@ -192,8 +192,12 @@ public class SettingsActivity extends Activity {
 
         StringBuilder sb = new StringBuilder();
         List<UserDictionary.Entry> learned = userDict.entries();
-        if (!learned.isEmpty()) {
-            sb.append("你自己打出来的词：");
+        if (learned.isEmpty()) {
+            sb.append("还没有你自己造出来的词。连着打同一串 2 到 10 个字，满 ")
+                    .append(UserDictionary.MIN_COUNT).append(" 次才会记进来。\n");
+        } else {
+            sb.append("你自己造出来的词（连着打满 ")
+                    .append(UserDictionary.MIN_COUNT).append(" 次才记）：");
             for (int i = 0; i < Math.min(learned.size(), 12); i++) {
                 if (i > 0) {
                     sb.append('、');
@@ -204,9 +208,13 @@ public class SettingsActivity extends Activity {
         }
         for (String pkg : learnedPackages(file)) {
             List<String> top = store.topWords(pkg, 5);
-            sb.append(pkg).append("：").append(String.join("、", top)).append('\n');
+            // 这是**统计**，不是词条：记的是在这个应用里最常打出去的内容，单字当然
+            // 也在里面。和上面那份"自己造出来的词"混在一起显示过，用户看成了
+            // "自造词里怎么会有单个字"，所以标题里把"最常打出去的"说明白。
+            sb.append("在 ").append(pkg).append(" 里最常打出去的词：")
+                    .append(String.join("、", top)).append('\n');
         }
-        appsView.setText(sb.length() == 0 ? "还没有学到任何应用偏好。" : sb.toString().trim());
+        appsView.setText(sb.toString().trim());
 
         int crashes = CrashLog.count(this);
         crashCountView.setText(crashes == 0

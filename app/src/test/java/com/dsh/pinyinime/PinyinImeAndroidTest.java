@@ -823,9 +823,12 @@ public class PinyinImeAndroidTest {
         attachInputConnection(service, new BaseInputConnection(new View(app()), true));
 
         // 用「这个啦」而不是「这个是」：后者已经被 CC-CEDICT 词库收录了，
-        // 那样测的就成了查词而不是自动建词
-        typeAndPick(service, "zhege", "这个");
-        typeAndPick(service, "la", "啦");
+        // 那样测的就成了查词而不是自动建词。
+        // 连着打满 MIN_COUNT 遍 —— 按新口径，同一串打够次数才算记住。
+        for (int round = 0; round < com.dsh.pinyin.engine.UserDictionary.MIN_COUNT; round++) {
+            typeAndPick(service, "zhege", "这个");
+            typeAndPick(service, "la", "啦");
+        }
 
         ImeEngine engine = PinyinInputMethod.activeEngine();
         assertNotNull(engine);
@@ -2435,10 +2438,13 @@ public class PinyinImeAndroidTest {
         // （见 ImeEngine.COMPOUND_WINDOW_MS），跑整个测试类时机器一忙，两次上屏
         // 之间就可能超过它，词条建不出来 —— 那是**测试的**时序问题，不是功能问题。
         // 这个测试要验的是长按菜单，前提就造得干脆一点。
-        engine.candidates("bao", 60);
-        engine.commit("bao", "报");
-        engine.candidates("dan", 60);
-        engine.commit("dan", "单");
+        // 打满门槛才生效，见 com.dsh.pinyin.engine.UserDictionary.MIN_COUNT。
+        for (int round = 0; round < com.dsh.pinyin.engine.UserDictionary.MIN_COUNT; round++) {
+            engine.candidates("bao", 60);
+            engine.commit("bao", "报");
+            engine.candidates("dan", 60);
+            engine.commit("dan", "单");
+        }
         assertTrue("前提：该造出「报单」这条自造词，实际词条：" + engine.userDictionary().entries()
                         + "，用户词条数 " + engine.userDictionary().size(),
                 engine.isUserWord("报单"));
