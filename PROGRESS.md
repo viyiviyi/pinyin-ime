@@ -318,7 +318,8 @@ java.util.ConcurrentModificationException
 powershell -File tools\build.ps1
 
 # 只跑引擎侧（快）
-$cache='C:\apps\dsh_workspace\pinyin-ime\tools-cache'
+# 工具链的宿主在工作区根（不在任何项目目录里），各项目的 tools-cache 是指向它的目录联接
+$cache='C:\apps\dsh_workspace\tools-cache'
 $env:JAVA_HOME="$cache\jdk17"; $env:ANDROID_HOME="$cache\android-sdk"
 $env:GRADLE_USER_HOME="$cache\gradle-home"
 & "$cache\gradle-8.7\bin\gradle.bat" -p . --no-daemon --console=plain :engine:test
