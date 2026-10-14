@@ -29,6 +29,23 @@
   data/corpus-mixed.txt   每行一句，已繁转简、已清洗，供 pretrain.py 逐行读
   data/english-words.txt  英文候选词表：词<TAB>频率（排名越高频率越大）
 
+语料的行格式
+------------
+    文档标识 <TAB> 句序号 <TAB> 句子正文
+
+为什么不是"一行一句"就完了：模型是**按句滑动**的注意力模型，训练时的上文
+必须是同一篇文档里真正连续的句子。只把句子平铺进文件，文档边界就丢了，
+训练端只能把不相干的句子拼成一条样本，模型学到的句间关联全是假的 —— 而
+推理时喂进去的是真实连续的前文，两边对不上。
+
+  · 文档标识：维基条目是 `w<条目序号>`，Tatoeba 是 `t<行号>`。同一个标识
+    的连续若干行就是这篇文档里依次相邻的句子；标识一变就是换了一篇文档，
+    两句之间**没有任何上下文关系**。
+  · 句序号：这句话在**切句结果**里的下标（在 good_sentence 过滤之前编号）。
+    所以过滤掉的句子会在序号上留下缺口，训练端据此能分辨"两句真的挨着"和
+    "中间那句被丢掉了"。
+  · 句子正文里不会出现 TAB：scrub() 把任何空白都折成空格。
+
 用法
 ----
   python tools/dict/build_corpus.py                 # 默认规模
@@ -611,7 +628,8 @@ def main():
         print('  没有词库文件，跳过混排（先跑 build_assets.py）')
 
     print('== 4/6 读维基正文 ==')
-    sentences = []
+    # 每一句带上"它来自哪篇文档、在文档里是第几句"，见文件开头「语料的行格式」。
+    records = []                     # (文档标识, 句序号, 句子)
     char_count = 0
     if not os.path.exists(WIKI):
         raise SystemExit('缺少维基语料：%s\n先跑 fetch_data.py' % WIKI)
@@ -627,9 +645,11 @@ def main():
             cleaned = scrub(clean_wiki(text), trad2simp)
             if not cleaned:
                 continue
-            for s in split_sentences(cleaned):
+            # seq 按**切句结果**编号，不按过滤后的结果 —— 中间被 good_sentence
+            # 丢掉的句子要在序号上留下缺口，训练端才知道那两句不是挨着的。
+            for seq, s in enumerate(split_sentences(cleaned)):
                 if good_sentence(s):
-                    sentences.append(s)
+                    records.append(('w%d' % rows_seen, seq, s))
                     char_count += len(s)
             if char_count >= args.chars:
                 break
@@ -637,10 +657,10 @@ def main():
             break
         if rows_seen % 20000 == 0:
             sys.stdout.write('\r  条目 %d，句子 %d，字符 %d   '
-                             % (rows_seen, len(sentences), char_count))
+                             % (rows_seen, len(records), char_count))
             sys.stdout.flush()
     sys.stdout.write('\r  条目 %d，句子 %d，字符 %d\n'
-                     % (rows_seen, len(sentences), char_count))
+                     % (rows_seen, len(records), char_count))
 
     print('== 5/6 读 Tatoeba 口语短句 ==')
     # 口语短句是**配角**：维基给的是书面长句（词汇面宽、上下文长），Tatoeba 给的是
@@ -651,7 +671,7 @@ def main():
     tatoeba_chars = 0
     if os.path.exists(TATOEBA):
         with bz2.open(TATOEBA, 'rt', encoding='utf-8', errors='replace') as f:
-            for line in f:
+            for line_no, line in enumerate(f):
                 if tatoeba_chars >= tatoeba_limit:
                     break
                 parts = line.rstrip('\n').split('\t')
@@ -660,9 +680,11 @@ def main():
                 cleaned = scrub(parts[2], trad2simp)
                 if not cleaned:
                     continue
-                for s in split_sentences(cleaned):
+                # Tatoeba 一行就是独立的一句，所以一行自成一"篇文档"（句序号 0），
+                # 它的上下句之间没有任何关系。同一行切出多句时才用行内序号区分。
+                for seq, s in enumerate(split_sentences(cleaned)):
                     if good_sentence(s):
-                        sentences.append(s)
+                        records.append(('t%d' % line_no, seq, s))
                         tatoeba_count += 1
                         tatoeba_chars += len(s)
         print('  收下口语短句 %d 句、%d 字符（上限 %d）'
@@ -671,13 +693,17 @@ def main():
         print('  没有 Tatoeba 文件，跳过')
 
     print('== 6/6 合成中英混排并写出 ==')
-    rng.shuffle(sentences)
+    # **不打乱**：同一篇文档的句子必须保持先后相邻，训练端要靠「文档标识 + 句序号」
+    # 才能找出真正连续的 1~3 句。要随机是训练端的事，不是这里的事。
     out_path = OUT_CORPUS
     mixed = 0
     dropped_over = 0
     total_chars = 0
+    docs = {}
+    for doc_id, _, _ in records:
+        docs[doc_id] = docs.get(doc_id, 0) + 1
     with io.open(out_path, 'w', encoding='utf-8', newline='\n') as f:
-        for s in sentences:
+        for doc_id, seq, s in records:
             inserted = False
             if word_set and rng.random() < args.mix_rate:
                 bounds = word_boundaries(s, word_set)
@@ -692,11 +718,12 @@ def main():
                 continue
             if inserted:
                 mixed += 1
-            f.write(s)
-            f.write('\n')
+            f.write('%s\t%d\t%s\n' % (doc_id, seq, s))
             total_chars += len(s)
+    if docs:
+        print('  文档 %d 篇，最长一篇 %d 句' % (len(docs), max(docs.values())))
     print('  写出 %d 行（其中插了英文的 %d），字符 %d；插词后越界丢掉 %d 句'
-          % (len(sentences) - dropped_over, mixed, total_chars, dropped_over))
+          % (len(records) - dropped_over, mixed, total_chars, dropped_over))
 
     with io.open(OUT_ENGLISH, 'w', encoding='utf-8', newline='\n') as f:
         f.write('# 英文候选词表：词<TAB>频率（按 google-10000-english 的排名换算）\n')
