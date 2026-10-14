@@ -223,7 +223,7 @@ def tokens_hash(tokens, max_sentences):
 
 
 # ----------------------------------------------------------- 读语料 ----
-def load_corpus(path, ids, unknown, limit_docs=0):
+def load_corpus(path, ids, unknown, space_id, limit_docs=0):
     """
     读语料，把 token 存成一整条流，另外记下每句、每篇文档的边界。
 
@@ -232,6 +232,11 @@ def load_corpus(path, ids, unknown, limit_docs=0):
 
     语料行是「文档标识 <TAB> 句序号 <TAB> 句子」。文档标识一变就是换了一篇文档，
     两句之间**没有任何上下文关系** —— 训练样本绝不允许跨过这个边界。
+
+    **每句末尾都往流里写一个空格**（最后一句也写）。这样"文档里从第 i 句到第 j 句"
+    在流里就是一段连续区间，取样本时一次索引就够，不必再逐句 np.concatenate；
+    取的时候把末尾那个空格去掉，就与推理端"句间补一个空格、末尾不补"完全同形。
+    这一条是性能关键：原来每个 batch 都要在 Python 里逐条拼样本，一步要 69ms。
     """
     stream = array.array('h')          # token id，int16 足够（表长 7000）
     sent_start = array.array('i')      # 每句在流里的起点
@@ -266,6 +271,8 @@ def load_corpus(path, ids, unknown, limit_docs=0):
                     tid = unknown
                     unknown_hits += 1
                 stream.append(tid)
+            # 句尾的空格：见上面 docstring，它是"取样本时一次索引就够"的前提
+            stream.append(space_id)
             sent_end.append(len(stream))
     doc_first_sent.append(len(sent_start))
 
@@ -303,21 +310,10 @@ def build_samples(doc_first_sent, max_sentences):
             np.array(s_len, dtype=np.int8))
 
 
-def encode_sample(stream, sent_start, sent_end, space_id, sent, count):
-    """把连续若干句拼成一条 token 序列，句与句之间补一个空格。"""
-    parts = []
-    for k in range(count):
-        if k:
-            parts.append(np.array([space_id], dtype=np.int16))
-        s = int(sent) + k
-        parts.append(stream[int(sent_start[s]):int(sent_end[s])])
-    return np.concatenate(parts)
-
-
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--steps', type=int, default=20000)
-    parser.add_argument('--batch', type=int, default=64)
+    parser.add_argument('--steps', type=int, default=200000)
+    parser.add_argument('--batch', type=int, default=128)
     parser.add_argument('--lr', type=float, default=3e-3)
     parser.add_argument('--min-lr-ratio', type=float, default=0.05)
     parser.add_argument('--warmup', type=int, default=500)
@@ -331,6 +327,11 @@ def main():
     parser.add_argument('--out', default=OUT_PATH,
                         help='模型写到哪儿；试跑一定要换一个地方，'
                              '否则会把正式模型覆盖成一个只训了几十步的垃圾')
+    parser.add_argument('--save-every', type=int, default=0,
+                        help='每多少步存一次检查点（0 = 不存）。长训练要开，'
+                             '不然进程被中断就全白跑了')
+    parser.add_argument('--resume', default='',
+                        help='从检查点继续（总步数仍由 --steps 决定）')
     parser.add_argument('--device', default=None)
     args = parser.parse_args()
 
@@ -361,7 +362,7 @@ def main():
     if not os.path.exists(CORPUS_PATH):
         raise SystemExit('缺少语料：%s\n先跑 build_corpus.py' % CORPUS_PATH)
     (stream, sent_start, sent_end, sent_doc, doc_first_sent,
-     unknown_hits) = load_corpus(CORPUS_PATH, ids, unknown, args.limit_docs)
+     unknown_hits) = load_corpus(CORPUS_PATH, ids, unknown, space_id, args.limit_docs)
     n_docs = len(doc_first_sent) - 1
     n_sents = len(sent_start)
     print('  文档 %d，句子 %d，token %d，其中落到未知槽位的 %d (%.2f%%)'
@@ -369,6 +370,13 @@ def main():
              unknown_hits * 100.0 / max(1, len(stream))))
 
     s_doc, s_sent, s_len = build_samples(doc_first_sent, cfg['MAX_SENTENCES'])
+    # 每条样本在流里是一段连续区间：从第 s_sent 句的开头，到第 s_sent+s_len-1 句
+    # 末尾那个空格**之前**（减 1 = 末尾不补空格，与推理端同形）。
+    # 用 int64 相加，避免 int32 下标 + int8 长度在极端下标上回绕。
+    _sent = s_sent.astype(np.int64)
+    _len = s_len.astype(np.int64)
+    s_start = sent_start[s_sent].astype(np.int64)
+    s_end = (sent_end[_sent + _len - 1].astype(np.int64)) - 1
     print('  训练样本 %d 条（每条 = 同一篇文档里连续的 1~%d 句）'
           % (len(s_sent), cfg['MAX_SENTENCES']))
     print('  句数分布：1 句 %d，2 句 %d，3 句 %d'
@@ -382,10 +390,10 @@ def main():
     val_set = np.zeros(n_docs, dtype=bool)
     val_set[perm[:val_docs]] = True
     is_val = val_set[s_doc]
-    va_sent, va_len = s_sent[is_val], s_len[is_val]
-    tr_sent, tr_len = s_sent[~is_val], s_len[~is_val]
+    va_start, va_end = s_start[is_val], s_end[is_val]
+    tr_start, tr_end = s_start[~is_val], s_end[~is_val]
     print('  训练样本 %d，验证样本 %d（来自 %d 篇文档）'
-          % (len(tr_sent), len(va_sent), val_docs))
+          % (len(tr_start), len(va_start), val_docs))
 
     print('== 4/6 建模型 ==')
     chars, dim, heads, head_dim, ffn = (cfg['CHARS'], cfg['DIM'], cfg['HEADS'],
@@ -466,22 +474,30 @@ def main():
         cos = 0.5 * (1 + np.cos(np.pi * t))
         return args.lr * (args.min_lr_ratio + (1 - args.min_lr_ratio) * cos)
 
-    def make_batch(sent_arr, len_arr, batch, rng_):
-        pick = rng_.integers(0, len(sent_arr), size=batch)
-        seqs = [encode_sample(stream, sent_start, sent_end, space_id,
-                              sent_arr[i], int(len_arr[i])) for i in pick]
-        L = max(len(s) for s in seqs)
-        idx = np.full((batch, L), pad_id, dtype=np.int64)
-        valid = np.zeros((batch, L), dtype=bool)
-        for b, s in enumerate(seqs):
-            idx[b, :len(s)] = s
-            valid[b, :len(s)] = True
-        # causal（下三角）与 padding 掩码相与
-        causal = np.tril(np.ones((L, L), dtype=bool))
-        mask = causal[None, None, :, :] & valid[:, None, None, :]
-        return (torch.from_numpy(idx).to(device),
-                torch.from_numpy(mask).to(device),
-                torch.from_numpy(valid).to(device))
+    # causal 掩码只跟长度 L 有关，缓存起来；顺带避免每个 batch 都把 [B,1,L,L]
+    # 从内存搬到显存（那是 1.4MB 一次）。
+    causal_cache = {}
+
+    def make_batch(starts, ends, batch, rng_):
+        pick = rng_.integers(0, len(starts), size=batch)
+        st = starts[pick]
+        ln = ends[pick] - st                      # 每条样本的 token 数
+        L = int(ln.max())
+        cols = np.arange(L, dtype=np.int64)
+        valid = cols[None, :] < ln[:, None]
+        pos = st[:, None] + cols[None, :]
+        np.clip(pos, 0, len(stream) - 1, out=pos)
+        # 一次索引把整批取出。原来是 batch 次 np.concatenate 加一次 Python
+        # 循环填表 —— 那才是这一步 69ms 里的绝大部分。
+        idx = np.where(valid, stream[pos], pad_id).astype(np.int64)
+        valid_t = torch.from_numpy(valid).to(device)
+        idx_t = torch.from_numpy(idx).to(device)
+        causal = causal_cache.get(L)
+        if causal is None:
+            causal = torch.tril(torch.ones(L, L, dtype=torch.bool, device=device))
+            causal_cache[L] = causal
+        mask = causal[None, None] & valid_t[:, None, None, :]
+        return idx_t, mask, valid_t
 
     def loss_of(idx, mask, valid):
         logits = model(idx, mask)
@@ -496,7 +512,7 @@ def main():
         model.eval()
         total = 0.0
         for _ in range(args.val_batches):
-            idx, mask, valid = make_batch(va_sent, va_len, args.batch, rng_)
+            idx, mask, valid = make_batch(va_start, va_end, args.batch, rng_)
             total += float(loss_of(idx, mask, valid))
         model.train()
         return total / args.val_batches
@@ -512,12 +528,27 @@ def main():
     best_val = float('inf')
     best_state = snapshot()
     best_step = 0
+
+    start_step = 0
+    if args.resume:
+        if not os.path.exists(args.resume):
+            raise SystemExit('检查点不存在：' + args.resume)
+        ck = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(ck['params'])
+        opt.load_state_dict(ck['opt'])
+        start_step = int(ck['step'])
+        best_val = float(ck.get('best_val', float('inf')))
+        best_step = int(ck.get('best_step', 0)) or start_step
+        best_state = snapshot()
+        print('  从第 %d 步的检查点继续（之前最佳验证损失 %.4f，第 %d 步）'
+              % (start_step, best_val, best_step))
+
     started_train = time.time()
 
-    for step in range(1, args.steps + 1):
+    for step in range(start_step + 1, args.steps + 1):
         for group in opt.param_groups:
             group['lr'] = lr_at(step - 1)
-        idx, mask, valid = make_batch(tr_sent, tr_len, args.batch, tr_rng)
+        idx, mask, valid = make_batch(tr_start, tr_end, args.batch, tr_rng)
         loss = loss_of(idx, mask, valid)
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -528,12 +559,23 @@ def main():
         show += 1
 
         if step % args.report_every == 0 or step == args.steps:
+            if device == 'cuda':
+                # 只在打印时同步一次。每一步都同步的话，CPU 提交下一个 kernel 会和
+                # GPU 计算串成一条线，在 WDDM 驱动下这个开销非常大（实测每步多花
+                # 20ms 以上，batch 8 和 batch 16 一样慢就是它造成的）；不同步时
+                # CPU 可以跑在前面把命令排进队列。
+                torch.cuda.synchronize()
             speed = step / max(1e-9, time.time() - started_train)
             print('  第 %d/%d 步  训练损失 %.4f  困惑度 %.1f  学习率 %.2e  (%.1f 步/秒)'
                   % (step, args.steps, loss_sum / show,
                      float(np.exp(loss_sum / show)), lr_at(step - 1), speed))
             loss_sum = 0.0
             show = 0
+
+        if args.save_every and step % args.save_every == 0:
+            torch.save({'params': model.state_dict(), 'opt': opt.state_dict(),
+                        'step': step, 'best_val': best_val, 'best_step': best_step},
+                       args.out + '.ckpt')
 
         if step % args.val_every == 0 or step == args.steps:
             vloss = validate(va_rng)
@@ -549,6 +591,10 @@ def main():
     model.load_state_dict(best_state)
     print('  用第 %d 步的检查点，验证损失 %.4f（困惑度 %.1f）'
           % (best_step, best_val, float(np.exp(best_val))))
+    if device == 'cuda':
+        print('  显存峰值：分配 %.1f MB，保留 %.1f MB'
+              % (torch.cuda.max_memory_allocated() / 1048576.0,
+                 torch.cuda.max_memory_reserved() / 1048576.0))
 
     print('== 6/6 导出 ==')
     params = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
