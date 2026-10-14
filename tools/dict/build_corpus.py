@@ -70,12 +70,75 @@ OUT_ENGLISH = os.path.join(DATA, 'english-words.txt')
 # 英文词后面跟一个半角逗号也很常见。
 KEEP_PUNCT = set('，。！？；：、（）《》“”‘’—…·【】,.!?;:()"\'`-')
 
-# 句末标点：见到就断句。逗号不断 —— 断在逗号上会把一个完整的语气切成两半，
-# 模型学到的上文就太短了。
-SENT_END = set('。！？!?；;…')
+# 分句规则（边界标点、句长上下界）**只在 Java 侧写一份**，这里从
+# engine/src/main/java/com/dsh/pinyin/engine/SentenceRules.java 里解析出来。
+#
+# 为什么：推理侧用的是同一个 Java 类，训练和推理必须是同一条规则。两个语言各写
+# 一份常量、靠人去同步，迟早会出现"改了 Java 忘了改 Python"，而那种错误的症状
+# 是"模型好像变笨了"，不是报错 —— 是最难查的一类。这与 pretrain.py 从
+# ModelConfig.java 读模型形状是同一个做法，那里的注释也是这么写的。
+SENTENCE_RULES_JAVA = os.path.join(ROOT, 'engine', 'src', 'main', 'java', 'com', 'dsh',
+                                   'pinyin', 'engine', 'SentenceRules.java')
 
-# 逗号：只在句子太长时才在这里补一刀
-SOFT_BREAK = set('，,、')
+
+def java_int(src, name):
+    m = re.search(r'\b' + name + r'\s*=\s*(\d+)\s*;', src)
+    if not m:
+        raise SystemExit('没能从 SentenceRules.java 里解析出 ' + name)
+    return int(m.group(1))
+
+
+def java_string(src, name):
+    m = re.search(r'\b' + name + r'\s*=\s*"((?:[^"\\]|\\.)*)"\s*;', src)
+    if not m:
+        raise SystemExit('没能从 SentenceRules.java 里解析出 ' + name)
+    raw = m.group(1)
+    out = []
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == '\\' and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            out.append({'n': '\n', 't': '\t', '"': '"', '\\': '\\'}.get(nxt, nxt))
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def read_sentence_rules():
+    """
+    读 Java 侧那份唯一定义。解析失败当场炸掉 —— 静默回落到默认值等于把漂移藏起来。
+    """
+    try:
+        with io.open(SENTENCE_RULES_JAVA, encoding='utf-8') as f:
+            src = f.read()
+    except IOError as error:
+        raise SystemExit('读不到 %s：%s' % (SENTENCE_RULES_JAVA, error))
+    return {
+        'BOUNDARY': set(java_string(src, 'BOUNDARY')),
+        'MIN_LEN': java_int(src, 'MIN_LEN'),
+        'MAX_LEN': java_int(src, 'MAX_LEN'),
+    }
+
+
+_RULES = read_sentence_rules()
+
+# 边界标点：停顿/转折的地方。**是否算边界的唯一出处是 SentenceRules.BOUNDARY**；
+# 任何空白也算边界（见 SentenceRules.isBoundary）。
+#
+# 括号、书名号、引号、破折号、间隔号**不算**边界：它们夹在一个整体里面
+# （书名、引语、参数表），在那里断句会把一个整体切成两半。
+BOUNDARY = _RULES['BOUNDARY']
+
+# 语料里每句的字数窗口，同样来自 Java 侧。下界：小于这个字数的**不作为一句**；
+# 上界：训练窗口的硬上限。
+MIN_LEN = _RULES['MIN_LEN']
+MAX_LEN = _RULES['MAX_LEN']
+
+# 边界标点 → 空格，一次 translate 换完
+BOUNDARY_SPACE = {ord(ch): ' ' for ch in BOUNDARY}
 
 
 def is_han(ch):
@@ -86,6 +149,8 @@ def keep(ch):
     """这个字符要不要留下。"""
     if is_han(ch):
         return True
+    if ch in BOUNDARY:
+        return True          # 先收下，scrub 末尾统一换成空格
     if ch.isascii():
         return ch.isalnum() or ch in KEEP_PUNCT
     # 全角字母数字（ＡＢＣ１２３）折成半角，不然同一件事会有两个 token
@@ -230,47 +295,74 @@ def scrub(text, trad2simp):
             continue
         out.append(ch)
         last_punct = punct
-    return RE_MULTI_SPACE.sub(' ', ''.join(out)).strip()
+    # 停顿/转折处的边界标点统一换成一个空格（**不是**删掉）：切句规则训练和
+    # 推理共用同一条，模型在推理时也是"读到一个边界就当这句话完了"，两边必须
+    # 看到同样的东西。换完之后语料里不该再出现 ，。！？；：、… ,.!?;:
+    text = ''.join(out).translate(BOUNDARY_SPACE)
+    return RE_MULTI_SPACE.sub(' ', text).strip()
 
 
 # --------------------------------------------------------------- 切句 ----
 
-def split_sentences(text, max_len=100):
+def split_sentences(text):
     """
-    切成一句一行。
+    按"停顿/转折的边界"切句，切出来的每一句独占一行。
 
-    先按句末标点断，太长的再在逗号处补刀 —— 一条 300 字的段落塞进训练窗口，
-    模型看到的上文和下文都跨了好几个话题，学不到什么。
+    为什么不再"只在句末标点断、逗号不断"：这一版的语言模型是**按句滑动的
+    注意力模型**，推理时它每读到一个边界就把上下文截一次、当这句话读完了。
+    语料要是还按老办法切，"逗号不断"的长句在训练里到处都是，推理时却根本
+    不会出现这种句子 —— 训练和推理必须是同一条规则，所以先在语料里落实。
+
+    规则（就是推理侧那一条）：
+      1. 文本按边界拆成片段 —— scrub() 已经把标点换成了空格，所以这里
+         "按空白拆"就是"按停顿拆"；
+      2. 片段依次往当前句里累计，累计到 MIN_LEN 字、**又碰到了下一个边界**，
+         就收成一句、重新开始累计；不到 MIN_LEN 不算一句，继续和后面的一起攒；
+      3. 一段里一直没有边界、自己就超过 MAX_LEN 字 → 整段丢掉（没边界就没法
+         确认它是一句）；
+      4. 收出来的句子长度必须落在 MIN_LEN~MAX_LEN，越界的丢掉；
+      5. 文本末尾剩下的那一段，按 15~50 **正常收**（哪怕它后面没有边界）。
+
+    第 5 条踩过一次坑，写在这里免得再踩：句末标点被换成空格、末尾再 strip
+    之后，一段正常的收尾也会显得"末尾没有边界"。一度按"没边界就没法确认它
+    是一句"把末尾整段丢掉，结果把 Tatoeba 那种"一行就是一句"的短句打掉了
+    93% —— 一行只有一个末尾，丢的就是整句。
+    注意别把"行尾是分界点"和"这一段算不算一句"搅成一件东西：行尾是分界点，
+    它终止当前这一段的累计；终止之后那一段够不够格算一句，仍然由 MIN_LEN 判。
+    实测数字见 tools/dict/.probe/split-report.md。
     """
-    sentences = []
-    buf = []
-    for ch in text:
-        if ch == '\n':
-            if buf:
-                sentences.append(''.join(buf))
-                buf = []
-            continue
-        buf.append(ch)
-        if ch in SENT_END:
-            sentences.append(''.join(buf))
-            buf = []
-    if buf:
-        sentences.append(''.join(buf))
-
     out = []
-    for s in sentences:
-        if len(s) <= max_len:
-            out.append(s.strip())
+    buf = []
+    total = 0
+    pieces = text.split()
+    last = len(pieces) - 1
+    for i, piece in enumerate(pieces):
+        if len(piece) > MAX_LEN:
+            # 规则 3：这一整段里一个边界都没有，自己就越过了上限
+            buf = []
+            total = 0
             continue
-        # 太长：在逗号处切
-        piece = []
-        for ch in s:
-            piece.append(ch)
-            if ch in SOFT_BREAK and len(piece) >= max_len // 2:
-                out.append(''.join(piece).strip())
-                piece = []
-        if piece:
-            out.append(''.join(piece).strip())
+        buf.append(piece)
+        total += len(piece)
+        if i == last:
+            # 末尾这一段后面没有"下一个边界"，交给循环后统一收
+            break
+        if total < MIN_LEN:
+            continue
+        # 走到这里说明第 i 段之后就是边界、累计也够了 → 收成一句
+        s = ' '.join(buf)
+        buf = []
+        total = 0
+        if len(s) <= MAX_LEN:
+            out.append(s)
+    # 规则 5：末尾这一段照 15~50 正常收。行尾是分界点 —— 句末标点换成空格
+    # 再 strip 之后，正常收尾也会显得"末尾没有边界"，那是换标点带来的假象，
+    # 不是"没法确认它是不是一句"（见 docstring）。但 15 字这道门槛照样适用：
+    # 行尾只是终止累计，累计出来的这一段够不够格算一句，仍由 MIN_LEN 判。
+    if buf:
+        s = ' '.join(buf)
+        if MIN_LEN <= len(s) <= MAX_LEN:
+            out.append(s)
     return out
 
 
@@ -582,18 +674,29 @@ def main():
     rng.shuffle(sentences)
     out_path = OUT_CORPUS
     mixed = 0
+    dropped_over = 0
     total_chars = 0
     with io.open(out_path, 'w', encoding='utf-8', newline='\n') as f:
         for s in sentences:
+            inserted = False
             if word_set and rng.random() < args.mix_rate:
                 bounds = word_boundaries(s, word_set)
                 if bounds:
                     s = mix_english(s, pool_words, pool_weights, bounds, rng)
-                    mixed += 1
+                    inserted = True
+            # 插英文会把句子撑长，而训练窗口的硬上限就是 MAX_LEN 字：51 字以上
+            # 的行留着会撑破窗口，只能丢掉。切句本身不会产出越界句（它卡在
+            # MIN_LEN~MAX_LEN），越界全部来自这一轮的插词。
+            if not (MIN_LEN <= len(s) <= MAX_LEN):
+                dropped_over += 1
+                continue
+            if inserted:
+                mixed += 1
             f.write(s)
             f.write('\n')
             total_chars += len(s)
-    print('  句子 %d（其中插了英文的 %d），字符 %d' % (len(sentences), mixed, total_chars))
+    print('  写出 %d 行（其中插了英文的 %d），字符 %d；插词后越界丢掉 %d 句'
+          % (len(sentences) - dropped_over, mixed, total_chars, dropped_over))
 
     with io.open(OUT_ENGLISH, 'w', encoding='utf-8', newline='\n') as f:
         f.write('# 英文候选词表：词<TAB>频率（按 google-10000-english 的排名换算）\n')
