@@ -1241,10 +1241,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 候选重算之后要把横向滚动退回开头。用户刚选掉一个词，接下来这一屏是
         // 全新的候选，停在上一轮的滚动位置上没有意义，还会让人以为前面没词了。
         //
-        // 但**正在补全拼音的时候不能退**：用户是滑到一半发现"这段拼音不对"才进
-        // 编辑模式的，每敲一个字母就把他弹回开头，等于每敲一下都要重新滑一遍。
-        // 选完一个词是例外：那时给的是一批新候选，不管编辑点停在哪儿都要退回去，
-        // 所以 commitCandidate() 会单独把这个标志立起来。
+        // **拼音一变就一定退**：敲字母、退格、选词三条路径都会把 snapCandidateBar
+        // 立起来（见 onKey 的追加分支、onBackspace、commitCandidate），编辑模式
+        // 也一样 —— 拼音变了就是重新拼一次，没有理由留在原来的横向位置。
+        //
+        // 剩下这个 editCursor 判断只兜"没有改拼音的重算"：联想词刷新、面板切换
+        // 这一类，编辑点还在里面的时候别去动用户已经滑到的位置。
         boolean snap = editCursor < 0 || snapCandidateBar;
         snapCandidateBar = false;
         if (candidateScroll != null && snap) {
@@ -3388,6 +3390,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (editCursor >= 0) {
             editCursor = at + 1;
         }
+        // 拼音变了，候选条退回开头。新算出来的是一批新候选，停在上一轮的横向位置上
+        // 会让人以为前面没词了；**编辑模式也一样** —— 敲一个字母就是重新拼一次，
+        // 没有理由留在原来的位置。（这条与 commitCandidate() 立的是同一个标志。）
+        snapCandidateBar = true;
         refreshComposing();
         refreshCandidates();
     }
@@ -3414,6 +3420,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             } else {
                 composing = composing.substring(0, composing.length() - 1);
             }
+            // 同上：退掉一个字母也是重新拼一次，候选条退回开头。
+            snapCandidateBar = true;
             refreshComposing();
             refreshCandidates();
             return;
