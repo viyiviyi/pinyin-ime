@@ -16,6 +16,7 @@ import android.widget.Toast;
 
 import com.dsh.pinyin.engine.ImeEngine;
 import com.dsh.pinyin.engine.LearningStore;
+import com.dsh.pinyin.engine.ModelConfig;
 import com.dsh.pinyin.engine.UserDictionary;
 
 import java.io.File;
@@ -188,7 +189,7 @@ public class SettingsActivity extends Activity {
                 + "纠错上下文：" + store.correctionEntries() + " 条\n"
                 + "救回来的拼错输入：" + store.inputFixEntries() + " 个\n"
                 + "自动建立的词条：" + userDict.size() + " 条\n"
-                + "模型文件：" + describeFile("model.bin"));
+                + "模型：" + describeModel());
 
         StringBuilder sb = new StringBuilder();
         List<UserDictionary.Entry> learned = userDict.entries();
@@ -264,12 +265,23 @@ public class SettingsActivity extends Activity {
         return packages;
     }
 
-    private String describeFile(String name) {
-        File file = new File(getFilesDir(), name);
-        if (!file.exists()) {
-            return "使用内置预训练模型";
+    /**
+     * 模型现在**只读**：在线训练砍掉之后权重不再写回，用的永远是内置那份。
+     *
+     * <p>旧版本会在设备上训练并把权重写到 {@code files/model.bin}，装过老版本的机器上
+     * 那个文件还在。它不会再被读到（格式也已经是旧的），留着只占空间，所以在这里
+     * 说一声，清理入口是下面的「清空学习数据」。
+     */
+    private String describeModel() {
+        String base = "内置预训练模型（" + ModelConfig.attentionParamCount()
+                + " 参数，不会随使用改变）";
+        File stale = new File(getFilesDir(), "model.bin");
+        if (stale.exists()) {
+            return base + "\n旧版本留下的模型文件："
+                    + String.format(java.util.Locale.US, "%.0f KB", stale.length() / 1024.0)
+                    + "，已经用不上了，可在下面清空";
         }
-        return String.format(java.util.Locale.US, "%.0f KB（含你的学习成果）", file.length() / 1024.0);
+        return base;
     }
 
     // ------------------------------------------------------------ 清空 ----
@@ -277,7 +289,7 @@ public class SettingsActivity extends Activity {
     private void confirmReset() {
         new android.app.AlertDialog.Builder(this)
                 .setTitle("清空学习数据")
-                .setMessage("会删掉模型学到的偏好和应用内词频，输入法回到出厂状态。")
+                .setMessage("会删掉学到的偏好、纠错记录和自造词条，输入法回到出厂状态。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("清空", (dialog, which) -> doReset())
                 .show();

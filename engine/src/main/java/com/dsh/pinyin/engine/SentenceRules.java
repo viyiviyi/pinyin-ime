@@ -92,9 +92,32 @@ public final class SentenceRules {
         List<String> out = new ArrayList<>();
         // -1 保留末尾空串，'\n' 两侧各自成为一个输入单元
         for (String unit : text.split("\n", -1)) {
-            splitUnit(unit, out);
+            splitUnit(unit, out, false);
         }
         return out;
+    }
+
+    /**
+     * 推理侧的窗口：最后若干句，**末尾还没打完的那一段也留着**。
+     *
+     * <p>和 {@link #recent} 只差一处：用户刚打下的那几个字常常不够一句（15 字），
+     * 在语料里那叫碎片、该丢；可在手机上它就是最要紧的上文 —— 打「今天天」时
+     * 模型必须看见「今天天」，而不是当它不存在。
+     *
+     * @param text         已经上屏的文本
+     * @param maxSentences 最多取几句（模型那边是 {@code ModelConfig.MAX_SENTENCES}）
+     * @return 最后若干句，顺序不变；空文本返回空列表
+     */
+    public static List<String> window(String text, int maxSentences) {
+        if (text == null || text.isEmpty() || maxSentences <= 0) {
+            return Collections.emptyList();
+        }
+        List<String> all = new ArrayList<>();
+        for (String unit : text.split("\n", -1)) {
+            splitUnit(unit, all, true);
+        }
+        int from = Math.max(0, all.size() - maxSentences);
+        return new ArrayList<>(all.subList(from, all.size()));
     }
 
     /**
@@ -117,8 +140,11 @@ public final class SentenceRules {
      * 切一个"输入单元"（一行，或整段没有换行的文本）。
      *
      * <p>与 {@code build_corpus.py} 的 {@code split_sentences()} 逐步对应。
+     *
+     * @param keepTail 末尾不足 {@link #MIN_LEN} 的那一段要不要留下。训练语料不要
+     *                 （那是碎片），推理要（见 {@link #window}）。
      */
-    private static void splitUnit(String unit, List<String> out) {
+    private static void splitUnit(String unit, List<String> out, boolean keepTail) {
         List<String> pieces = new ArrayList<>();
         int at = 0;
         int n = unit.length();
@@ -167,7 +193,14 @@ public final class SentenceRules {
         // 但够不够格算一句仍由 MIN_LEN 判。
         if (!buf.isEmpty()) {
             String sentence = String.join(" ", buf);
-            if (sentence.length() >= MIN_LEN && sentence.length() <= MAX_LEN) {
+            if (sentence.length() > MAX_LEN) {
+                // 末尾累计越过了上限。训练语料那边是整段丢掉；推理这边丢掉就等于
+                // 把上文清空，不如只留最后 MAX_LEN 个字。
+                sentence = sentence.substring(sentence.length() - MAX_LEN);
+            }
+            if (sentence.length() >= MIN_LEN) {
+                out.add(sentence);
+            } else if (keepTail && !sentence.isEmpty()) {
                 out.add(sentence);
             }
         }

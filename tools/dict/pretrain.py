@@ -5,51 +5,55 @@
 
 模型是什么
 ----------
-**token 级语言模型**：给定前面 WINDOW 个 token，预测下一个 token 是谁。
+**按句滑动的注意力语言模型**：1 层、d=208、4 头、RoPE，嵌入与输出**绑定共用
+一份**权重。它读一段连续的文本（最多 3 句），在每个位置给出"下一个 token 最
+可能是谁"的分数。
 
-    x      = concat(E[t-K+1], ..., E[t-1])     1152 维
-    h      = tanh(W1 x + b1)                    448 维
-    s(tok) = O[tok] · h
+    h   = E[t]
+    a   = Attention(Wq·LN1(h), Wk·LN1(h), Wv·LN1(h))      q/k 施加 RoPE
+    h   = h + Wo·a
+    h   = h + Wf2 · gelu(Wf1 · LN2(h))
+    out = LNF(h) @ E.T                                    输出头就是嵌入的转置
 
 它不产生候选，也不认识拼音。候选是解码器算的：拼音串切成音节位置，每个位置
-给出"这个拼音可能是哪些字"，模型只在这个集合里挑。所以模型要学的只有一件事 ——
-**读起来像不像话**。打 `jintian` 的时候，`tian` 底下有「天」「田」「填」…，
-模型该把「天」挑出来，因为前面是「今」。
+给出"这个拼音可能是哪些字"，模型只在这个集合里挑。所以模型要学的只有一件事
+—— **读起来像不像话**。
 
-这跟上一版的根本区别在这里：上一版的输入是"上一个词的字嵌入均值"，均值把字序
-抹平了 —— README 的「模型的边界」里如实写着「天气」和「气天」拿到同样的分数。
-这一版按位置拼接，顺序不同就是不同的输入，长句才有可能成立。
+为什么换成注意力（上一版是 6 字窗口的前馈网）
+--------------------------------------------
+1. **看不见长上下文。** 6 个字约等于两三个词，分不清「公司 / 公事」这类同音。
+   注意力看得是整句，最多 3 句（语料中位 23 字/句，约 69 字）。
+2. **滑窗不用重算。** 1 层下 K/V 只由各 token 自己的嵌入算出，丢掉最旧那句的
+   K/V 行即可，不必重算后面。两层及以上做不到这件事 —— 第 2 层的 K/V 依赖第 1
+   层的输出，而第 1 层已经混了上文。
 
-为什么用 torch 而不是 numpy
----------------------------
-第一版是纯 numpy 手写的反向传播。它能跑，但慢到没法用：4.7 步/秒，跑 1.6 万步
-只覆盖了 3192 万 token 语料的 **13% 一遍**。结果是模型只学到"常见字搭配"，
-长句解码出来是一堆高频字堆出来的垃圾 —— 打 `luoxia` 出「罗下」而不是「落霞」，
-打 `wysdshzge` 出「我也是的说知个」而不是「我要说的是这个」。
+为什么 RoPE：不占参数，而且是**相对位置** —— 丢掉最旧那句时，剩下几句的位置
+含义不会漂移。绝对位置编码在这里会出问题。
 
-问题不在架构，在**训练量**。同一台机器上 torch + GPU(RTX 3050) 跑到
-1000+ 步/秒，一万倍以上的差距，一次能把语料过好几遍。
+训练样本：按句滑窗，上下文必须真的连续
+--------------------------------------
+语料的每一行是「文档标识 <TAB> 句序号 <TAB> 句子」。样本**只在同一篇文档内部
+取**，而且**以句为单位滑动**：每篇文档从每一个句子起，往后取连续 1~3 句。
 
-另外三处一起改了：
-  · 全 softmax 取代采样 softmax。7000 类 × batch 1024 只有 28MB logits，
-    没必要再采样；采样会让"没被抽到的字"永远拿不到负梯度。
-  · 学习率带 warmup + 余弦衰减。定值 3e-3 跑到底会让损失先降后升
-    （上一版实测 0.81 回升到 1.07）—— 那是后期步长太大在训练集上震荡。
-  · 留出验证集、按验证损失存**最佳**检查点，而不是导出最后一步。
+    文档的句子：  s0  s1  s2  s3  s4 ...
+    样本：        [s0 s1 s2] [s1 s2 s3] [s2 s3 s4] ...
 
-训练数据
---------
-tools/dict/data/corpus-mixed.txt —— 由 build_corpus.py 合成，中英混排。
-每一行是一句。**不跨句**取上下文：句号两边是两个话题，把它们接起来只会让模型
-学到"上一个句子结尾的字"和"下一个句子开头的字"之间并不存在的关联。
+于是同一句话会分别以"第一句""第二句""第三句"的身份进过训练 —— 只取固定窗口
+（比如永远取满 3 句）的话，模型就永远没见过"这句话是开头"的情形。跨文档拼样本
+更不行：那是假上下文，模型学到的句间关联在推理时根本不存在。
+
+为什么 window 里还要插空格：语料在切句时把边界标点换成了空格（`，` 变 ` `），
+句子内部也保留着词间空格。所以 token 流里的空格既是词边界也是句读，别把它
+丢掉。
 
 用法
 ----
-  python tools/dict/pretrain.py                      # 默认 12 万步，约 10 分钟
-  python tools/dict/pretrain.py --steps 2000         # 快速试跑
+  python tools/dict/pretrain.py                      # 默认步数
+  python tools/dict/pretrain.py --steps 200 --limit-docs 2000    # 快速试跑
   python tools/dict/pretrain.py --device cpu         # 没有 GPU 时
 """
 import argparse
+import array
 import hashlib
 import io
 import os
@@ -72,6 +76,21 @@ OUT_PATH = os.path.join(ROOT, 'app', 'src', 'main', 'assets', 'pinyin.model')
 
 # 占位槽位的前缀字符，必须和 Vocabulary.java 的 PLACEHOLDER 一致
 PLACEHOLDER = '\ue000'
+
+# gelu 用 tanh 近似（精确版要 erf，Java 侧写起来容易出错）。两边必须一致。
+SQRT_2_OVER_PI = 0.7978845608028654
+GELU_CUBIC = 0.044715
+
+# LayerNorm 的 eps，Java 推理端必须用同一个数
+LAYER_NORM_EPS = 1e-6
+
+FORMAT_VERSION = 6
+
+# 权重写出的**固定顺序**，Java 的 ModelSerializer 按同一顺序读。顺序错一个就
+# 全体错位，而且不报错 —— 只是所有分数都变成乱的。
+WEIGHT_ORDER = ('E', 'Wq', 'Wk', 'Wv', 'Wo',
+                'ln1_g', 'ln1_b', 'Wf1', 'Wf2',
+                'ln2_g', 'ln2_b', 'lnf_g', 'lnf_b')
 
 
 # ------------------------------------------------- 从 Java 源码读形状 ----
@@ -112,9 +131,13 @@ def read_config():
         voc = f.read()
     return {
         'CHARS': java_int(cfg, 'CHARS'),
-        'EMBED': java_int(cfg, 'EMBED'),
-        'HIDDEN': java_int(cfg, 'HIDDEN'),
-        'WINDOW': java_int(cfg, 'WINDOW'),
+        'DIM': java_int(cfg, 'DIM'),
+        'HEADS': java_int(cfg, 'HEADS'),
+        'HEAD_DIM': java_int(cfg, 'HEAD_DIM'),
+        'LAYERS': java_int(cfg, 'LAYERS'),
+        'FFN': java_int(cfg, 'FFN'),
+        'MAX_SENTENCES': java_int(cfg, 'MAX_SENTENCES'),
+        'ROPE_BASE': java_int(cfg, 'ROPE_BASE'),
         'LETTERS': java_string(voc, 'LETTERS'),
         'DIGITS': java_string(voc, 'DIGITS'),
         'PUNCT': java_string(voc, 'PUNCT'),
@@ -179,10 +202,13 @@ def build_tokens(rows, cfg):
     return tokens
 
 
-def tokens_hash(tokens, window):
+def tokens_hash(tokens, max_sentences):
     """
     token 表的校验和，算法必须和 Java 的 ModelSerializer.vocabHash 完全一致：
     每个 token 按顺序接上 '\\n' 后取 SHA-256，最后再混一个窗口长度，取前 8 字节。
+
+    混进去的那个数原来是前馈网的 WINDOW，现在是按句滑动的 MAX_SENTENCES ——
+    窗口的形状一变，权重就不能再被信任。
 
     注意是按**有符号**大端解释的 —— Java 那边是一个 long 累加出来的（同样的
     位模式）。当成无符号的话，哈希值超过 2^63 时 struct.pack('>q') 会直接报错，
@@ -192,84 +218,119 @@ def tokens_hash(tokens, window):
     for token in tokens:
         h.update(token.encode('utf-8'))
         h.update(b'\n')
-    h.update(bytes([window & 0xFF]))
+    h.update(bytes([max_sentences & 0xFF]))
     return int.from_bytes(h.digest()[:8], 'big', signed=True)
 
 
 # ----------------------------------------------------------- 读语料 ----
-def load_corpus(path, ids, unknown):
+def load_corpus(path, ids, unknown, limit_docs=0):
     """
-    把语料编码成一维 token 流，并记下每一句的起止下标。
+    读语料，把 token 存成一整条流，另外记下每句、每篇文档的边界。
 
-    存成一整条流而不是"每句一个数组"，是为了采样时能用一次随机数批量取
-    (句子, 位置)。句子的边界单独记，取上下文时不许越过它。
+    为什么不是"每句一个数组"：同一句话会出现在最多 3 条训练样本里（作为第一句、
+    第二句、第三句各一次），存成流之后这些样本共享同一段内存，不必复制 3 份。
+
+    语料行是「文档标识 <TAB> 句序号 <TAB> 句子」。文档标识一变就是换了一篇文档，
+    两句之间**没有任何上下文关系** —— 训练样本绝不允许跨过这个边界。
     """
-    stream = []
-    starts = []
-    ends = []
+    stream = array.array('h')          # token id，int16 足够（表长 7000）
+    sent_start = array.array('i')      # 每句在流里的起点
+    sent_end = array.array('i')        # 每句在流里的终点（不含）
+    sent_doc = array.array('i')        # 每句属于哪篇文档
+    doc_first_sent = array.array('i')  # 每篇文档的第一句在"句下标"里的位置
     unknown_hits = 0
+    cur_id = None
+    doc_index = -1
+
     with io.open(path, encoding='utf-8') as f:
         for line in f:
             line = line.rstrip('\n')
-            if len(line) < 2:
+            if not line:
                 continue
-            ids_line = []
-            for ch in line:
+            parts = line.split('\t')
+            if len(parts) != 3:
+                raise SystemExit('语料行格式不对（应当是 文档标识<TAB>句序号<TAB>句子）：'
+                                 + line[:80])
+            doc_id, _seq, text = parts
+            if doc_id != cur_id:
+                if limit_docs and doc_index + 1 >= limit_docs:
+                    break
+                cur_id = doc_id
+                doc_index += 1
+                doc_first_sent.append(len(sent_start))
+            sent_start.append(len(stream))
+            sent_doc.append(doc_index)
+            for ch in text:
                 tid = ids.get(ch)
                 if tid is None:
                     tid = unknown
                     unknown_hits += 1
-                ids_line.append(tid)
-            starts.append(len(stream))
-            stream.extend(ids_line)
-            ends.append(len(stream))
-    return (np.asarray(stream, dtype=np.int64),
-            np.asarray(starts, dtype=np.int64),
-            np.asarray(ends, dtype=np.int64),
+                stream.append(tid)
+            sent_end.append(len(stream))
+    doc_first_sent.append(len(sent_start))
+
+    if len(sent_start) != len(sent_end) or len(sent_start) != len(sent_doc):
+        raise SystemExit('语料读取时句子边界没对齐，这不该发生')
+    return (np.array(stream, dtype=np.int16),
+            np.array(sent_start, dtype=np.int32),
+            np.array(sent_end, dtype=np.int32),
+            np.array(sent_doc, dtype=np.int32),
+            np.array(doc_first_sent, dtype=np.int32),
             unknown_hits)
 
 
-# ----------------------------------------------------------- 训练 ----
-def batch_indices(starts, ends, window, batch, rng, stream_len):
+def build_samples(doc_first_sent, max_sentences):
     """
-    取一批 (上下文窗口, 目标) 的下标。
+    按句滑窗枚举训练样本：每篇文档从每一个句子起，往后取连续 1~3 句。
 
-    上下文**不跨句**：越过句首的位置用 0 号哨兵填掉，训练时按 valid 掩码置零
-    （和 Java 的 NeuralNetwork.context() 一致 —— 它把"历史不足"当成"这里什么
-    都没说过"，而不是当成某个具体的字）。
+    返回三个等长数组 (文档下标, 起始句下标, 句数)。样本本身不预先展开成 token
+    —— 同一句话要出现在最多 3 条样本里，展开就是 3 倍内存。
     """
-    s = rng.integers(0, len(starts), size=batch)
-    lo = starts[s] + 1
-    hi = ends[s]
-    # span 至少为 1：短句（token 数正好等于 2）的 hi - lo 会等于 1，这里没问题；
-    # 但句子长度只有 1 时 hi - lo 会是 0，p 就落到 ends 上 —— 那是**下一句的开头**，
-    # 也是最后一句的越界位置。上游已经过滤了长度 <2 的行，这里再兜一道。
-    span = np.maximum(hi - lo, 1)
-    p = np.minimum(lo + (rng.random(batch) * span).astype(np.int64), hi - 1)
-    rel = np.arange(-window, 0)
-    idx = p[:, None] + rel[None, :]
-    valid = idx >= starts[s][:, None]
-    idx = np.clip(idx, 0, None)
-    # token 下标必须落在 [0, CHARS)：越界一个就是 CUDA 上的 device-side assert，
-    # 而且报的位置和真正的原因差着十万八千里。宁可在这里当场炸掉。
-    if idx.size and (idx.min() < 0 or idx.max() >= stream_len or p.max() >= stream_len):
-        raise SystemExit('采样越界：idx 落在 [%d, %d]，pos 最大 %d，流长 %d'
-                         % (idx.min(), idx.max(), p.max(), stream_len))
-    return idx, valid, p
+    n_docs = len(doc_first_sent) - 1
+    s_doc = array.array('i')
+    s_sent = array.array('i')
+    s_len = array.array('b')           # 句数 1~3，byte 够
+    for d in range(n_docs):
+        a = int(doc_first_sent[d])
+        b = int(doc_first_sent[d + 1])
+        for i in range(a, b):
+            j = min(i + max_sentences, b)
+            s_doc.append(d)
+            s_sent.append(i)
+            s_len.append(j - i)
+    return (np.array(s_doc, dtype=np.int32),
+            np.array(s_sent, dtype=np.int32),
+            np.array(s_len, dtype=np.int8))
+
+
+def encode_sample(stream, sent_start, sent_end, space_id, sent, count):
+    """把连续若干句拼成一条 token 序列，句与句之间补一个空格。"""
+    parts = []
+    for k in range(count):
+        if k:
+            parts.append(np.array([space_id], dtype=np.int16))
+        s = int(sent) + k
+        parts.append(stream[int(sent_start[s]):int(sent_end[s])])
+    return np.concatenate(parts)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--steps', type=int, default=120000)
-    parser.add_argument('--batch', type=int, default=1024)
-    parser.add_argument('--lr', type=float, default=6e-3)
+    parser.add_argument('--steps', type=int, default=20000)
+    parser.add_argument('--batch', type=int, default=64)
+    parser.add_argument('--lr', type=float, default=3e-3)
     parser.add_argument('--min-lr-ratio', type=float, default=0.05)
-    parser.add_argument('--warmup', type=int, default=2000)
+    parser.add_argument('--warmup', type=int, default=500)
     parser.add_argument('--seed', type=int, default=7)
-    parser.add_argument('--report-every', type=int, default=2000)
-    parser.add_argument('--val-every', type=int, default=4000)
+    parser.add_argument('--report-every', type=int, default=200)
+    parser.add_argument('--val-every', type=int, default=500)
     parser.add_argument('--val-batches', type=int, default=40)
     parser.add_argument('--val-fraction', type=float, default=0.01)
+    parser.add_argument('--limit-docs', type=int, default=0,
+                        help='只读前若干篇文档（试跑用，0 = 全部）')
+    parser.add_argument('--out', default=OUT_PATH,
+                        help='模型写到哪儿；试跑一定要换一个地方，'
+                             '否则会把正式模型覆盖成一个只训了几十步的垃圾')
     parser.add_argument('--device', default=None)
     args = parser.parse_args()
 
@@ -277,67 +338,125 @@ def main():
 
     device = args.device or ('cuda' if torch.cuda.is_available() else 'cpu')
     torch.manual_seed(args.seed)
+    torch.set_num_threads(max(1, os.cpu_count() or 1))
 
     started = time.time()
     cfg = read_config()
     print('== 1/6 模型形状 ==')
-    print('  CHARS=%d EMBED=%d HIDDEN=%d WINDOW=%d  设备=%s'
-          % (cfg['CHARS'], cfg['EMBED'], cfg['HIDDEN'], cfg['WINDOW'], device))
+    print('  CHARS=%d DIM=%d HEADS=%d HEAD_DIM=%d LAYERS=%d FFN=%d 最多 %d 句  设备=%s'
+          % (cfg['CHARS'], cfg['DIM'], cfg['HEADS'], cfg['HEAD_DIM'], cfg['LAYERS'],
+             cfg['FFN'], cfg['MAX_SENTENCES'], device))
 
     print('== 2/6 词库与 token 表 ==')
     rows = read_dict(DICT_PATH)
     tokens = build_tokens(rows, cfg)
     ids = {t: i for i, t in enumerate(tokens)}
     unknown = len(tokens)
+    pad_id = cfg['CHARS'] - 2          # 最后一个占位槽位，永远不对应真实字符
+    space_id = ids[' ']
     print('  词条 %d，token 表 %d 个（含未知槽位共 %d）'
           % (len(rows), len(tokens), cfg['CHARS']))
 
-    print('== 3/6 读语料 ==')
+    print('== 3/6 读语料（按句滑窗）==')
     if not os.path.exists(CORPUS_PATH):
         raise SystemExit('缺少语料：%s\n先跑 build_corpus.py' % CORPUS_PATH)
-    stream, starts, ends, unknown_hits = load_corpus(CORPUS_PATH, ids, unknown)
-    print('  句子 %d，token %d，其中落到未知槽位的 %d (%.2f%%)'
-          % (len(starts), len(stream), unknown_hits,
+    (stream, sent_start, sent_end, sent_doc, doc_first_sent,
+     unknown_hits) = load_corpus(CORPUS_PATH, ids, unknown, args.limit_docs)
+    n_docs = len(doc_first_sent) - 1
+    n_sents = len(sent_start)
+    print('  文档 %d，句子 %d，token %d，其中落到未知槽位的 %d (%.2f%%)'
+          % (n_docs, n_sents, len(stream), unknown_hits,
              unknown_hits * 100.0 / max(1, len(stream))))
 
-    # 按**句子**切验证集，不能按 token 切 —— 同一句的前半段在训练集、后半段在
-    # 验证集的话，验证损失会被"它见过这几句话"压得虚低。
+    s_doc, s_sent, s_len = build_samples(doc_first_sent, cfg['MAX_SENTENCES'])
+    print('  训练样本 %d 条（每条 = 同一篇文档里连续的 1~%d 句）'
+          % (len(s_sent), cfg['MAX_SENTENCES']))
+    print('  句数分布：1 句 %d，2 句 %d，3 句 %d'
+          % (int((s_len == 1).sum()), int((s_len == 2).sum()), int((s_len == 3).sum())))
+
+    # 验证集**按文档切**，不能按句切 —— 同一篇文档的相邻句一个在训练集、一个在
+    # 验证集的话，它们本来就是连着说的，验证损失会被压得虚低。
     rng = np.random.default_rng(args.seed)
-    perm = rng.permutation(len(starts))
-    val_n = max(1, int(len(starts) * args.val_fraction))
-    val_idx = np.sort(perm[:val_n])
-    train_idx = np.sort(perm[val_n:])
-    tr_starts, tr_ends = starts[train_idx], ends[train_idx]
-    va_starts, va_ends = starts[val_idx], ends[val_idx]
-    print('  训练句 %d，验证句 %d' % (len(tr_starts), len(va_starts)))
+    perm = rng.permutation(n_docs)
+    val_docs = max(1, int(n_docs * args.val_fraction))
+    val_set = np.zeros(n_docs, dtype=bool)
+    val_set[perm[:val_docs]] = True
+    is_val = val_set[s_doc]
+    va_sent, va_len = s_sent[is_val], s_len[is_val]
+    tr_sent, tr_len = s_sent[~is_val], s_len[~is_val]
+    print('  训练样本 %d，验证样本 %d（来自 %d 篇文档）'
+          % (len(tr_sent), len(va_sent), val_docs))
 
     print('== 4/6 建模型 ==')
-    chars, embed, hidden, window = cfg['CHARS'], cfg['EMBED'], cfg['HIDDEN'], cfg['WINDOW']
-    inp = window * embed
+    chars, dim, heads, head_dim, ffn = (cfg['CHARS'], cfg['DIM'], cfg['HEADS'],
+                                        cfg['HEAD_DIM'], cfg['FFN'])
+    rope_base = float(cfg['ROPE_BASE'])
+
+    def layernorm(x, gain, bias):
+        mean = x.mean(-1, keepdim=True)
+        var = x.var(-1, unbiased=False, keepdim=True)
+        return (x - mean) / torch.sqrt(var + LAYER_NORM_EPS) * gain + bias
+
+    def gelu(x):
+        return 0.5 * x * (1.0 + torch.tanh(SQRT_2_OVER_PI * (x + GELU_CUBIC * x ** 3)))
+
+    inv_freq = 1.0 / (rope_base ** (torch.arange(0, head_dim, 2).float() / head_dim))
 
     class Model(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            # 初始化和旧版一致：小随机数，W1 走 Xavier
-            self.E = torch.nn.Parameter(torch.empty(chars, embed).uniform_(-0.08, 0.08))
-            self.O = torch.nn.Parameter(torch.empty(chars, hidden).uniform_(-0.05, 0.05))
-            self.W1 = torch.nn.Parameter(
-                torch.empty(hidden, inp).uniform_(-1, 1) * (2.0 / inp) ** 0.5)
-            self.b1 = torch.nn.Parameter(torch.zeros(hidden))
+            self.E = torch.nn.Parameter(torch.empty(chars, dim).normal_(0, 0.02))
+            self.Wq = torch.nn.Parameter(torch.empty(dim, dim).normal_(0, 0.02))
+            self.Wk = torch.nn.Parameter(torch.empty(dim, dim).normal_(0, 0.02))
+            self.Wv = torch.nn.Parameter(torch.empty(dim, dim).normal_(0, 0.02))
+            self.Wo = torch.nn.Parameter(torch.empty(dim, dim).normal_(0, 0.02))
+            self.ln1_g = torch.nn.Parameter(torch.ones(dim))
+            self.ln1_b = torch.nn.Parameter(torch.zeros(dim))
+            self.Wf1 = torch.nn.Parameter(torch.empty(ffn, dim).normal_(0, 0.02))
+            self.Wf2 = torch.nn.Parameter(torch.empty(dim, ffn).normal_(0, 0.02))
+            self.ln2_g = torch.nn.Parameter(torch.ones(dim))
+            self.ln2_b = torch.nn.Parameter(torch.zeros(dim))
+            self.lnf_g = torch.nn.Parameter(torch.ones(dim))
+            self.lnf_b = torch.nn.Parameter(torch.zeros(dim))
 
-        def forward(self, idx, valid):
-            # 越界位置整块置零 —— 与 Java 的 context() 对齐
-            emb = self.E[idx] * valid[:, :, None]
-            x = emb.reshape(idx.shape[0], inp)
-            h = torch.tanh(x @ self.W1.t() + self.b1)
-            return h @ self.O.t()
+        def rope(self, x, cos, sin):
+            # x: [B, H, L, HD]；前后半配对旋转
+            half = head_dim // 2
+            x1 = x[..., :half]
+            x2 = x[..., half:]
+            return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+
+        def forward(self, idx, mask):
+            b, L = idx.shape
+            h = self.E[idx]
+            z = layernorm(h, self.ln1_g, self.ln1_b)
+            q = (z @ self.Wq.t()).view(b, L, heads, head_dim).transpose(1, 2)
+            k = (z @ self.Wk.t()).view(b, L, heads, head_dim).transpose(1, 2)
+            v = (z @ self.Wv.t()).view(b, L, heads, head_dim).transpose(1, 2)
+            cos = torch.cos(torch.outer(torch.arange(L, device=idx.device).float(),
+                                        inv_freq.to(idx.device)))[None, None]
+            sin = torch.sin(torch.outer(torch.arange(L, device=idx.device).float(),
+                                        inv_freq.to(idx.device)))[None, None]
+            q = self.rope(q, cos, sin)
+            k = self.rope(k, cos, sin)
+            att = (q @ k.transpose(-2, -1)) / (head_dim ** 0.5)
+            # mask 的形状已经是 [B, 1, L, L]，直接广播到 [B, H, L, L]；
+            # 多套一层 [:, None] 会变成五维，和 att 广播出 [B, B, H, L, L]
+            att = att.masked_fill(~mask, float('-inf'))
+            att = torch.softmax(att, dim=-1)
+            a = (att @ v).transpose(1, 2).contiguous().reshape(b, L, dim)
+            h = h + a @ self.Wo.t()
+            z = layernorm(h, self.ln2_g, self.ln2_b)
+            h = h + gelu(z @ self.Wf1.t()) @ self.Wf2.t()
+            h = layernorm(h, self.lnf_g, self.lnf_b)
+            return h @ self.E.t()
 
     model = Model().to(device)
     param_count = sum(p.numel() for p in model.parameters())
     print('  参数量 %d（%.3f M）' % (param_count, param_count / 1e6))
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0,
-                            betas=(0.9, 0.999), eps=1e-8)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01,
+                            betas=(0.9, 0.95), eps=1e-8)
 
     def lr_at(step):
         if step < args.warmup:
@@ -347,32 +466,45 @@ def main():
         cos = 0.5 * (1 + np.cos(np.pi * t))
         return args.lr * (args.min_lr_ratio + (1 - args.min_lr_ratio) * cos)
 
-    def make_batch(st, en, batch, rng_):
-        idx, valid, pos = batch_indices(st, en, window, batch, rng_, len(stream))
-        # idx / pos 是**流里的位置**，不是 token 下标 —— 先查流拿到 token 再送进
-        # 模型。直接把位置当 token 用会拿 400 多万去索引 7000 行的嵌入表。
-        tok = stream[idx]
-        target = stream[pos]
-        return (torch.from_numpy(tok).to(device),
-                torch.from_numpy(valid.astype(np.float32)).to(device),
-                torch.from_numpy(target).to(device))
+    def make_batch(sent_arr, len_arr, batch, rng_):
+        pick = rng_.integers(0, len(sent_arr), size=batch)
+        seqs = [encode_sample(stream, sent_start, sent_end, space_id,
+                              sent_arr[i], int(len_arr[i])) for i in pick]
+        L = max(len(s) for s in seqs)
+        idx = np.full((batch, L), pad_id, dtype=np.int64)
+        valid = np.zeros((batch, L), dtype=bool)
+        for b, s in enumerate(seqs):
+            idx[b, :len(s)] = s
+            valid[b, :len(s)] = True
+        # causal（下三角）与 padding 掩码相与
+        causal = np.tril(np.ones((L, L), dtype=bool))
+        mask = causal[None, None, :, :] & valid[:, None, None, :]
+        return (torch.from_numpy(idx).to(device),
+                torch.from_numpy(mask).to(device),
+                torch.from_numpy(valid).to(device))
+
+    def loss_of(idx, mask, valid):
+        logits = model(idx, mask)
+        lg = logits[:, :-1].reshape(-1, chars)
+        tg = idx[:, 1:].reshape(-1)
+        keep = valid[:, 1:].reshape(-1)
+        raw = torch.nn.functional.cross_entropy(lg, tg, reduction='none')
+        return (raw * keep).sum() / keep.sum().clamp(min=1)
 
     @torch.no_grad()
     def validate(rng_):
         model.eval()
         total = 0.0
         for _ in range(args.val_batches):
-            idx, valid, pos = make_batch(va_starts, va_ends, args.batch, rng_)
-            logits = model(idx, valid)
-            loss = torch.nn.functional.cross_entropy(logits, pos)
-            total += float(loss)
+            idx, mask, valid = make_batch(va_sent, va_len, args.batch, rng_)
+            total += float(loss_of(idx, mask, valid))
         model.train()
         return total / args.val_batches
 
     def snapshot():
         return {k: v.detach().clone() for k, v in model.state_dict().items()}
 
-    print('== 5/6 训练（全 softmax + warmup + 余弦衰减）==')
+    print('== 5/6 训练（warmup + 余弦衰减）==')
     tr_rng = np.random.default_rng(args.seed + 1)
     va_rng = np.random.default_rng(args.seed + 2)
     loss_sum = 0.0
@@ -385,22 +517,21 @@ def main():
     for step in range(1, args.steps + 1):
         for group in opt.param_groups:
             group['lr'] = lr_at(step - 1)
-        idx, valid, pos = make_batch(tr_starts, tr_ends, args.batch, tr_rng)
-        logits = model(idx, valid)
-        loss = torch.nn.functional.cross_entropy(logits, pos)
+        idx, mask, valid = make_batch(tr_sent, tr_len, args.batch, tr_rng)
+        loss = loss_of(idx, mask, valid)
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        # 梯度裁剪：warmup 期偶发的大梯度会把 E 里几行推飞，之后再也拉不回来
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
 
-        loss_sum += float(loss)
+        loss_sum += float(loss.detach())
         show += 1
 
         if step % args.report_every == 0 or step == args.steps:
             speed = step / max(1e-9, time.time() - started_train)
-            print('  第 %d/%d 步  训练损失 %.4f  学习率 %.2e  (%.0f 步/秒)'
-                  % (step, args.steps, loss_sum / show, lr_at(step - 1), speed))
+            print('  第 %d/%d 步  训练损失 %.4f  困惑度 %.1f  学习率 %.2e  (%.1f 步/秒)'
+                  % (step, args.steps, loss_sum / show,
+                     float(np.exp(loss_sum / show)), lr_at(step - 1), speed))
             loss_sum = 0.0
             show = 0
 
@@ -412,23 +543,26 @@ def main():
                 best_state = snapshot()
                 best_step = step
                 mark = '  ← 最佳'
-            print('    验证损失 %.4f%s' % (vloss, mark))
+            print('    验证损失 %.4f  困惑度 %.1f%s'
+                  % (vloss, float(np.exp(vloss)), mark))
 
     model.load_state_dict(best_state)
-    print('  用第 %d 步的检查点，验证损失 %.4f' % (best_step, best_val))
+    print('  用第 %d 步的检查点，验证损失 %.4f（困惑度 %.1f）'
+          % (best_step, best_val, float(np.exp(best_val))))
 
     print('== 6/6 导出 ==')
     params = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
-    size = write_model(OUT_PATH, params, tokens, cfg['WINDOW'])
+    size = write_model(args.out, params, tokens, cfg['MAX_SENTENCES'])
     print('  参数量：%d（%.3f M）' % (param_count, param_count / 1e6))
-    print('  %s  (%.1f MB)' % (OUT_PATH, size / 1048576.0))
+    print('  %s  (%.1f MB)' % (args.out, size / 1048576.0))
     print('  用时 %.0f 秒' % (time.time() - started))
 
 
 # ----------------------------------------------------------- 导出 ----
-def write_model(path, params, tokens, window):
+def write_model(path, params, tokens, max_sentences):
     """
-    格式必须和 Java 的 ModelSerializer 一致（大端 float32）。
+    格式必须和 Java 的 ModelSerializer 一致（大端 float32），布局见
+    MODEL-REFACTOR.md §3.2。
 
     先写到临时文件、成功了再改名覆盖。不然中途出错就会留下一个几十字节的
     半成品，输入法加载它直接报错 —— 那比没有模型还糟。
@@ -437,10 +571,10 @@ def write_model(path, params, tokens, window):
     tmp = path + '.tmp'
     with open(tmp, 'wb') as f:
         f.write(b'PYM1')
-        f.write(struct.pack('>H', 5))
+        f.write(struct.pack('>H', FORMAT_VERSION))
         f.write(struct.pack('>i', len(tokens) + 1))
-        f.write(struct.pack('>q', tokens_hash(tokens, window)))
-        for key in ('E', 'O', 'W1', 'b1'):
+        f.write(struct.pack('>q', tokens_hash(tokens, max_sentences)))
+        for key in WEIGHT_ORDER:
             f.write(np.asarray(params[key], dtype='>f4').tobytes())
     os.replace(tmp, path)
     return os.path.getsize(path)

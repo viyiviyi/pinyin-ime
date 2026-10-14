@@ -1,66 +1,175 @@
 package com.dsh.pinyin.engine;
 
-import java.util.Arrays;
 import java.util.Random;
 
 /**
- * 端侧可训练的语言模型（token 级）。
+ * 端侧语言模型：**按句滑动的 1 层注意力网**。
  *
- * 任务：给定前面 WINDOW 个 token，给当前位置**每一个可能 token** 打分。
+ * <p>给定前面若干 token，给下一个 token 打分。和上一版（固定 6 字窗口的前馈网）
+ * 的根本区别是看得见长上下文：窗口按句算，最多 3 句（语料中位 23 字一句，约
+ * 69 字），而不是固定 6 个字 —— 6 个字约等于两三个词，分不清「公司」和「公事」。
  *
- *     x     = concat( E[t-K+1], ..., E[t-1] )      1152 维（K = 6，按位置拼接）
- *     h     = tanh(W1 x + b1)                       448 维
- *     s(tok) = O[tok] · h
+ * <p>前向（pre-norm，1 层，嵌入与输出绑定共用一份权重）：
+ * <pre>
+ *   h     = E[t]
+ *   a     = Attention(Wq·LN1(h), Wk·LN1(h), Wv·LN1(h))      q/k 施加 RoPE
+ *   h     = h + Wo·a
+ *   h     = h + Wf2 · gelu(Wf1 · LN2(h))
+ *   out   = LNF(h)
+ *   s(tok) = E[tok] · out                                   嵌入与输出共用一份权重
+ * </pre>
  *
- * 这就是"读成一个句子"的能力：`因为` 后面该接什么、`今天` 后面是 `天气` 还是
- * `气天`，全在这个 h 里。上一版的输入是"上一个词的字嵌入均值"，均值对字序
- * 不敏感，「天气」和「气天」拿到同样的分数 —— 那是它做不到长句的根本原因。
+ * <h2>为什么 K/V 能按 token 各自存一份</h2>
  *
- * 它**不产生候选**，也不决定"能打哪些字"。候选是解码器算的：拼音串切成音节
- * 位置，每个位置给出候选字集合，模型只在这个集合里挑。所以这个类不需要知道
- * 拼音的存在，它只管"读起来像不像话"。
+ * 只有一层。每个位置的 K 和 V 只由**它自己的嵌入**算出，和前面的 token 无关
+ * （Q/K/V 都取自 LN1(E[t])，而 E[t] 与上文无关）。所以上文可以表示成一条链，
+ * 每个节点揣着自己的 K/V：
  *
- * 训练用采样 softmax：只对正样本和少量负样本做归一化。输出层有 7000 行，
- * 而真正需要区分开的，只有同时摆在候选栏上的那几个字。
+ * <ul>
+ *   <li>往末尾接一个 token：只算那一个节点的 K/V，前面的一个都不动；</li>
+ *   <li>丢掉最旧的一句：把那几个节点不再算进 attention 就行，后面的一句
+ *       一个字都不用重算。</li>
+ * </ul>
  *
- * 在线学习拿到的监督信号和上一版一样干净：用户选中的那个词是正样本，同时
- * 摆在候选栏上却没被选中的那些是负样本；如果这次是一次纠错，被否掉的那个词
- * 还要额外压一次。
+ * <p>两层以上就不成立了 —— 第二层的 K/V 依赖第一层已经混了上文的输出，删掉
+ * 前面就必须把后面整段重算。这正是这个模型只做一层的原因。
+ *
+ * <h2>位置用 RoPE</h2>
+ *
+ * RoPE 编码的是相对距离，丢掉最旧那句之后，剩下几句之间的位置关系一点不变。
+ * 绝对位置编码在这里会出问题：同样的两个词会因为"前面少了一句"而拿到不同的
+ * 相对位置。
+ *
+ * <p>它**不产生候选**，只在解码器给出的候选集合里做排序，和上一版分工一样。
  */
 public final class NeuralRanker {
 
-    /** 一次前向的结果。可以拿它给任意多个 token 打分。 */
+    /**
+     * 一段上文的累积状态。
+     *
+     * <p>它是一条链：每个节点代表一个 token，存着它自己的 K/V；{@link #parent}
+     * 指向上一个 token 的节点。相同的一串上文永远得到同一个末端节点 —— 节点
+     * 按 (父节点, token) 复用，所以 beam 里几十条路径共享前缀时，前缀只算一次。
+     *
+     * <p>{@link #hidden} 是**这个位置作为预测点**的整层输出，只在真的要用它打分
+     * 时才算（见 {@link NeuralRanker#score}）。链中间那些节点通常永远不需要它。
+     */
     public static final class Context {
-        /** 生成这个状态用的历史 token（可能比窗口长，前向只用最后 WINDOW 个）。 */
-        final int[] history;
-        /** 隐层输入：前 WINDOW 个 token 的嵌入拼接，历史不足时前面补零。 */
-        final float[] input;
-        /** 隐层激活值。 */
-        final float[] hidden;
 
-        Context(int[] history) {
-            this.history = history;
-            this.input = new float[ModelConfig.INPUT];
-            this.hidden = new float[ModelConfig.HIDDEN];
+        /** 上一个 token 的上下文；链的开头是 null。 */
+        final Context parent;
+
+        /** 这个位置上的 token（已经收敛到合法范围）。 */
+        final int token;
+
+        /** 从链开头数起的位置，第一个 token 是 0。RoPE 拿它当位置。 */
+        final int position;
+
+        /**
+         * 这一位的 K，各头拼在一起，DIM 维。**惰性**：往回接一个 token 的时候不算，
+         * 只有这条路径真的要打分时才算（见 {@link NeuralRanker#ensureKeyValue}）。
+         *
+         * <p>这一点直接决定解码的速度。beam 在每个位置上会造出成千上万条路径，
+         * 而一个位置只留得下 {@code BEAM} 条 —— 绝大多数路径连一次打分都轮不上。
+         * 给它们算 K/V 就是白算，而一次 K/V 是两个 208×208 的矩阵乘。
+         */
+        private float[] key;
+
+        /** 这一位的 V，同上。 */
+        private float[] value;
+
+        /** 这一位作为预测点的整层输出，惰性计算。 */
+        private float[] hidden;
+
+        /** 已经派生出去的子节点，按 token 索引。**只是缓存**，随时可以丢掉。 */
+        private int[] childTokens = new int[0];
+        private Context[] childNodes = new Context[0];
+        private int childCount;
+
+        private Context(Context parent, int token, int position) {
+            this.parent = parent;
+            this.token = token;
+            this.position = position;
+        }
+
+        /** 链上一共有几个 token（含自己）。 */
+        public int length() {
+            return position + 1;
+        }
+
+        private Context child(int token) {
+            for (int i = 0; i < childCount; i++) {
+                if (childTokens[i] == token) {
+                    return childNodes[i];
+                }
+            }
+            return null;
+        }
+
+        private void addChild(Context ctx) {
+            if (childCount == childTokens.length) {
+                int capacity = childCount == 0 ? 4 : childCount * 2;
+                int[] tokens = new int[capacity];
+                Context[] nodes = new Context[capacity];
+                System.arraycopy(childTokens, 0, tokens, 0, childCount);
+                System.arraycopy(childNodes, 0, nodes, 0, childCount);
+                childTokens = tokens;
+                childNodes = nodes;
+            }
+            childTokens[childCount] = ctx.token;
+            childNodes[childCount] = ctx;
+            childCount += 1;
+        }
+
+        /** 只留下这一个子节点，别的都丢掉。 */
+        void retainOnly(Context child) {
+            childTokens = new int[] {child.token};
+            childNodes = new Context[] {child};
+            childCount = 1;
+        }
+
+        /** 把所有派生出去的子节点丢掉。 */
+        void clearChildren() {
+            childTokens = new int[0];
+            childNodes = new Context[0];
+            childCount = 0;
         }
     }
 
     private final int tokenCount;
     private final int unknown;
 
-    private final float[] embed;    // CHARS × EMBED   token 输入嵌入
-    private final float[] outVec;   // CHARS × HIDDEN  token 输出向量
-    private final float[] w1;       // HIDDEN × INPUT
-    private final float[] b1;       // HIDDEN
+    private final float[] embed;    // CHARS × DIM
+    private final float[] wq;       // DIM × DIM
+    private final float[] wk;       // DIM × DIM
+    private final float[] wv;       // DIM × DIM
+    private final float[] wo;       // DIM × DIM
+    private final float[] ln1g;     // DIM
+    private final float[] ln1b;     // DIM
+    private final float[] wf1;      // FFN × DIM
+    private final float[] wf2;      // DIM × FFN
+    private final float[] ln2g;     // DIM
+    private final float[] ln2b;     // DIM
+    private final float[] lnfg;     // DIM
+    private final float[] lnfb;     // DIM
 
-    // 训练用的临时缓冲，避免每次更新都分配数组
-    private final float[] gradHidden = new float[ModelConfig.HIDDEN];
-    private final float[] gradZ = new float[ModelConfig.HIDDEN];
-    private final float[] gradInput = new float[ModelConfig.INPUT];
-    private float[] sampleScores = new float[16];
-    private float[] sampleTargets = new float[16];
+    /** RoPE 每个频率对的 1/base^(2i/d)，构造时算一次。 */
+    private final double[] ropeFreq;
 
-    /** 用当前形状随机初始化。 */
+    // 前向用的临时缓冲。只在主线程上跑，一次前向内部不会重入。
+    private float[] bufZ = new float[ModelConfig.DIM];
+    private float[] bufQ = new float[ModelConfig.DIM];
+    private float[] bufOut = new float[ModelConfig.DIM];
+    private float[] bufTmp = new float[ModelConfig.DIM];
+    private float[] bufFfn = new float[ModelConfig.FFN];
+    private float[] bufAttn = new float[16];
+    private Context[] bufNodes = new Context[16];
+
+    // 最近一次 chain() 铺出来的链。相同前缀直接复用，不重算。
+    private int[] chainTokens = new int[0];
+    private Context[] chainNodes = new Context[0];
+
+    /** 用当前形状随机初始化。模型文件读不出来时用它兜底。 */
     public NeuralRanker() {
         this(ModelConfig.CHARS, 20240101L);
     }
@@ -72,12 +181,57 @@ public final class NeuralRanker {
         this.tokenCount = tokenCount;
         this.unknown = tokenCount - 1;
         Random rnd = new Random(seed);
-        this.embed = randomArray(tokenCount * ModelConfig.EMBED, 0.08f, rnd);
-        this.outVec = randomArray(tokenCount * ModelConfig.HIDDEN, 0.05f, rnd);
-        // Xavier 初始化：输入维度越大，初始权重越小，否则激活值会饱和
-        this.w1 = randomArray(ModelConfig.HIDDEN * ModelConfig.INPUT,
-                (float) Math.sqrt(2.0 / ModelConfig.INPUT), rnd);
-        this.b1 = new float[ModelConfig.HIDDEN];
+        this.embed = randomArray(tokenCount * ModelConfig.DIM, 0.02f, rnd);
+        this.wq = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
+        this.wk = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
+        this.wv = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
+        this.wo = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
+        this.ln1g = ones(ModelConfig.DIM);
+        this.ln1b = new float[ModelConfig.DIM];
+        this.wf1 = randomArray(ModelConfig.FFN * ModelConfig.DIM, 0.02f, rnd);
+        this.wf2 = randomArray(ModelConfig.DIM * ModelConfig.FFN, 0.02f, rnd);
+        this.ln2g = ones(ModelConfig.DIM);
+        this.ln2b = new float[ModelConfig.DIM];
+        this.lnfg = ones(ModelConfig.DIM);
+        this.lnfb = new float[ModelConfig.DIM];
+        this.ropeFreq = ropeFrequencies();
+    }
+
+    /** 从文件读出来的权重用这个构造：数组由 ModelSerializer 填。 */
+    NeuralRanker(int tokenCount, float[] embed, float[] wq, float[] wk, float[] wv, float[] wo,
+                 float[] ln1g, float[] ln1b, float[] wf1, float[] wf2,
+                 float[] ln2g, float[] ln2b, float[] lnfg, float[] lnfb) {
+        this.tokenCount = tokenCount;
+        this.unknown = tokenCount - 1;
+        this.embed = embed;
+        this.wq = wq;
+        this.wk = wk;
+        this.wv = wv;
+        this.wo = wo;
+        this.ln1g = ln1g;
+        this.ln1b = ln1b;
+        this.wf1 = wf1;
+        this.wf2 = wf2;
+        this.ln2g = ln2g;
+        this.ln2b = ln2b;
+        this.lnfg = lnfg;
+        this.lnfb = lnfb;
+        this.ropeFreq = ropeFrequencies();
+    }
+
+    private static double[] ropeFrequencies() {
+        int half = ModelConfig.HEAD_DIM / 2;
+        double[] out = new double[half];
+        for (int i = 0; i < half; i++) {
+            out[i] = 1.0 / Math.pow(ModelConfig.ROPE_BASE, (2.0 * i) / ModelConfig.HEAD_DIM);
+        }
+        return out;
+    }
+
+    private static float[] ones(int n) {
+        float[] out = new float[n];
+        java.util.Arrays.fill(out, 1f);
+        return out;
     }
 
     private static float[] randomArray(int n, float scale, Random rnd) {
@@ -98,98 +252,132 @@ public final class NeuralRanker {
         return (t < 0 || t >= tokenCount) ? unknown : t;
     }
 
+    // ------------------------------------------------------- 上文的链 ----
+
+    /**
+     * 在某个上文的末尾接一个 token，返回新的末端节点。
+     *
+     * <p>同一个 (上文, token) 只会算一次 K/V —— 节点按 token 缓存在父节点里，
+     * 所以 beam 里共享前缀的那些路径不会把前缀重算几十遍。
+     *
+     * @param base  上文；null 表示"这是一个句子的开头"
+     * @param token 要接上去的 token
+     */
+    public Context extend(Context base, int token) {
+        int t = valid(token);
+        if (base != null) {
+            Context cached = base.child(t);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        Context ctx = new Context(base, t, base == null ? 0 : base.position + 1);
+        if (base != null) {
+            base.addChild(ctx);
+        }
+        return ctx;
+    }
+
+    /**
+     * 把一串 token 铺成一条链，返回末端节点。
+     *
+     * <p>和上一次调用共享的前缀会原样复用，所以"上一句打完又打一个字"这种最常见的
+     * 情形只多算一个节点的 K/V，不是把整段上文重算一遍。
+     */
+    public Context chain(int[] tokens) {
+        int n = tokens == null ? 0 : tokens.length;
+        int limit = Math.min(n, chainTokens.length);
+        int common = 0;
+        while (common < limit && chainTokens[common] == tokens[common]) {
+            common += 1;
+        }
+        // 把上一轮派生出去、这一轮用不到的分支剪掉。它们只是缓存，丢了照样能算
+        // 出一样的结果；不剪的话每跑一次解码就在链上挂一批、内存慢慢涨。
+        for (int i = common; i < chainNodes.length; i++) {
+            chainNodes[i].clearChildren();
+        }
+        for (int i = 1; i < common; i++) {
+            chainNodes[i - 1].retainOnly(chainNodes[i]);
+        }
+
+        Context[] nodes = new Context[n];
+        System.arraycopy(chainNodes, 0, nodes, 0, common);
+        Context node = common == 0 ? null : chainNodes[common - 1];
+        for (int i = common; i < n; i++) {
+            node = extend(node, tokens[i]);
+            nodes[i] = node;
+        }
+        chainTokens = n == 0 ? new int[0] : tokens.clone();
+        chainNodes = nodes;
+        return node;
+    }
+
+    /** {@link #chain} 的旧名字，调用方还按"给我一段历史"在用它。 */
+    public Context context(int[] history) {
+        return chain(history);
+    }
+
+    /**
+     * 算一个节点的 K 与 V，算过就留着。
+     *
+     * <p>只有它自己的嵌入参与，和上文无关 —— 这正是"K/V 能按 token 各自存一份"的
+     * 依据，也是这个模型只做一层的原因。
+     */
+    private void ensureKeyValue(Context ctx) {
+        if (ctx.key != null) {
+            return;
+        }
+        float[] z = scratch(bufZ, ModelConfig.DIM);
+        bufZ = z;
+        float[] embedding = new float[ModelConfig.DIM];
+        System.arraycopy(embed, ctx.token * ModelConfig.DIM, embedding, 0, ModelConfig.DIM);
+        layernorm(embedding, ln1g, ln1b, z);
+
+        float[] k = new float[ModelConfig.DIM];
+        matvec(wk, z, k);
+        applyRope(k, ctx.position);
+        float[] v = new float[ModelConfig.DIM];
+        matvec(wv, z, v);
+        ctx.key = k;
+        ctx.value = v;
+    }
+
     // ------------------------------------------------------------ 前向 ----
 
     /**
-     * 算出"读过这段历史之后"的状态。
+     * 诊断用：算一次"预测点输出"被调了多少次、总共花多久。
      *
-     * @param history 前面出现过的 token 序列；为空表示这是句子开头，
-     *                此时输入整段为零向量，模型只剩偏置 b1 —— 也就是
-     *                "一个句子最可能以什么字开头"这个先验。
-     */
-    /**
-     * 诊断用：context() 被调了多少次、总共花多久。
-     *
-     * 调用次数本身就是指标 —— 解码器会给同一段历史复用一份结果（见
-     * {@code SentenceDecoder.run} 里的 contextCache），所以"被调了几次"和
-     * "路径看了几条"之间的差就是缓存挡住的工作量。
+     * <p>次数本身就是指标 —— 一次解码里同一段上文只算一次（节点复用），所以
+     * "调了几次"和"路径看了几条"之间的差就是复用挡掉的工作量。
      */
     public static boolean debugTiming;
     public static long debugContextCalls;
     public static long debugContextNanos;
 
-    public Context context(int[] history) {
-        long started = debugTiming ? System.nanoTime() : 0L;
-        Context ctx = computeContext(history);
-        if (debugTiming) {
-            debugContextCalls++;
-            debugContextNanos += System.nanoTime() - started;
-        }
-        return ctx;
-    }
-
-    private Context computeContext(int[] history) {
-        Context ctx = new Context(history);
-        int n = history == null ? 0 : history.length;
-        int take = Math.min(n, ModelConfig.WINDOW);
-        int start = n - take;
-        // 历史不足一个窗口时，靠前的槽位留零：位置是有意义的，
-        // 「刚才才说过」和「很久以前说过」不该被折成同一个输入。
-        int slot0 = ModelConfig.WINDOW - take;
-        for (int j = 0; j < take; j++) {
-            int t = valid(history[start + j]);
-            System.arraycopy(embed, t * ModelConfig.EMBED,
-                    ctx.input, (slot0 + j) * ModelConfig.EMBED, ModelConfig.EMBED);
-        }
-
-        float[] x = ctx.input;
-        float[] h = ctx.hidden;
-        // 内层做 4 路部分和再相加。
-        //
-        // 这一层是整个输入法最热的一段代码：一次八音节输入要算一百多次隐层，
-        // 每次是 448×1152 ≈ 52 万次乘加（实测 0.43ms，占解码的六成）。原来的写法
-        // 每一步都往同一个 sum 上加，后一次加法必须等前一次算完，流水线只能干等；
-        // 拆成四个互不依赖的部分和之后这几条链可以并行推进，尾数误差的变化在
-        // 1e-6 量级，不会影响候选顺序。INPUT 是 4 的倍数，收尾那一段只是保险。
-        for (int i = 0; i < ModelConfig.HIDDEN; i++) {
-            int base = i * ModelConfig.INPUT;
-            float s0 = 0f;
-            float s1 = 0f;
-            float s2 = 0f;
-            float s3 = 0f;
-            int j = 0;
-            for (; j + 4 <= ModelConfig.INPUT; j += 4) {
-                s0 += w1[base + j] * x[j];
-                s1 += w1[base + j + 1] * x[j + 1];
-                s2 += w1[base + j + 2] * x[j + 2];
-                s3 += w1[base + j + 3] * x[j + 3];
-            }
-            for (; j < ModelConfig.INPUT; j++) {
-                s0 += w1[base + j] * x[j];
-            }
-            h[i] = (float) Math.tanh(b1[i] + ((s0 + s1) + (s2 + s3)));
-        }
-        return ctx;
-    }
-
-    /** 给一个 token 打分：输出向量与隐层的点积。 */
+    /** 给一个 token 打分：它的嵌入与这个上文的输出向量做点积（权重绑定）。 */
     public float score(Context ctx, int token) {
-        int base = valid(token) * ModelConfig.HIDDEN;
+        if (ctx == null) {
+            // 完全没有上文，连一个 token 都没有。模型没有可看的东西，返回 0
+            // 让它"不表态" —— 调用方会把这一批 logits 做 log-softmax，全 0
+            // 归一化之后每个候选拿到同样的加成，于是排序完全交给词频。
+            return 0f;
+        }
+        ensureOutput(ctx);
         float[] h = ctx.hidden;
-        // 同样是 4 路部分和（打分一次要跑几百上千个 token，见上面的说明）
+        int base = valid(token) * ModelConfig.DIM;
         float s0 = 0f;
         float s1 = 0f;
         float s2 = 0f;
         float s3 = 0f;
         int i = 0;
-        for (; i + 4 <= ModelConfig.HIDDEN; i += 4) {
-            s0 += outVec[base + i] * h[i];
-            s1 += outVec[base + i + 1] * h[i + 1];
-            s2 += outVec[base + i + 2] * h[i + 2];
-            s3 += outVec[base + i + 3] * h[i + 3];
+        for (; i + 4 <= ModelConfig.DIM; i += 4) {
+            s0 += embed[base + i] * h[i];
+            s1 += embed[base + i + 1] * h[i + 1];
+            s2 += embed[base + i + 2] * h[i + 2];
+            s3 += embed[base + i + 3] * h[i + 3];
         }
-        for (; i < ModelConfig.HIDDEN; i++) {
-            s0 += outVec[base + i] * h[i];
+        for (; i < ModelConfig.DIM; i++) {
+            s0 += embed[base + i] * h[i];
         }
         return (s0 + s1) + (s2 + s3);
     }
@@ -201,137 +389,229 @@ public final class NeuralRanker {
         }
     }
 
-    // ------------------------------------------------------------ 训练 ----
-
-    /**
-     * 采样 softmax 的一步梯度下降：把 positive 抬起来，把 negatives 压下去。
-     *
-     * 单步只管**一个位置**的预测。一个词有几个字，调用方就对每个字调一次，
-     * 每次的上下文是"这个词前面已经出现的那几个字"。
-     *
-     * @param positive  用户真正选中的那个 token
-     * @param negatives 同时被摆出来、但没被选中的那些 token
-     * @param lr        学习率
-     */
-    public void learn(Context ctx, int positive, int[] negatives, float lr) {
-        if (lr <= 0f) {
+    /** 一个上下文末端作为预测点的整层输出。算过就留着，同一条链只算一次。 */
+    private void ensureOutput(Context ctx) {
+        if (ctx.hidden != null) {
             return;
         }
-        int pos = valid(positive);
-        int negCount = negatives == null ? 0 : negatives.length;
-        int total = negCount + 1;
-        if (sampleScores.length < total) {
-            sampleScores = new float[total];
-            sampleTargets = new float[total];
+        long started = debugTiming ? System.nanoTime() : 0L;
+        computeOutput(ctx);
+        if (debugTiming) {
+            debugContextCalls++;
+            debugContextNanos += System.nanoTime() - started;
         }
-        int[] sampleTokens = new int[total];
-        float[] scores = sampleScores;
-        float[] grads = sampleTargets;
+    }
 
-        sampleTokens[0] = pos;
-        scores[0] = score(ctx, pos);
-        float max = scores[0];
-        int used = 1;
-        for (int i = 0; i < negCount; i++) {
-            int t = valid(negatives[i]);
-            // 同一个 token 既当正样本又当负样本时直接跳过，否则梯度会自相抵消
-            if (t == pos) {
-                continue;
-            }
-            boolean dup = false;
-            for (int j = 0; j < used; j++) {
-                if (sampleTokens[j] == t) {
-                    dup = true;
-                    break;
+    private void computeOutput(Context ctx) {
+        int dim = ModelConfig.DIM;
+
+        // h = E[t]
+        float[] h = new float[dim];
+        System.arraycopy(embed, ctx.token * dim, h, 0, dim);
+
+        // q = RoPE(Wq · LN1(h))
+        float[] z = scratch(bufZ, dim);
+        bufZ = z;
+        layernorm(h, ln1g, ln1b, z);
+        float[] q = scratch(bufQ, dim);
+        bufQ = q;
+        matvec(wq, z, q);
+        applyRope(q, ctx.position);
+
+        // 沿链把每一位的 K/V 收进来，从最旧的开始。位置用的是节点自己的
+        // absolute position，所以 RoPE 解出来的相对距离和训练时一致。
+        int n = ctx.length();
+        Context[] nodes = nodesBuffer(n);
+        Context cursor = ctx;
+        for (int i = n - 1; i >= 0; i--) {
+            nodes[i] = cursor;
+            cursor = cursor.parent;
+        }
+        // K/V 到这一步才算。往回接 token 的时候不算，只有这条路径真的要打分时才算 ——
+        // beam 每个位置造出成千上万条路径，绝大多数连一次打分都轮不上，给它们算
+        // K/V 等于白算，而一次 K/V 是两个 208×208 的矩阵乘。
+        for (int i = 0; i < n; i++) {
+            ensureKeyValue(nodes[i]);
+        }
+
+        float[] out = scratch(bufOut, dim);
+        bufOut = out;
+        java.util.Arrays.fill(out, 0f);
+        float[] attn = attnBuffer(n);
+        float scale = (float) (1.0 / Math.sqrt(ModelConfig.HEAD_DIM));
+        for (int head = 0; head < ModelConfig.HEADS; head++) {
+            int base = head * ModelConfig.HEAD_DIM;
+            float max = Float.NEGATIVE_INFINITY;
+            for (int i = 0; i < n; i++) {
+                float s = dotRange(q, nodes[i].key, base, ModelConfig.HEAD_DIM) * scale;
+                attn[i] = s;
+                if (s > max) {
+                    max = s;
                 }
             }
-            if (dup) {
+            float sum = 0f;
+            for (int i = 0; i < n; i++) {
+                float e = (float) Math.exp(attn[i] - max);
+                attn[i] = e;
+                sum += e;
+            }
+            if (sum <= 0f) {
                 continue;
             }
-            sampleTokens[used] = t;
-            scores[used] = score(ctx, t);
-            if (scores[used] > max) {
-                max = scores[used];
-            }
-            used++;
-        }
-        total = used;
-
-        float sum = 0f;
-        for (int i = 0; i < total; i++) {
-            float e = (float) Math.exp(scores[i] - max);
-            scores[i] = e;
-            sum += e;
-        }
-        if (sum <= 0f) {
-            return;
-        }
-        for (int i = 0; i < total; i++) {
-            grads[i] = scores[i] / sum;
-        }
-        grads[0] -= 1f;   // 正样本：d(-log p)/ds = p - 1
-
-        float[] h = ctx.hidden;
-
-        // 隐层梯度：s(t) 对 h 的导数就是那个 token 的输出向量
-        Arrays.fill(gradHidden, 0f);
-        for (int i = 0; i < total; i++) {
-            float g = grads[i];
-            if (g == 0f) {
-                continue;
-            }
-            int base = sampleTokens[i] * ModelConfig.HIDDEN;
-            for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-                gradHidden[k] += g * outVec[base + k];
+            float inv = 1f / sum;
+            for (int i = 0; i < n; i++) {
+                float w = attn[i] * inv;
+                if (w == 0f) {
+                    continue;
+                }
+                float[] v = nodes[i].value;
+                for (int d = 0; d < ModelConfig.HEAD_DIM; d++) {
+                    out[base + d] += w * v[base + d];
+                }
             }
         }
 
-        // 输出向量：dL/dO[t] = (dL/ds) * h
-        for (int i = 0; i < total; i++) {
-            float step = lr * grads[i];
-            if (step == 0f) {
-                continue;
-            }
-            int base = sampleTokens[i] * ModelConfig.HIDDEN;
-            for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-                outVec[base + k] -= step * h[k];
-            }
+        // h = h + Wo·out
+        float[] tmp = scratch(bufTmp, dim);
+        bufTmp = tmp;
+        matvec(wo, out, tmp);
+        for (int i = 0; i < dim; i++) {
+            h[i] += tmp[i];
         }
 
-        for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-            gradZ[k] = gradHidden[k] * (1f - h[k] * h[k]);   // tanh 的导数
+        // h = h + Wf2 · gelu(Wf1 · LN2(h))
+        layernorm(h, ln2g, ln2b, z);
+        float[] ffn = scratch(bufFfn, ModelConfig.FFN);
+        bufFfn = ffn;
+        matvec(wf1, z, ffn);
+        for (int i = 0; i < ModelConfig.FFN; i++) {
+            ffn[i] = gelu(ffn[i]);
+        }
+        matvec(wf2, ffn, tmp);
+        for (int i = 0; i < dim; i++) {
+            h[i] += tmp[i];
         }
 
-        // 输入梯度要用更新前的 w1 来算
-        float[] x = ctx.input;
-        for (int j = 0; j < ModelConfig.INPUT; j++) {
-            float acc = 0f;
-            for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-                acc += w1[k * ModelConfig.INPUT + j] * gradZ[k];
-            }
-            gradInput[j] = acc;
-        }
-        int[] history = ctx.history;
-        int n = history == null ? 0 : history.length;
-        int take = Math.min(n, ModelConfig.WINDOW);
-        int start = n - take;
-        int slot0 = ModelConfig.WINDOW - take;
-        for (int j = 0; j < take; j++) {
-            int t = valid(history[start + j]);
-            int base = t * ModelConfig.EMBED;
-            int offset = (slot0 + j) * ModelConfig.EMBED;
-            for (int e = 0; e < ModelConfig.EMBED; e++) {
-                embed[base + e] -= lr * gradInput[offset + e];
-            }
-        }
+        // out = LNF(h)
+        float[] result = new float[dim];
+        layernorm(h, lnfg, lnfb, result);
+        ctx.hidden = result;
+    }
 
-        for (int k = 0; k < ModelConfig.HIDDEN; k++) {
-            float step = lr * gradZ[k];
-            int base = k * ModelConfig.INPUT;
-            for (int j = 0; j < ModelConfig.INPUT; j++) {
-                w1[base + j] -= step * x[j];
+    private Context[] nodesBuffer(int n) {
+        if (bufNodes.length < n) {
+            bufNodes = new Context[n];
+        }
+        return bufNodes;
+    }
+
+    private float[] attnBuffer(int n) {
+        if (bufAttn.length < n) {
+            bufAttn = new float[n];
+        }
+        return bufAttn;
+    }
+
+    private static float[] scratch(float[] buffer, int n) {
+        return buffer.length >= n ? buffer : new float[n];
+    }
+
+    // -------------------------------------------------------- 基本算子 ----
+
+    private static float dotRange(float[] a, float[] b, int from, int count) {
+        float s0 = 0f;
+        float s1 = 0f;
+        float s2 = 0f;
+        float s3 = 0f;
+        int i = from;
+        int end = from + count;
+        for (; i + 4 <= end; i += 4) {
+            s0 += a[i] * b[i];
+            s1 += a[i + 1] * b[i + 1];
+            s2 += a[i + 2] * b[i + 2];
+            s3 += a[i + 3] * b[i + 3];
+        }
+        for (; i < end; i++) {
+            s0 += a[i] * b[i];
+        }
+        return (s0 + s1) + (s2 + s3);
+    }
+
+    /**
+     * 矩阵乘向量：out = W · x，W 是 out.length 行、x.length 列。
+     *
+     * <p>内层拆成 4 路互不依赖的部分和再相加。这是整个输入法最热的一段代码：
+     * 每一步都往同一个 sum 上加的话，后一次加法必须等前一次算完，流水线只能
+     * 干等。尾数误差在 1e-6 量级，不会影响候选顺序。
+     */
+    private static void matvec(float[] w, float[] x, float[] out) {
+        int rows = out.length;
+        int cols = x.length;
+        for (int r = 0; r < rows; r++) {
+            int base = r * cols;
+            float s0 = 0f;
+            float s1 = 0f;
+            float s2 = 0f;
+            float s3 = 0f;
+            int c = 0;
+            for (; c + 4 <= cols; c += 4) {
+                s0 += w[base + c] * x[c];
+                s1 += w[base + c + 1] * x[c + 1];
+                s2 += w[base + c + 2] * x[c + 2];
+                s3 += w[base + c + 3] * x[c + 3];
             }
-            b1[k] -= step;
+            for (; c < cols; c++) {
+                s0 += w[base + c] * x[c];
+            }
+            out[r] = (s0 + s1) + (s2 + s3);
+        }
+    }
+
+    /** 层归一化，和训练侧的 layernorm 逐项对应（eps 必须是同一个数）。 */
+    private static void layernorm(float[] x, float[] gain, float[] bias, float[] out) {
+        int n = x.length;
+        float mean = 0f;
+        for (int i = 0; i < n; i++) {
+            mean += x[i];
+        }
+        mean /= n;
+        float var = 0f;
+        for (int i = 0; i < n; i++) {
+            float d = x[i] - mean;
+            var += d * d;
+        }
+        var /= n;
+        float inv = (float) (1.0 / Math.sqrt(var + ModelConfig.LAYER_NORM_EPS));
+        for (int i = 0; i < n; i++) {
+            out[i] = (x[i] - mean) * inv * gain[i] + bias[i];
+        }
+    }
+
+    /** gelu 的 tanh 近似。精确版要 erf，两边容易写得不一样。常数在 ModelConfig 里。 */
+    private static float gelu(float x) {
+        float inner = ModelConfig.SQRT_2_OVER_PI
+                * (x + ModelConfig.GELU_CUBIC * x * x * x);
+        return 0.5f * x * (1f + (float) Math.tanh(inner));
+    }
+
+    /**
+     * 旋转位置编码，只用相对距离。
+     *
+     * <p>每头的前后两半配对旋转，和预训练脚本的 {@code rope()} 一模一样。
+     */
+    private void applyRope(float[] vec, int position) {
+        int half = ModelConfig.HEAD_DIM / 2;
+        for (int head = 0; head < ModelConfig.HEADS; head++) {
+            int base = head * ModelConfig.HEAD_DIM;
+            for (int i = 0; i < half; i++) {
+                double theta = position * ropeFreq[i];
+                float c = (float) Math.cos(theta);
+                float s = (float) Math.sin(theta);
+                float x1 = vec[base + i];
+                float x2 = vec[base + half + i];
+                vec[base + i] = x1 * c - x2 * s;
+                vec[base + half + i] = x1 * s + x2 * c;
+            }
         }
     }
 
@@ -341,32 +621,62 @@ public final class NeuralRanker {
         return embed;
     }
 
-    float[] outputVectors() {
-        return outVec;
+    float[] queryWeights() {
+        return wq;
     }
 
-    float[] hiddenWeights() {
-        return w1;
+    float[] keyWeights() {
+        return wk;
     }
 
-    float[] hiddenBias() {
-        return b1;
+    float[] valueWeights() {
+        return wv;
+    }
+
+    float[] attnOutputWeights() {
+        return wo;
+    }
+
+    float[] attnNormGain() {
+        return ln1g;
+    }
+
+    float[] attnNormBias() {
+        return ln1b;
+    }
+
+    float[] ffnFirstWeights() {
+        return wf1;
+    }
+
+    float[] ffnSecondWeights() {
+        return wf2;
+    }
+
+    float[] ffnNormGain() {
+        return ln2g;
+    }
+
+    float[] ffnNormBias() {
+        return ln2b;
+    }
+
+    float[] finalNormGain() {
+        return lnfg;
+    }
+
+    float[] finalNormBias() {
+        return lnfb;
     }
 
     /** 全部参数的绝对值之和，用于做健全性检查。 */
     public double weightMagnitude() {
         double sum = 0;
-        for (float v : embed) {
-            sum += Math.abs(v);
-        }
-        for (float v : outVec) {
-            sum += Math.abs(v);
-        }
-        for (float v : w1) {
-            sum += Math.abs(v);
-        }
-        for (float v : b1) {
-            sum += Math.abs(v);
+        for (float[] block : new float[][] {
+                embed, wq, wk, wv, wo, ln1g, ln1b, wf1, wf2, ln2g, ln2b, lnfg, lnfb}) {
+            for (float v : block) {
+                sum += Math.abs(v);
+            }
         }
         return sum;
     }

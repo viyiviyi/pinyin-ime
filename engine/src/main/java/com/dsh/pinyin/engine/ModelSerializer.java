@@ -19,14 +19,14 @@ import java.security.NoSuchAlgorithmException;
  *
  * 权重按 float32 原样存，**不做量化**。
  *
- * 早先是 int8 量化着存的。但那个体积是用不着的 —— 参数量的意义在于"手机上前向
- * 和反向够快"，跟磁盘占用没关系：加载之后不管存的是什么，内存里都是 float32。
- * 省下的那点磁盘，换来的是一个很难发现的 bug：量化每行 127 级，一行的动态范围
- * 越大、一个量化格就越粗，而在线学习每次挪动的幅度并不随行缩放。实测超高频字
- * （比如「一」）那一行，一次梯度下降只挪了 0.27 个量化格 —— 训练照常跑，存盘
- * 一四舍五入全抹掉，模型看起来在学，其实什么也没留下。改成 float32 之后这个洞
- * 彻底没有了。代价是 5M 个参数就是 19 MB，这是划算的：在线学习是这版输入法的
- * 核心功能之一，让它静默失效不能接受。
+ * 早先是 int8 量化着存的。这个版本改成 float32 之后就没再动过 —— 参数量的意义
+ * 在于"手机上前向够快"，跟磁盘占用没关系：加载之后不管存的是什么，内存里都是
+ * float32。而量化每行 127 级，一行的动态范围越大、一个量化格就越粗：早先的版本
+ * 会在设备上在线训练并写回权重，一次梯度下降挪动的幅度并不随行缩放，超高频字
+ * （比如「一」）那一行实测一次只挪 0.27 个量化格 —— 训练照常跑，存盘一四舍五入
+ * 全抹掉，模型看起来在学，其实什么也没留下。在线训练现在已经砍掉（模型只做推理、
+ * 不再写回），那个具体的洞没有了；但 2M 个参数就是 8 MB，没有必要为了这点磁盘
+ * 去换一个"精度悄悄变差"的可能性。
  */
 public final class ModelSerializer {
 
@@ -35,13 +35,15 @@ public final class ModelSerializer {
      * 版本历史：
      *   3 及以前  按行 int8 量化
      *   4         float32 直存，字级模型（一个词由它的字拼出来）
-     *   5         改成本版：token 级语言模型，多了字母数字标点 token，
+     *   5         token 级语言模型，多了字母数字标点 token，
      *             权重里不再有应用嵌入，改成"前 WINDOW 个 token 的窗口"
+     *   6         改成本版：1 层注意力（d=208、4 头、RoPE），嵌入与输出绑定
+     *             共用一份权重，窗口从"固定 6 个 token"换成"最多 3 句"
      *
      * 版本对不上就直接拒绝加载，让输入法降级到纯词频，而不是让一批权重错位
      * 之后还一声不吭地跑起来。
      */
-    private static final int VERSION = 5;
+    private static final int VERSION = 6;
 
     private ModelSerializer() {
     }
@@ -62,7 +64,7 @@ public final class ModelSerializer {
                 digest.update(token.getBytes(StandardCharsets.UTF_8));
                 digest.update((byte) '\n');
             }
-            digest.update((byte) (ModelConfig.WINDOW & 0xFF));
+            digest.update((byte) (ModelConfig.MAX_SENTENCES & 0xFF));
             byte[] hash = digest.digest();
             long value = 0;
             for (int i = 0; i < 8; i++) {
@@ -83,10 +85,21 @@ public final class ModelSerializer {
         out.writeInt(model.tokenCount());
         out.writeLong(vocabHash(vocab));
 
+        // 顺序必须和预训练脚本的 WEIGHT_ORDER 一模一样（见 MODEL-REFACTOR.md
+        // §3.2）。错一个就全体错位，而且不报错，只是所有分数都变成乱的。
         writeFloats(out, model.tokenEmbed());
-        writeFloats(out, model.outputVectors());
-        writeFloats(out, model.hiddenWeights());
-        writeFloats(out, model.hiddenBias());
+        writeFloats(out, model.queryWeights());
+        writeFloats(out, model.keyWeights());
+        writeFloats(out, model.valueWeights());
+        writeFloats(out, model.attnOutputWeights());
+        writeFloats(out, model.attnNormGain());
+        writeFloats(out, model.attnNormBias());
+        writeFloats(out, model.ffnFirstWeights());
+        writeFloats(out, model.ffnSecondWeights());
+        writeFloats(out, model.ffnNormGain());
+        writeFloats(out, model.ffnNormBias());
+        writeFloats(out, model.finalNormGain());
+        writeFloats(out, model.finalNormBias());
 
         out.flush();
     }
@@ -116,12 +129,37 @@ public final class ModelSerializer {
                     + storedHash + "，当前 " + expectedHash);
         }
 
-        NeuralRanker model = new NeuralRanker(tokenCount, 1L);
-        readFloats(in, model.tokenEmbed());
-        readFloats(in, model.outputVectors());
-        readFloats(in, model.hiddenWeights());
-        readFloats(in, model.hiddenBias());
-        return model;
+        int dim = ModelConfig.DIM;
+        float[] embed = new float[ModelConfig.CHARS * dim];
+        float[] wq = new float[dim * dim];
+        float[] wk = new float[dim * dim];
+        float[] wv = new float[dim * dim];
+        float[] wo = new float[dim * dim];
+        float[] ln1g = new float[dim];
+        float[] ln1b = new float[dim];
+        float[] wf1 = new float[ModelConfig.FFN * dim];
+        float[] wf2 = new float[dim * ModelConfig.FFN];
+        float[] ln2g = new float[dim];
+        float[] ln2b = new float[dim];
+        float[] lnfg = new float[dim];
+        float[] lnfb = new float[dim];
+
+        readFloats(in, embed);
+        readFloats(in, wq);
+        readFloats(in, wk);
+        readFloats(in, wv);
+        readFloats(in, wo);
+        readFloats(in, ln1g);
+        readFloats(in, ln1b);
+        readFloats(in, wf1);
+        readFloats(in, wf2);
+        readFloats(in, ln2g);
+        readFloats(in, ln2b);
+        readFloats(in, lnfg);
+        readFloats(in, lnfb);
+
+        return new NeuralRanker(tokenCount, embed, wq, wk, wv, wo,
+                ln1g, ln1b, wf1, wf2, ln2g, ln2b, lnfg, lnfb);
     }
 
     // ------------------------------------------------------------ 读写 ----
@@ -147,7 +185,7 @@ public final class ModelSerializer {
     /** 存盘体积：每个参数 4 字节，外加文件头。 */
     public static long estimatedSizeBytes() {
         long header = MAGIC.length + 2 + 4 + 8;
-        return header + ModelConfig.paramCount() * 4L;
+        return header + ModelConfig.attentionParamCount() * 4L;
     }
 
     /** 供测试判断文件是否被截断。 */

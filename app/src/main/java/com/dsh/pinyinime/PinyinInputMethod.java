@@ -115,7 +115,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      */
     private static final int SUGGESTIONS_SHOWN = 8;
 
-    private static final String FILE_MODEL = "model.bin";
     private static final String FILE_LEARNING = "learning.txt";
     private static final String FILE_APPS = "apps.txt";
     private static final String FILE_USER_DICT = "userdict.txt";
@@ -793,11 +792,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 // 模型文件坏了、或者和词库对不上（改过词库没重训），绝不能因此
                 // 让整个输入法不可用 —— 候选本来就是词库给的，模型只负责排序，
                 // 没有模型照样能打字，只是顺序差一点。
-                Log.w(TAG, "模型加载失败，退回随机初始化的模型继续跑", modelProblem);
-                File trained = new File(getFilesDir(), FILE_MODEL);
-                if (trained.exists() && !trained.delete()) {
-                    Log.w(TAG, "旧的模型文件删不掉，下次启动可能还会失败一次");
-                }
+                Log.w(TAG, "模型加载失败，退回纯词频排序继续跑", modelProblem);
                 try {
                     try (InputStream dictIn = getAssets().open("pinyin.dict");
                          InputStream englishIn = openEnglishInput()) {
@@ -836,18 +831,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 模型优先用用户自己练出来的那份，没有就用内置的预训练模型。
-     * 两边都没有也照样能跑，引擎会用随机初始化的权重，边用边学。
+     * 内置的预训练模型。没有它也照样能跑，引擎退回纯词频排序。
+     *
+     * <p>这里原先还会优先读 {@code getFilesDir()/model.bin} —— 旧版在设备上做在线训练，
+     * 把练出来的权重写在那儿。在线训练砍掉之后模型只读不写，那个文件即使还在设备上，
+     * 也是旧格式（v5，嵌入与输出是两张表），加载必然失败；留着它只会每次启动白读
+     * 几十兆、再走一遍降级。
      */
     private InputStream openModelInput() {
-        try {
-            File trained = new File(getFilesDir(), FILE_MODEL);
-            if (trained.exists() && trained.length() > 0) {
-                return new FileInputStream(trained);
-            }
-        } catch (IOException e) {
-            Log.w(TAG, "读取自训练模型失败，改用内置模型", e);
-        }
         try {
             return getAssets().open("pinyin.model");
         } catch (IOException e) {
@@ -935,13 +926,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         target.markClean();
     }
 
-    /** 把模型与学习数据写盘。已经在后台线程里，不会卡住键盘。 */
+    /** 把学习数据写盘。已经在后台线程里，不会卡住键盘。 */
     private void saveNow() {
         final ImeEngine target = engine;
         if (target == null) {
             return;
         }
-        final File modelFile = new File(getFilesDir(), FILE_MODEL);
         final File learningFile = new File(getFilesDir(), FILE_LEARNING);
         final File appsFile = new File(getFilesDir(), FILE_APPS);
         final File userDictFile = new File(getFilesDir(), FILE_USER_DICT);
@@ -954,12 +944,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             // 只有这一处 synchronized，没有任何一个写入方去拿这把锁，它连一次互斥
             // 都没产生过（见 PROGRESS.md）。
             //
-            // 真实情况是：落盘线程读权重的时候，主线程可能正在做一次在线训练，所以
-            // 写出去的模型文件里可能混着紧邻的两步训练结果。这件事可以接受 ——
-            // 权重是一个个 float 改的，读写单个 float 是原子的，写不出坏值，混一两步
-            // 对模型没有任何意义；为此在主线程上停一下、复制一份权重反而不值当。
+            // 模型权重现在也不写在这里了：在线训练已经砍掉（嵌入与输出绑定共用一份，
+            // 没有便宜的输出头可单独更新），模型只读不写，再存一遍只是把刚加载的那份
+            // 原样写回去，白写 8 MB。
             //
-            // 真正会炸的是下面那几份"按词统计"的数据：它们和主线程的写入是**结构性**
+            // 真正要存的是下面这几份"按词统计"的数据：它们和主线程的写入是**结构性**
             // 冲突，遍历到一半被改就会抛 ConcurrentModificationException（1.0.73 的
             // 真机崩溃）。那些集合已经换成允许并发遍历的实现，见 UserDictionary、
             // LearningStore、ClipboardHistory 三处的说明。
@@ -967,9 +956,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 return;
             }
             try {
-                try (FileOutputStream out = new FileOutputStream(modelFile)) {
-                    ModelSerializer.save(target.ranker(), target.vocabulary(), out);
-                }
                 try (Writer writer = new OutputStreamWriter(
                         new FileOutputStream(learningFile), "UTF-8")) {
                     target.learning().save(writer);

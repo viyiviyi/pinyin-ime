@@ -85,7 +85,7 @@ public class ModelPersistenceTest {
         Vocabulary vocab = Vocabulary.build(dict);
         NeuralRanker model = loadModel(vocab);
 
-        float[] first = model.outputVectors().clone();
+        float[] first = model.queryWeights().clone();
         double firstMagnitude = model.weightMagnitude();
 
         for (int round = 0; round < 50; round++) {
@@ -94,11 +94,11 @@ public class ModelPersistenceTest {
             model = ModelSerializer.load(new ByteArrayInputStream(out.toByteArray()), vocab);
         }
 
-        float worst = maxDiff(first, model.outputVectors());
+        float worst = maxDiff(first, model.queryWeights());
         double magnitudeDrift = Math.abs(model.weightMagnitude() - firstMagnitude);
 
         Files.write(Paths.get("build/persistence-report.txt"),
-                String.format("反复存盘读盘 50 轮%n输出向量最大改变 %.9f%n整体幅度漂移 %.9f%n",
+                String.format("反复存盘读盘 50 轮%n权重最大改变 %.9f%n整体幅度漂移 %.9f%n",
                         worst, magnitudeDrift).getBytes(StandardCharsets.UTF_8));
 
         assertEquals("float32 原样存取，五十轮之后不该有任何改变", 0f, worst, 0f);
@@ -106,56 +106,68 @@ public class ModelPersistenceTest {
     }
 
     /**
-     * 在线学习挪动的每一分，都要能原样存回来。
+     * 权重挪动的每一分，都要能原样存回来。
      *
-     * 这是"端侧可训练"能不能成立的底线：如果训练改的东西存不住，那它就不是
-     * 一个会学习的输入法，只是一个每次开机都重置的输入法。
+     * 这件事曾经有个很难发现的坑：权重早先是按行 int8 量化着存的，每行 127 级，
+     * 而每次更新挪动的幅度并不随行缩放 —— 实测超高频字那一行一次只挪 0.27 个
+     * 量化格，存盘一四舍五入全抹掉。现在按 float32 原样存，这里钉住的就是
+     * "改动一丝都不许丢"。
+     *
+     * 早先这个测试是用模型自己的在线学习来制造改动的。新架构砍掉了端侧训练
+     * （嵌入与输出绑定共用一份权重，没有便宜的输出头可单独更新），所以改动的
+     * 来源换成了直接扰动权重 —— 要验的是存取，不是学习。
      */
     @Test
-    public void 在线学习的改动能原样存回来() throws Exception {
+    public void 权重改过之后存盘读回分毫不差() throws Exception {
         Assume.assumeTrue("assets 还没生成，跳过", assetsExist());
 
         PinyinDict dict = loadDict();
         Vocabulary vocab = Vocabulary.build(dict);
         NeuralRanker model = loadModel(vocab);
 
-        // 模型一次只回答"下一个 token 是谁"，所以正负样本都是**单个 token**
-        int positive = vocab.idOf("抖");
-        int[] previous = vocab.charsOf("今天");
-        int[] negatives = {vocab.idOf("后"), vocab.idOf("都"), vocab.idOf("口")};
-
-        float[] beforeTrain = model.outputVectors().clone();
         float[] beforeEmbed = model.tokenEmbed().clone();
+        float[] beforeQ = model.queryWeights().clone();
+        float[] beforeFfn = model.ffnFirstWeights().clone();
+        float[] beforeNorm = model.finalNormBias().clone();
 
-        NeuralRanker.Context ctx = model.context(previous);
-        // App 里普通上屏用 0.05，纠错时 0.1。取小的那个，改动更小、更难存住。
-        model.learn(ctx, positive, negatives, 0.05f);
-
-        float[] afterTrain = model.outputVectors().clone();
-        float[] afterEmbedTrain = model.tokenEmbed().clone();
+        // 幅度取小一点：量化存储当年就是在这种"挪一点点"的情形下静默失效的
+        model.tokenEmbed()[12345] += 0.001f;
+        model.tokenEmbed()[999] -= 0.0005f;
+        model.queryWeights()[77] -= 0.002f;
+        model.ffnFirstWeights()[31] += 0.003f;
+        model.finalNormBias()[5] += 0.004f;
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ModelSerializer.save(model, vocab, out);
-        NeuralRanker reloaded = ModelSerializer.load(new ByteArrayInputStream(out.toByteArray()), vocab);
+        NeuralRanker reloaded = ModelSerializer.load(new ByteArrayInputStream(out.toByteArray()),
+                vocab);
 
-        float trained = maxDiff(beforeTrain, afterTrain);
-        float embedTrained = maxDiff(beforeEmbed, afterEmbedTrain);
-        float modelLoss = maxDiff(afterTrain, reloaded.outputVectors());
-        float embedLoss = maxDiff(afterEmbedTrain, reloaded.tokenEmbed());
+        float embedMoved = maxDiff(beforeEmbed, model.tokenEmbed());
+        float qMoved = maxDiff(beforeQ, model.queryWeights());
+        float ffnMoved = maxDiff(beforeFfn, model.ffnFirstWeights());
+        float normMoved = maxDiff(beforeNorm, model.finalNormBias());
+        float embedLoss = maxDiff(model.tokenEmbed(), reloaded.tokenEmbed());
+        float qLoss = maxDiff(model.queryWeights(), reloaded.queryWeights());
+        float ffnLoss = maxDiff(model.ffnFirstWeights(), reloaded.ffnFirstWeights());
+        float normLoss = maxDiff(model.finalNormBias(), reloaded.finalNormBias());
 
         StringBuilder sb = new StringBuilder();
-        sb.append("一次在线学习（学习率 0.05，3 个负样本）\n\n");
-        sb.append(String.format("训练把输出向量挪动了       %.9f%n", trained));
-        sb.append(String.format("训练把输入嵌入挪动了       %.9f%n", embedTrained));
-        sb.append(String.format("存盘读回之后输出向量的误差 %.9f%n", modelLoss));
-        sb.append(String.format("存盘读回之后输入嵌入的误差 %.9f%n", embedLoss));
-        Files.write(Paths.get("build/learning-step-report.txt"),
+        sb.append("权重扰动之后存盘读回\n\n");
+        sb.append(String.format("嵌入             扰动 %.6f   读回误差 %.9f%n", embedMoved, embedLoss));
+        sb.append(String.format("Q 投影           扰动 %.6f   读回误差 %.9f%n", qMoved, qLoss));
+        sb.append(String.format("前馈第一层       扰动 %.6f   读回误差 %.9f%n", ffnMoved, ffnLoss));
+        sb.append(String.format("输出层归一化偏置 扰动 %.6f   读回误差 %.9f%n", normMoved, normLoss));
+        Files.write(Paths.get("build/model-roundtrip-report.txt"),
                 sb.toString().getBytes(StandardCharsets.UTF_8));
 
-        assertTrue("训练总得真的改动权重，否则这个测试什么也没验：" + trained, trained > 0f);
-        assertTrue("输入嵌入也该被改动：" + embedTrained, embedTrained > 0f);
-        assertEquals("训练改动的每一分都必须原样存回来", 0f, modelLoss, 0f);
-        assertEquals("输入嵌入同理", 0f, embedLoss, 0f);
+        assertTrue("嵌入总得真的被改动过，否则这个测试什么也没验：" + embedMoved, embedMoved > 0f);
+        assertTrue("Q 投影同理：" + qMoved, qMoved > 0f);
+        assertTrue("前馈同理：" + ffnMoved, ffnMoved > 0f);
+        assertTrue("归一化偏置同理：" + normMoved, normMoved > 0f);
+        assertEquals("嵌入的改动存盘读回不许丢", 0f, embedLoss, 0f);
+        assertEquals("Q 投影同理", 0f, qLoss, 0f);
+        assertEquals("前馈同理", 0f, ffnLoss, 0f);
+        assertEquals("归一化偏置同理", 0f, normLoss, 0f);
     }
 
     /**

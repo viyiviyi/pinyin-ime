@@ -333,8 +333,14 @@ public final class SentenceDecoder {
         /** 惰性拼好之后缓存下来。 */
         private String text;
         final float score;
-        final int[] history;
-        final int historySize;
+        /**
+         * 这一条路径当前的上文状态。
+         *
+         * <p>原来这里是一个固定长度的 token 数组。换成带 K/V 的链之后，"往末尾
+         * 接一个字"只多算一个节点的 K/V，不必把整段上文重算一遍 —— 窗口这才
+         * 放得下最多三句，而不是固定 6 个 token。
+         */
+        final NeuralRanker.Context context;
         final boolean allFull;
         /**
          * 当前"正踩着的那个词"的起点（字符下标），没有就是 -1。
@@ -345,13 +351,12 @@ public final class SentenceDecoder {
         /** 上面那个词已经加过多少分。 */
         final float activeBonus;
 
-        Path(Path parent, String segment, float score, int[] history, int historySize,
+        Path(Path parent, String segment, float score, NeuralRanker.Context context,
              boolean allFull, int activeStart, float activeBonus) {
             this.parent = parent;
             this.segment = segment;
             this.score = score;
-            this.history = history;
-            this.historySize = historySize;
+            this.context = context;
             this.allFull = allFull;
             this.activeStart = activeStart;
             this.activeBonus = activeBonus;
@@ -366,36 +371,26 @@ public final class SentenceDecoder {
         }
 
         static Path empty() {
-            return new Path(null, "", 0f, new int[ModelConfig.WINDOW], 0, true, -1, 0f);
+            return new Path(null, "", 0f, null, true, -1, 0f);
         }
 
         /** 带上"这次输入之前说过的话"作为起手上下文。 */
-        static Path seeded(int[] seed) {
+        static Path seeded(NeuralRanker ranker, int[] seed) {
             Path path = empty();
             if (seed != null) {
                 for (int token : seed) {
-                    path = path.append("", token, 0f, true, -1, 0f);
+                    path = path.append(ranker, "", token, 0f, true, -1, 0f);
                 }
             }
             return path;
         }
 
-        Path append(String ch, int tokenId, float add, boolean full,
+        Path append(NeuralRanker ranker, String ch, int tokenId, float add, boolean full,
                     int wordStart, float wordBonus) {
-            int[] next = new int[ModelConfig.WINDOW];
-            int size = historySize;
-            if (size < ModelConfig.WINDOW) {
-                System.arraycopy(history, 0, next, 0, size);
-                next[size] = tokenId;
-                size++;
-            } else {
-                // 窗口满了：整体左移一格，丢掉最老的那个
-                System.arraycopy(history, 1, next, 0, ModelConfig.WINDOW - 1);
-                next[ModelConfig.WINDOW - 1] = tokenId;
-            }
             int start = wordStart >= 0 ? wordStart : activeStart;
             float bonus = wordStart >= 0 ? wordBonus : activeBonus;
-            return new Path(this, ch, score + add, next, size, allFull && full, start, bonus);
+            return new Path(this, ch, score + add, ranker.extend(context, tokenId),
+                    allFull && full, start, bonus);
         }
 
         /**
@@ -403,19 +398,12 @@ public final class SentenceDecoder {
          *
          * 一个词是多个 token，得逐个推进窗口；这是"词作为搜索单元"落地的地方。
          */
-        Path append(String text, int[] tokens, float add, boolean full) {
-            int[] next = new int[ModelConfig.WINDOW];
-            int size = historySize;
-            System.arraycopy(history, 0, next, 0, size);
+        Path append(NeuralRanker ranker, String text, int[] tokens, float add, boolean full) {
+            NeuralRanker.Context next = context;
             for (int token : tokens) {
-                if (size < ModelConfig.WINDOW) {
-                    next[size++] = token;
-                } else {
-                    System.arraycopy(next, 1, next, 0, ModelConfig.WINDOW - 1);
-                    next[ModelConfig.WINDOW - 1] = token;
-                }
+                next = ranker.extend(next, token);
             }
-            return new Path(this, text, score + add, next, size, allFull && full,
+            return new Path(this, text, score + add, next, allFull && full,
                     activeStart, activeBonus);
         }
     }
@@ -429,16 +417,11 @@ public final class SentenceDecoder {
             beams.add(new ArrayList<>());
             charPool.add(new LinkedHashMap<>());
         }
-        beams.get(0).add(Path.seeded(seed));
+        beams.get(0).add(Path.seeded(ranker, seed));
 
-        // 同一个位置上，beam 里那几条路径经常共享同一段历史（它们本来就是从
-        // 共同的前缀扩出来的），隐层只依赖历史，算过就别再算。
-        //
-        // 这是长输入卡顿的大头：一次八音节输入要算 169 次隐层，其中只有 102 段
-        // 历史是不同的（见 engine/build/decoder-profile-report.txt），而每次隐层
-        // 是 448×1152 的矩阵乘、占了整个解码七成的时间。
-        Map<HistoryKey, NeuralRanker.Context> contextCache = new HashMap<>();
-        HistoryKey probe = new HistoryKey();
+        // 上文状态自带复用：相同的一串 token 永远拿到同一个 Context 节点，
+        // 所以"算过就别再算"由 NeuralRanker 的链保证，这里不必再挂一层以整段
+        // 历史为键的缓存。beam 里共享前缀的那些路径连前缀的 K/V 都是同一份。
 
         for (int pos = 0; pos < n; pos++) {
             List<Path> from = beams.get(pos);
@@ -474,21 +457,15 @@ public final class SentenceDecoder {
             // 路径各来一遍 —— 长输入里它反而占得更多。
             //
             // 缓存按位置分开：candidateTokens 换了位置就变，跨位置复用是错的。
-            Map<HistoryKey, float[]> scoreCache = new HashMap<>();
+            Map<NeuralRanker.Context, float[]> scoreCache = new HashMap<>();
             int deepest = pos + 1;
             for (int b = 0; b < from.size(); b++) {
                 Path path = from.get(b);
-                int[] history = recent(path);
-                HistoryKey key = probe.with(history);
-                NeuralRanker.Context ctx = contextCache.get(key);
-                if (ctx == null) {
-                    ctx = ranker.context(history);
-                    contextCache.put(new HistoryKey(history), ctx);
-                }
+                NeuralRanker.Context ctx = path.context;
                 if (debugTiming) {
                     debugPathVisits++;
                 }
-                float[] logProb = scoreCache.get(key);
+                float[] logProb = scoreCache.get(ctx);
                 if (logProb != null) {
                     if (debugTiming) {
                         debugScoreHits++;
@@ -503,12 +480,12 @@ public final class SentenceDecoder {
                         debugScoreCalls++;
                         debugScoreNanos += System.nanoTime() - scoreStarted;
                     }
-                    scoreCache.put(new HistoryKey(history), logProb);
+                    scoreCache.put(ctx, logProb);
                 }
                 Path base = path;
                 for (Unit unit : units) {
                     float add = modelWeight * unit.meanLogProb(logProb) + unit.baseScore;
-                    Path next = base.append(unit.text, unit.tokens, add, unit.full);
+                    Path next = base.append(ranker, unit.text, unit.tokens, add, unit.full);
                     beams.get(pos + unit.chars).add(next);
                     if (!unit.word) {
                         recordChar(charPool.get(pos + unit.chars), unit, next.score);
@@ -753,47 +730,6 @@ public final class SentenceDecoder {
                 sum += logProb[token];
             }
             return sum / tokens.length;
-        }
-    }
-
-    /** 路径只保留最近 WINDOW 个 token，模型只看这么多。 */
-    private static int[] recent(Path path) {
-        int[] out = new int[path.historySize];
-        System.arraycopy(path.history, 0, out, 0, path.historySize);
-        return out;
-    }
-
-    /**
-     * 一段历史（最多 WINDOW 个 token）的查询键。
-     *
-     * 查询时复用同一个实例（{@link #with}）省掉一次分配：命中缓存就不必再造 key，
-     * 一次解码里这种事有几百回。命中之后才复制一份留下来 —— 缓存里存的那份
-     * 必须和调用方那个临时数组分开，否则会被下一次查询覆写。
-     */
-    private static final class HistoryKey {
-        private int[] history = new int[0];
-
-        HistoryKey with(int[] value) {
-            history = value;
-            return this;
-        }
-
-        HistoryKey() {
-        }
-
-        HistoryKey(int[] value) {
-            this.history = value;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            return other instanceof HistoryKey
-                    && Arrays.equals(history, ((HistoryKey) other).history);
-        }
-
-        @Override
-        public int hashCode() {
-            return Arrays.hashCode(history);
         }
     }
 

@@ -148,12 +148,15 @@ public final class ImeEngine {
     private static final float W_CORRECTION = 2.0f;
     /** "这个输入串以前拼错过、救回的就是它"的权重。 */
     private static final float W_FIX = 1.5f;
-    /** 默认学习率。太大就会因为一次误触把某个词顶到天上去。 */
-    private static final float LEARNING_RATE = 0.05f;
-    /** 纠错时的学习率倍数：监督信号明确，可以学得狠一点。 */
-    private static final float CORRECTION_LR_MULTIPLIER = 2.0f;
-    /** 一次在线更新最多带多少个负样本。 */
-    private static final int MAX_NEGATIVES = 8;
+
+    /**
+     * "已经说过的话"最多留多少个字。
+     *
+     * <p>模型最多回看 3 句（语料中位 23 字一句，约 69 字），纠错账本更是只看末尾
+     * 两个字，这里留到 400 字是很宽的余量。限制它的目的只是别让它无限长下去 ——
+     * 每上屏一个词都要重新拼一次整段历史。
+     */
+    private static final int MAX_PRECEDING_CHARS = 400;
 
     /** 一次解码最多产出多少条候选。界面最多摆 250 个，这里留点富余。 */
     private static final int DECODE_LIMIT = 3000;
@@ -229,7 +232,6 @@ public final class ImeEngine {
     private final UserDictionary userDict = new UserDictionary();
 
     private final EditTracker editTracker = new EditTracker();
-    private final Random negativeSampler = new Random(20240202L);
 
     /** 最近上屏的词（连同规范拼音），用来拼出新词条。 */
     private final Deque<String> recentWords = new ArrayDeque<>();
@@ -241,11 +243,6 @@ public final class ImeEngine {
     private String lastCommittedWord;
 
     private List<Candidate> lastCandidates = Collections.emptyList();
-    /**
-     * 上一次摆在候选栏上的词（不管来自拼音候选还是联想），在线更新时当负样本。
-     * "摆出来了却没被选"是模型最容易拿到的监督信号，两种来源该一视同仁。
-     */
-    private List<String> lastShownWords = Collections.emptyList();
 
     /** 联想的候选池：词库里词频最高的那些词，按词频降序。 */
     private final String[] allWords;
@@ -422,12 +419,54 @@ public final class ImeEngine {
         lastCommittedWord = null;
         suggestCacheKey = null;
         suggestCache = Collections.emptyList();
-        lastShownWords = Collections.emptyList();
         decoder.invalidate();
     }
 
     public LearningStore learning() {
         return learning;
+    }
+
+    /**
+     * 把刚上屏的词接到"已经说过的话"后面。
+     *
+     * <p>只留尾部一段，理由见 {@link #MAX_PRECEDING_CHARS}。裁在哪儿不影响
+     * 用它的两处：模型那边本来就会按句重新取最后几句，纠错账本只看末尾两字。
+     */
+    private void rememberPreceding(String word) {
+        precedingText = precedingText + word;
+        if (precedingText.length() > MAX_PRECEDING_CHARS) {
+            precedingText = precedingText.substring(precedingText.length() - MAX_PRECEDING_CHARS);
+        }
+    }
+
+    /**
+     * 喂给语言模型的上文 token。
+     *
+     * <p>取"已经说过的话"里最后 {@link ModelConfig#MAX_SENTENCES} 句，句间补一个
+     * 空格 —— 这就是训练语料里样本的样子（同一篇文档里连续的句子，句间一个空格）。
+     *
+     * <p>切句用的是 {@link SentenceRules}，和语料构建共用同一份规则。两边不一致
+     * 的症状不是报错，是"模型好像变笨了"，那是最难查的一类。
+     */
+    private int[] contextTokens() {
+        List<String> sentences = SentenceRules.window(precedingText, ModelConfig.MAX_SENTENCES);
+        if (sentences.isEmpty()) {
+            // 前面一个字都没有（刚点进输入框，或者光标停在行首）。
+            //
+            // 这里**不**塞一个空格当起点：语料里空格只出现在句与句之间，"开头就是
+            // 空格"是模型没见过的输入，它给出的分不可靠 —— 实测会让打 w 的第一名
+            // 从「我」变成「为」，也会把无上下文时的排序质量从纯词频的 86.4% 拉低到
+            // 79.0%。没有上文就让它不表态，顺序完全交给词频。
+            return new int[0];
+        }
+        StringBuilder joined = new StringBuilder();
+        for (String sentence : sentences) {
+            if (joined.length() > 0) {
+                joined.append(' ');
+            }
+            joined.append(sentence);
+        }
+        return vocab.charsOf(joined.toString());
     }
 
     /** 用户自己长出来的词条。 */
@@ -508,8 +547,10 @@ public final class ImeEngine {
             return lastCandidates;
         }
         String normalized = input.toLowerCase(Locale.ROOT);
-        int[] seed = lastCommittedWord == null || lastCommittedWord.isEmpty()
-                ? null : vocab.charsOf(lastCommittedWord);
+        // 解码器和后面那一步打分用的是同一段上文：已经上屏的文本里最后几句。
+        // 原来这里只拿"上一个词"（最多几个 token），那是 6 字窗口时代的做法 ——
+        // 新模型的窗口是按句算的，最多三句。
+        int[] seed = contextTokens();
 
         Map<String, Match> pool = new LinkedHashMap<>();
         if (profiling) {
@@ -614,9 +655,7 @@ public final class ImeEngine {
         }
 
         int slot = appSlots.slotFor(packageName);
-        int[] prevTokens = lastCommittedWord == null || lastCommittedWord.isEmpty()
-                ? new int[0] : vocab.charsOf(lastCommittedWord);
-        NeuralRanker.Context ctx = ranker.context(prevTokens);
+        NeuralRanker.Context ctx = ranker.context(seed);
 
         List<Match> ordered = new ArrayList<>(pool.values());
         int count = ordered.size();
@@ -703,7 +742,6 @@ public final class ImeEngine {
         }
         tick(6);
         lastCandidates = scored;
-        lastShownWords = wordListOfCandidates(scored);
         return scored;
     }
 
@@ -1000,22 +1038,6 @@ public final class ImeEngine {
             }
         }
         return !s.isEmpty();
-    }
-
-    private static List<String> wordListOfCandidates(List<Candidate> list) {
-        List<String> out = new ArrayList<>(list.size());
-        for (Candidate candidate : list) {
-            out.add(candidate.word);
-        }
-        return out;
-    }
-
-    private static List<String> wordListOfSuggestions(List<Suggestion> list) {
-        List<String> out = new ArrayList<>(list.size());
-        for (Suggestion suggestion : list) {
-            out.add(suggestion.word);
-        }
-        return out;
     }
 
     // ------------------------------------------------------------ 候选生成 ----
@@ -1823,16 +1845,11 @@ public final class ImeEngine {
         if (limit <= 0 || previous == null || previous.isEmpty()) {
             suggestCache = Collections.emptyList();
             suggestCacheKey = null;
-            lastShownWords = Collections.emptyList();
             return suggestCache;
         }
         int slot = appSlots.slotFor(packageName);
         String key = previous + '\u0001' + slot + '\u0001' + limit;
         if (key.equals(suggestCacheKey)) {
-            // 缓存命中也要把"摆出来的词"重新指回来 —— 中间可能打过一次拼音，
-            // lastShownWords 已经被候选列表覆盖过了。负样本取错了，学到的
-            // 就是把不相干的词往下压。
-            lastShownWords = wordListOfSuggestions(suggestCache);
             return suggestCache;
         }
 
@@ -1889,7 +1906,6 @@ public final class ImeEngine {
         }
         suggestCache = ranked;
         suggestCacheKey = key;
-        lastShownWords = wordListOfSuggestions(ranked);
         return ranked;
     }
 
@@ -1928,10 +1944,8 @@ public final class ImeEngine {
                 && now - lastCommitTime <= COMPOUND_WINDOW_MS) {
             learning.recordPair(lastCommittedWord, word);
         }
-        train(word, fix);
         rememberForCompounding(word, selectedPinyinOf(word));
-
-        precedingText = precedingText + word;
+        rememberPreceding(word);
         lastCommittedWord = word;
         decoder.invalidate();
         dirty = true;
@@ -1956,11 +1970,10 @@ public final class ImeEngine {
         }
 
         learning.recordCommit(packageName, word);
-        train(word, null);
         // 联想里点出来的词没有拼音输入，只能按字反推
         rememberForCompounding(word, null);
 
-        precedingText = precedingText + word;
+        rememberPreceding(word);
         lastCommittedWord = word;
         decoder.invalidate();
         dirty = true;
@@ -2195,103 +2208,6 @@ public final class ImeEngine {
     /** 当前是否有一个等着被后续动作确认的纠错。 */
     public boolean hasPendingCorrection() {
         return editTracker.hasPending();
-    }
-
-    /**
-     * 一次在线更新：把用户选中的词抬起来，把同时摆在候选栏上却没被选中的压下去。
-     *
-     * 模型是 token 级的（预测下一个 token），所以一个词要**逐字**学一遍：每学一个
-     * 字，上下文就把它接上去。这样学到的正是"在这个上文之后，下一个字应该是谁"，
-     * 和推理时模型被问到的问题是同一个。
-     *
-     * 如果这次是纠错，被否掉的那个词会被额外当成负样本 —— 这就是"从上下文里
-     * 学用户到底想要什么"落地的地方。
-     */
-    private void train(String word, EditTracker.Correction fix) {
-        int[] chars = vocab.charsOf(word);
-        if (chars.length == 0) {
-            return;
-        }
-
-        // 负样本 = 刚才摆在候选栏上、却没被选中的那些词。拼音候选和联想候选
-        // 都算：两种情况下"摆出来了却没选"都是同样干净的监督信号。
-        List<int[]> negatives = new ArrayList<>();
-        LinkedHashSet<String> seen = new LinkedHashSet<>();
-        seen.add(word);
-        if (fix != null && fix.rejected != null && seen.add(fix.rejected)) {
-            negatives.add(vocab.charsOf(fix.rejected));
-        }
-        for (String shown : lastShownWords) {
-            if (negatives.size() >= MAX_NEGATIVES) {
-                break;
-            }
-            if (shown == null || !seen.add(shown)) {
-                continue;
-            }
-            negatives.add(vocab.charsOf(shown));
-        }
-        // 候选不够（比如用户直接上屏了没走候选栏），补几个随机词，
-        // 保证正样本总能被抬起来，不然这一步等于没学
-        int guard = 0;
-        while (negatives.size() < MAX_NEGATIVES / 2 && guard++ < 64) {
-            if (allWords.length == 0) {
-                break;
-            }
-            int index = negativeSampler.nextInt(allWords.length);
-            if (seen.add(allWords[index])) {
-                negatives.add(vocab.charsOf(allWords[index]));
-            }
-        }
-
-        float lr = fix == null ? LEARNING_RATE : LEARNING_RATE * CORRECTION_LR_MULTIPLIER;
-        int[] history = lastCommittedWord == null || lastCommittedWord.isEmpty()
-                ? new int[0] : vocab.charsOf(lastCommittedWord);
-        for (int c : chars) {
-            int[] negAtStep = negativesAt(negatives, chars, c);
-            if (negAtStep.length == 0) {
-                break;
-            }
-            ranker.learn(ranker.context(history), c, negAtStep, lr);
-            history = append(history, c);
-        }
-    }
-
-    /**
-     * 取负样本词在**当前这一步**该预测的那个字。
-     *
-     * 第 0 步学的是"这个词的第一个字"，负样本就该拿它们的第一个字；第 2 步同理。
-     * 拿整条词当负样本是不行的 —— 模型一次只回答"下一个字是谁"。
-     */
-    private static int[] negativesAt(List<int[]> negatives, int[] positive, int token) {
-        List<Integer> out = new ArrayList<>(negatives.size());
-        for (int[] chars : negatives) {
-            for (int c : chars) {
-                if (c != token && !out.contains(c)) {
-                    out.add(c);
-                    break;
-                }
-            }
-        }
-        int[] result = new int[out.size()];
-        for (int i = 0; i < out.size(); i++) {
-            result[i] = out.get(i);
-        }
-        return result;
-    }
-
-    /** 把 token 接到历史上，只保留最近 WINDOW 个。 */
-    private static int[] append(int[] history, int token) {
-        int size = Math.min(history.length + 1, ModelConfig.WINDOW);
-        int[] next = new int[size];
-        if (history.length + 1 <= ModelConfig.WINDOW) {
-            System.arraycopy(history, 0, next, 0, history.length);
-            next[history.length] = token;
-        } else {
-            System.arraycopy(history, history.length - ModelConfig.WINDOW + 1,
-                    next, 0, ModelConfig.WINDOW - 1);
-            next[ModelConfig.WINDOW - 1] = token;
-        }
-        return next;
     }
 
     /**

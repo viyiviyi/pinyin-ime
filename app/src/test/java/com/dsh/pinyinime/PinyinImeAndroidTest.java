@@ -90,9 +90,10 @@ public class PinyinImeAndroidTest {
         try (InputStream in = app().getAssets().open("pinyin.model")) {
             NeuralRanker ranker = ModelSerializer.load(in, vocab);
             assertEquals(ModelConfig.CHARS, ranker.tokenCount());
-            assertEquals("参数量应当是约 5M", 4996544, ModelConfig.paramCount());
+            assertEquals("参数量应当是约 2M", 1976416, ModelConfig.attentionParamCount());
 
-            NeuralRanker.Context ctx = ranker.context(null);
+            // 给一段真实上文才算得出有意义的分数；空上文时模型按约定不表态
+            NeuralRanker.Context ctx = ranker.context(vocab.charsOf("今天"));
             float first = ranker.score(ctx, vocab.idOf("实"));
             assertFalse("打分不该是 NaN", Float.isNaN(first));
             assertTrue("打分不该是无穷", Float.isFinite(first));

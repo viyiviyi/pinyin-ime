@@ -4,13 +4,14 @@ package com.dsh.pinyin.engine;
  * 端侧模型的形状。所有尺寸集中在这里，参数量一眼可见，也便于 Python 预训练
  * 脚本和 Java 推理代码保持同一套数字。
  *
- * 模型是**字级语言模型**：给定前面几个 token，给当前位置每一个可能 token 打分。
+ * 模型是**字级语言模型**：给定前面若干 token，给当前位置每一个可能 token 打分。
  *
- *   token 嵌入     CHARS × EMBED           = 7000 × 192 = 1,344,000
- *   token 输出向量  CHARS × HIDDEN          = 7000 × 448 = 3,136,000
- *   隐层           INPUT × HIDDEN + HIDDEN = 1152 × 448 + 448 = 516,544
- *   ------------------------------------------------------------
- *   合计                                           4,996,544 ≈ 5.0M
+ *   token 嵌入（与输出绑定共用一份）  CHARS × DIM        = 1,456,000
+ *   Q/K/V/O 四个投影                 4 × DIM × DIM      =   173,056
+ *   前馈两个矩阵（无偏置）            2 × DIM × FFN      =   346,112
+ *   LayerNorm                        3 × 2 × DIM        =     1,248
+ *   ------------------------------------------------------------------
+ *   合计                                                 1,976,416 ≈ 1.98M
  *
  * 它**不产生候选**。候选是解码器算出来的：把拼音串切成一串音节位置，每个位置
  * 给出"这个拼音可能是哪些字"（打 zhong 就是 zhong 底下那几十个字，打首字母 z
@@ -21,10 +22,9 @@ package com.dsh.pinyin.engine;
  * 「我们组的项目代号」），词级模型对表外词只能返回 0 分。字级没有这个问题 ——
  * 任何汉字都能映射到字表里的一个槽位，拼出来就是有意义的向量。
  *
- * 和上一版（0.5M）的区别，一是变大，二是**看得到语序**。上一版的输入是
- * "上一个词的字嵌入均值"，均值对词序不敏感，README 里如实记着「天气」和
- * 「气天」拿到同样的分数；这一版把前 WINDOW 个 token 的嵌入按位置拼起来，
- * 顺序不同就是不同的输入。
+ * 上下文是**按句滑动**的：最多看前 {@link #MAX_SENTENCES} 句，只有新收一句时
+ * 最旧那句才滑走，句内打字一次都不重算。形状与文件布局的完整说明见
+ * {@code MODEL-REFACTOR.md} 第 3 节。
  */
 public final class ModelConfig {
 
@@ -37,23 +37,57 @@ public final class ModelConfig {
      */
     public static final int CHARS = 7000;
 
-    /** token 嵌入维度。 */
-    public static final int EMBED = 192;
+    // ------------------------------------------------ 现行：按句滑动的注意力 ----
+    //
+    // 1 层注意力、d = 208、4 头、RoPE，嵌入与输出**绑定共用一份**。
+    //
+    // 为什么是 1 层：单层下 K/V 只由各 token 自己的嵌入算出，滑窗时直接丢掉
+    // 最旧那句的 K/V 行即可，**不必重算**。两层及以上，第 2 层的 K/V 依赖第 1
+    // 层的输出、而第 1 层已经混了上文，删掉前面就必须把后面整段重算；按
+    // "每 15~25 字滑一次"的频率，多层会把代价放大。
+    //
+    // 为什么 RoPE：不占参数，而且是**相对位置** —— 丢掉最旧那句时，剩下几句
+    // 的位置含义不会漂移。绝对位置编码在这里会出问题。
+    //
+    // 为什么权重绑定：不绑定的话光嵌入加输出头就 2.9M，压不到 2M。
 
-    /** 隐层宽度。 */
-    public static final int HIDDEN = 448;
+    /** 注意力维度 d。 */
+    public static final int DIM = 208;
+
+    /** 注意力头数。 */
+    public static final int HEADS = 4;
+
+    /** 每头维度。写成字面量，Python 侧是从本文件里解析数字的，不接受表达式。 */
+    public static final int HEAD_DIM = 52;
+
+    /** 层数。见上面「为什么是 1 层」。 */
+    public static final int LAYERS = 1;
+
+    /** 前馈隐层宽度。 */
+    public static final int FFN = 832;
 
     /**
-     * 上下文窗口：看前面几个 token。
+     * 上下文最多包含几句。
      *
-     * 6 是被两件事共同定下来的：短了学不到成句的接法（中文里"因为…所以"
-     * 这类搭配能跨四五个字），长了参数就得从字表那边挪过来。窗口每加一格，
-     * 隐层的输入维度就多 EMBED 维，W1 跟着涨。
+     * 这是模型的窗口边界：只有**新收一句**时最旧那句才滑走，也只有那一刻才动
+     * K/V 缓存；句内打字一次都不重算。语料中位 23 字/句，三句约 69 字。
      */
-    public static final int WINDOW = 6;
+    public static final int MAX_SENTENCES = 3;
 
-    /** 隐层输入维度：前 WINDOW 个 token 的嵌入按位置拼接。 */
-    public static final int INPUT = WINDOW * EMBED;
+    /** RoPE 的基频。训练与推理必须是同一个数。 */
+    public static final int ROPE_BASE = 10000;
+
+    /**
+     * LayerNorm 的 eps。训练与推理必须是同一个数。
+     *
+     * <p>预训练脚本从本文件里解析这个值，不自己写一份 —— 差了就是"模型好像
+     * 变笨了"这类不报错的错。
+     */
+    public static final float LAYER_NORM_EPS = 1e-6f;
+
+    /** gelu 用 tanh 近似时的两个常数，同样必须和训练侧一致。 */
+    public static final float SQRT_2_OVER_PI = 0.7978845608028654f;
+    public static final float GELU_CUBIC = 0.044715f;
 
     /** 未知 token 的槽位下标。 */
     public static final int UNKNOWN = CHARS - 1;
@@ -64,11 +98,29 @@ public final class ModelConfig {
     private ModelConfig() {
     }
 
-    /** 参数总量。 */
-    public static long paramCount() {
-        long embed = (long) CHARS * EMBED;
-        long out = (long) CHARS * HIDDEN;
-        long hidden = (long) INPUT * HIDDEN + HIDDEN;
-        return embed + out + hidden;
+    /**
+     * 模型的参数总量。
+     *
+     *   token 嵌入（与输出绑定共用一份）  CHARS × DIM        = 1,456,000
+     *   Q/K/V/O 四个投影                 4 × DIM × DIM      =   173,056
+     *   前馈两个矩阵（无偏置）            2 × DIM × FFN      =   346,112
+     *   LayerNorm：注意力前、前馈前、输出前，各带 gain 与 bias
+     *                                    3 × 2 × DIM        =     1,248
+     *   ------------------------------------------------------------------
+     *   合计                                                 1,976,416 ≈ 1.98M
+     *
+     * 前向（pre-norm，1 层）：
+     *   h = E[t]
+     *   a = Attention(Wq·LN1(h), Wk·LN1(h), Wv·LN1(h))      q/k 施加 RoPE
+     *   h = h + Wo·a
+     *   h = h + Wf2 · gelu(Wf1 · LN2(h))
+     *   out = LNF(h)
+     */
+    public static long attentionParamCount() {
+        long embed = (long) CHARS * DIM;
+        long attn = 4L * DIM * DIM;
+        long ffn = 2L * DIM * FFN;
+        long norm = 3L * 2L * DIM;
+        return embed + attn + ffn + norm;
     }
 }
