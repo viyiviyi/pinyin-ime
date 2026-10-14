@@ -168,11 +168,30 @@
 `JAVA_HOME=<项目>\tools-cache\jdk17`、`GRADLE_USER_HOME=<项目>\tools-cache\gradle-home`、
 gradle 在 `tools-cache\gradle-8.7\bin\gradle.bat`，用 `-p <项目根>`。不设 `JAVA_HOME` 会报 "no 'java' command"。
 
+### ②.5 语料带文档标记（让"连续的句子"可识别）—— **已完成**
+
+**用户拍板（原话）**：「肯定是连续的才有意义。而且也是滑动的，也就是同一句会作为开始一句训练，也会作为第二句训练，要不然一样是废物。」
+
+所以训练样本的上下文必须是**同一篇文档里真正连续的句子**，而且**以句为单位滑窗**：同一句既当第一句、也当第二句、第三句各训一遍。
+
+`corpus-mixed.txt` 的行格式随之变成：
+
+    文档标识 <TAB> 句序号 <TAB> 句子正文
+
+- **文档标识**：维基条目是 `w<条目序号>`，Tatoeba 是 `t<行号>`。标识一变就换了一篇文档，两句之间没有任何上下文关系。
+- **句序号**：按**切句结果**编号（`good_sentence` 过滤之前），所以被丢掉的句子会在序号上留下缺口，训练端据此分辨「真的挨着」和「中间那句被丢了」。
+
+同时去掉了写出前的全局乱序 `rng.shuffle(sentences)` —— 它会把同一篇文档的句子打散，文档边界随之失效。
+
+**验证**：把 `--mix-rate` 设为 0，新旧脚本各跑一遍，新脚本输出**去掉前两列后与旧脚本逐行相同**（1,341,319 行排序后完全一致）—— 证明只加了前缀，句子一个字没动。
+
+现在的正式语料：**1,337,403 行 / 32,422,577 字 / 94.1 MB / 146,500 篇文档**，最长一篇 2,547 句，其中插了英文的 388,682 行。
+
 ### ③ 注意力模型训练脚本 + 重训 —— 待做
 
 重写 `tools/dict/pretrain.py`（或另起一个），输出格式与 `ModelSerializer.java` 对齐（要升版本号）。
 
-**待用户拍板的岔口**：训练样本的窗口是「**同一篇文档里连续的 1~3 句**」还是「随机抽 1~3 句拼起来」？前者才是真实上下文，但现在 `corpus-mixed.txt` 一行一句平铺，**文档边界已丢**。要前者的话得让 `build_corpus.py` 在行尾多写一个来源标记 —— 那会改语料格式，需要用户点头。**不要擅自决定。**
+**窗口已定（不要再问）**：同一篇文档里**连续的** 1~3 句，且**以句为单位滑窗** —— 随机选一句当窗口的最后一句，再往前取 0~2 句，这样同一句会分别以「最后一句 / 中间句 / 第一句」的身份进过训练。**不要随机抽不相干的句子拼起来。**
 
 ### ④ 推理端改成 KV 缓存 + 增量解码 —— 待做
 
@@ -201,5 +220,5 @@ gradle 在 `tools-cache\gradle-8.7\bin\gradle.bat`，用 `-p <项目根>`。不�
 - 构建：`cd C:\apps\dsh_workspace\pinyin-ime; powershell -NoProfile -File tools\build.ps1`（含 `:app:testDebugUnitTest` + `assembleRelease`；产物在 `dist\pinyin-ime-<版本>-release.apk`）。工具链走 `tools-cache` 目录联接（JDK17 + Gradle 8.7 + SDK platform-34）。
 - 测试：内核 `engine/` + Android 层 `app/`，共约 370 项。
 - 语料源文件都在本地，`build_corpus.py` 不需要网络，跑一次约 60 秒。
-- **本轮改动全部未 commit**：`tools/dict/build_corpus.py`、`tools/dict/data/corpus-mixed.txt`（语料在 `.gitignore` 里）、以及下面这条。
-- **另有一个无关的未提交改动**：`app/src/main/java/com/dsh/pinyinime/PinyinInputMethod.java` —— 候选条滚动位置在输入/退格时归零（用户报的输入体验问题）。已编译、180 项 Android 测试全过、APK 已产出（`dist/pinyin-ime-1.0.77-release.apk`，19117.8 KB）。用户已确认**保留**"滑动候选条即进编辑模式"这个行为，不要取消。
+- **①② 与语料标记都已 commit**：`e0f5d86`（候选条滚动归零）、`2ee6175`（语料切句 + `SentenceRules`）、`8a73689`（本文档）、`0c7a1ee`（语料带文档标记）。语料文件本身在 `.gitignore` 里，不入库。
+- 候选条的「滑动即进编辑模式」行为，用户已确认**保留**，不要取消。
