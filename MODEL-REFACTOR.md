@@ -80,6 +80,59 @@
 
 **在线训练砍掉的后果**：现在手机上是**真在做在线训练**（每上屏一个词对每个字更新一次，`NeuralRanker.learn` + 采样 softmax，写回 `getFilesDir()/pinyin.model`）。新架构下绑定权重意味着没有便宜的输出头可单独更新，所以**改成只做推理**，在线学习全部交给现有的几本账：应用内词频（权重 1.2）、纠错账本（2.0）、否定惩罚、词对账本（联想）、用户词条（8.0）。
 
+### 3.1 形状常量（已落地）
+
+写进 `engine/.../ModelConfig.java`，预训练脚本从该文件解析，不接受各写一份：
+
+| 常量 | 值 | 含义 |
+|---|---|---|
+| `CHARS` | 7000 | token 表大小，最后一个槽位留给未知字符 |
+| `DIM` | 208 | 注意力维度 d |
+| `HEADS` | 4 | 头数 |
+| `HEAD_DIM` | 52 | 每头维度 |
+| `LAYERS` | 1 | 层数 |
+| `FFN` | 832 | 前馈隐层宽度 |
+| `MAX_SENTENCES` | 3 | 上下文最多几句 |
+| `ROPE_BASE` | 10000 | RoPE 基频 |
+
+前向（pre-norm，1 层）：
+
+```
+h   = E[t]
+a   = Attention(Wq·LN1(h), Wk·LN1(h), Wv·LN1(h))     q/k 施加 RoPE
+h   = h + Wo·a
+h   = h + Wf2 · gelu(Wf1 · LN2(h))
+out = LNF(h)
+```
+
+`ModelConfig.attentionParamCount()` 的分项：嵌入 1,456,000 + QKV/O 173,056 + FFN 346,112 + LN 1,248 = **1,976,416 ≈ 1.98M**。
+
+### 3.2 模型文件格式 v6（两侧契约，写死）
+
+大端。文件头之后按**固定顺序**依次是 float32 数组，没有名字也没有长度前缀，顺序错一个就全体错位。
+
+| 顺序 | 名称 | 形状 | 说明 |
+|---|---|---|---|
+| 头 | magic | 4 字节 | `PYM1` |
+| 头 | version | short | **6** |
+| 头 | tokenCount | int | 7000 |
+| 头 | vocabHash | long | 见下 |
+| 1 | `E` | CHARS × DIM | 嵌入；输出头**共用它的转置** |
+| 2 | `Wq` | DIM × DIM | |
+| 3 | `Wk` | DIM × DIM | |
+| 4 | `Wv` | DIM × DIM | |
+| 5 | `Wo` | DIM × DIM | |
+| 6 | `ln1_g` | DIM | 注意力前的 LayerNorm gain |
+| 7 | `ln1_b` | DIM | 同上 bias |
+| 8 | `Wf1` | FFN × DIM | |
+| 9 | `Wf2` | DIM × FFN | |
+| 10 | `ln2_g` | DIM | 前馈前的 gain |
+| 11 | `ln2_b` | DIM | 同上 bias |
+| 12 | `lnf_g` | DIM | 输出前的 gain |
+| 13 | `lnf_b` | DIM | 同上 bias |
+
+**vocabHash 的算法改了一处**：原本混入的是 `ModelConfig.WINDOW`，现在混入 `ModelConfig.MAX_SENTENCES`（理由不变：窗口一形状一变，权重就不能再被信任）。版本号从 5 升到 6，旧模型一律拒绝加载，输入法降级到纯词频。
+
 ---
 
 ## 4. 候选打分（现状，重构时不要动的部分）
@@ -104,17 +157,18 @@
 
 | 文件 | 作用 |
 |---|---|
-| `engine/.../ModelConfig.java` | 模型形状：`CHARS=7000` `EMBED=192` `HIDDEN=448` `WINDOW=6` `INPUT=1152` `UNKNOWN=6999` |
-| `engine/.../NeuralRanker.java` | 推理与**在线训练**：`embed`/`outVec`/`w1`/`b1`；`context()` = `tanh(W1·x+b1)`；`score(tok)` = `dot(outVec[tok], h)`；`learn()` = 采样 softmax |
-| `engine/.../ModelSerializer.java` | 模型文件格式：magic `PYM1`、**version 5 = float32**（注释写着 3 及以前是 int8，"那个体积是用不着的"） |
-| `engine/.../SentenceDecoder.java` | 整句解码：`BEAM=8`、`MAX_SEGMENT=6`、`WORD_LIMIT=60`；**缓存 key 是整个输入串** |
+| `engine/.../ModelConfig.java` | 模型形状：`CHARS=7000` `DIM=208` `HEADS=4` `HEAD_DIM=52` `LAYERS=1` `FFN=832` `MAX_SENTENCES=3` `ROPE_BASE=10000` `UNKNOWN=6999` |
+| `engine/.../NeuralRanker.java` | 推理：一层注意力前向 + **父子链 K/V 缓存**（`Context` 节点带 key/value/惰性 hidden）；`score(ctx, tok)` = `E[tok] · out(ctx)`；**在线训练已删除** |
+| `engine/.../ModelSerializer.java` | 模型文件格式：magic `PYM1`、**version 6**（1 层注意力，13 块权重按固定顺序；v5 及以前一律拒绝加载） |
+| `engine/.../SentenceDecoder.java` | 整句解码：`BEAM=8`、`MAX_SEGMENT=6`、`WORD_LIMIT=60`；`Path` 携带 `NeuralRanker.Context`，相同前缀天然是同一个节点，不再单独做上下文缓存 |
+| `engine/.../SentenceRules.java` | 分句与上下文窗口：`MIN_LEN=15` `MAX_LEN=50` `BOUNDARY`；`split()` 训练与推理共用，`window()` 给推理取最后三句（末尾残段也留） |
 | `engine/.../LearningStore.java` | 几本账；纠错 key = `contextKey(precedingText, pinyin)` = **上屏文本尾 2 字 + 整串拼音**（`CONTEXT_CHARS=2`） |
-| `engine/.../ImeEngine.java` | `commit(input, word)` 的 `input` 是**触发这次选择的整串拼音**（纠错表按它索引） |
-| `tools/dict/build_corpus.py` | 语料构建（**已改**，见 §6） |
-| `tools/dict/pretrain.py` | 预训练（**待重写**）：token 级 LM、语料 564,080 句 / 3192 万 token、长度 6 滑窗 |
-| `app/.../PinyinInputMethod.java` | Android 层，候选栏与上屏 |
+| `engine/.../ImeEngine.java` | `commit(input, word)` 的 `input` 是**触发这次选择的整串拼音**；`contextTokens()` 把上屏文本的最后三句转成模型上下文 |
+| `tools/dict/build_corpus.py` | 语料构建（**已改**，见 §6 ①）；输出「文档标识 TAB 句序号 TAB 句子」 |
+| `tools/dict/pretrain.py` | 预训练（**已重写**）：注意力 LM、按句滑窗样本（同一篇文档连续 1~3 句）、导出 v6 |
+| `app/.../PinyinInputMethod.java` | Android 层，候选栏与上屏；模型只读，不再写回 |
 
-**模型文件现状**：`app/src/main/assets/pinyin.model` = 19,986,194 字节（`PYM1` v5，tokenCount 7000，负载 4,996,544 个 float32 = **4,996,544 ≈ 5.0M 参数**）。
+**模型文件现状**：`app/src/main/assets/pinyin.model` = 7,905,682 字节（`PYM1` v6，tokenCount 7000，负载 1,976,416 个 float32 = **1,976,416 ≈ 1.98M 参数**）。旧 v5 模型备份在 `tools/dict/.probe/pinyin.model.v5bak`。
 
 ---
 
@@ -187,17 +241,29 @@ gradle 在 `tools-cache\gradle-8.7\bin\gradle.bat`，用 `-p <项目根>`。不�
 
 现在的正式语料：**1,337,403 行 / 32,422,577 字 / 94.1 MB / 146,500 篇文档**，最长一篇 2,547 句，其中插了英文的 388,682 行。
 
-### ③ 注意力模型训练脚本 + 重训 —— 待做
+### ③ 注意力模型训练脚本 + 重训 —— **已完成**
 
-重写 `tools/dict/pretrain.py`（或另起一个），输出格式与 `ModelSerializer.java` 对齐（要升版本号）。
+`tools/dict/pretrain.py` 整个按新架构重写：1 层注意力、d=208、4 头、RoPE、嵌入与输出绑定、pre-norm；输出 v6 格式。
 
-**窗口已定（不要再问）**：同一篇文档里**连续的** 1~3 句，且**以句为单位滑窗** —— 随机选一句当窗口的最后一句，再往前取 0~2 句，这样同一句会分别以「最后一句 / 中间句 / 第一句」的身份进过训练。**不要随机抽不相干的句子拼起来。**
+**窗口（用户拍板，不要再问）**：同一篇文档里**连续的** 1~3 句，且**以句为单位滑窗** —— 每篇文档从每一个句子起往后取连续 1~3 句，同一句因此会分别以「第一句 / 第二句 / 第三句」的身份进过训练。**不要随机抽不相干的句子拼起来。**
 
-### ④ 推理端改成 KV 缓存 + 增量解码 —— 待做
+样本：146,477 篇文档 / 1,337,403 句 / 32,422,577 token；样本 1,337,403 条（1 句 146,477、2 句 118,328、3 句 1,072,598）。验证集**按文档切**（1464 篇 / 12,851 条），不能按句切 —— 同篇相邻句一边训练一边验证会把损失压低。
 
-- `NeuralRanker` → 注意力前向 + 按句 KV 缓存；
-- 解码器不再每次从头跑整串 beam，改成**保留前缀状态、只扩新增音节**（注意：追加字母会改变前面的切分，比如 `xian` 是 `xi'an`，再加 `g` 变成 `xiang`；能安全保留的是「离新字母至少 6 个字母远」的那一段）；
-- 验收：拿 `decoder-profile-report` 的同一组输入量前后每键前向次数与耗时。
+训练结果（产物 `tools/dict/.probe/lm-v6.model`）：20,000 步、batch 64，验证损失 3.7373 → **3.0826**，困惑度 **21.8**；用时 1404 秒。参数量 1,976,416 / 7,905,682 字节。
+
+**已知不足**：训练量只够把语料过一遍（20,000 × 64 = 128 万样本 vs 133.7 万条）。速度 14.4 步/秒，瓶颈在 CPU 侧的样本装配（每个 batch 现拼 token），不是 GPU。再想提升应该先把样本装配向量化，而不是改架构。
+
+### ④ 推理端改成 KV 缓存 + 增量解码 —— **已完成**
+
+- `NeuralRanker` 换成一层注意力前向，`Context` 是父子链上的一个节点（parent + token + position + key + value + 惰性 hidden）。同一个 (父节点, token) 复用同一个节点，所以 beam 里共享前缀的路径连前缀的 K/V 都是同一份；`extend()` 只算新节点自己的 K/V，要打分时才算最后一位的整层输出。**在线训练（`learn` + 采样 softmax）已整个删除。**
+- 解码器：`Path` 的 `int[] history` 换成 `Context`；`run()` 里原来的 `contextCache` 删掉 —— 相同 token 串本来就拿到同一个节点，缓存由链自己承担。
+- `ModelSerializer` 升到 v6，13 块权重按 §3.2 的固定顺序读写，vocabHash 混入的字节从 `WINDOW` 换成 `MAX_SENTENCES`；v5 及以前一律拒绝加载、降级到纯词频。
+- `ImeEngine` 的上下文从"上一个词的字"（≤6 token）换成"已上屏文本的最后三句"（`contextTokens()`，句间补空格与训练样本同形）；`precedingText` 加 400 字上限；新增 `SentenceRules.window()`（末尾残段也留 —— 用户刚打的那几个字就是最要紧的上文）。
+- Android 侧：模型**只读**，`saveNow()` 不再写模型（写出去只会是刚加载的那份），也不再从 `getFilesDir()/model.bin` 读旧模型（那是旧版在线训练留下的 v5 文件，加载必然失败）。
+
+**一条实测定下来的口径**：一个字都没上屏时上下文是空数组、模型不表态。塞一个空格当起点会让打 `w` 的第一名从「我」变成「为」，并把无上下文时的排序质量从纯词频的 86.4% 拉低到 79.0% —— 语料里空格只出现在句与句之间，"开头就是空格"是模型没见过的输入。
+
+**验收**：engine 164 + app 231 = 395 条单元测试全部通过（BUILD SUCCESSFUL in 26m 30s，退出码 0）；各项质量报告见 ⑤。
 
 ### ⑤ 端到端验收与出包 —— 待做
 

@@ -16,8 +16,8 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.77**（`versionCode 78`） |
-| 测试 | **384 个**（engine 153 + Android 层 231），全绿 |
+| 当前版本 | **1.0.78**（`versionCode 79`） |
+| 测试 | **395 个**（engine 164 + Android 层 231），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
@@ -25,7 +25,7 @@
 装到手机（同一个 keystore，可以直接覆盖安装）：
 
 ```
-adb install -r X:\apks\pinyin-ime-1.0.77-release.apk
+adb install -r X:\apks\pinyin-ime-1.0.78-release.apk
 ```
 
 ---
@@ -59,6 +59,7 @@ adb install -r X:\apks\pinyin-ime-1.0.77-release.apk
 | 1.0.75 | **修真机崩溃**：落盘线程遍历词库/账本/槽位表/剪贴板时被主线程改动，抛 `ConcurrentModificationException`（1.0.73 就在） | 见 git log |
 | 1.0.76 | 在 Genymotion 上逐项实测此前没验过的界面行为（键盘 / 候选条 / 横屏 / 光标面板与替换 / 剪贴板 / 崩溃日志），并把点击热区与可见范围对照了一遍。**本轮没有发现需要修的代码问题**，改动只有版本号与文档 | 见 git log |
 | 1.0.77 | **重定自造词库的生成口径**：单字不进（下限 2 字）、连续打满 3 次才生效（前两次只计数）、一次上屏的整串自己算一个候选（这条路原来是断的）、拼接路径挡掉「报单报单」这类重复串；上限收到 10 字；设置页把"自造词"和"应用内最常打的词"标清楚 | 见 git log |
+| 1.0.78 | **语言模型换成按句滑动的 1 层注意力**：参数量 5.0M → 1.98M（嵌入与输出绑定共用一份），上下文从"固定 6 个字"换成"最多 3 句、按句滑动"；语料按停顿标点归一重切并按文档打标记；推理端换成父子链 K/V 缓存；**在线训练整个砍掉**，模型改为只读 | 见 git log |
 
 > 说明：1.0.69 那次是用户当场报的紧急修复，改完直接修、验证、出包，
 > **没有建计划树节点**（别的版本都有）。这里补记，免得以后翻计划树以为漏了一版。
