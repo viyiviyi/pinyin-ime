@@ -350,10 +350,13 @@ public class ImeEngineTest {
             engine.commit("shi", right);
         }
 
-        engine.setPrecedingText("下面");
         // 只看纠错带来的加成。上面那些 commit 会把"上一个词"设上，于是随机初始化
         // 的模型开始参与打分，把要观察的东西搅浑 —— 这里把它清掉。
+        //
+        // 顺序不能反：setPreviousWord(null) 现在会把 precedingText 一并清掉
+        // （模型的上下文读的就是它），所以要先清"上一个词"，再把上文设回去。
         engine.setPreviousWord(null);
+        engine.setPrecedingText("下面");
 
         // 先确认账本本身记对了，再看排序
         assertTrue("想要的词该有纠错加成，实际 "

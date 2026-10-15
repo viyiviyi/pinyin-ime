@@ -406,6 +406,10 @@ public final class ImeEngine {
      */
     public void setPreviousWord(String word) {
         lastCommittedWord = word;
+        // 模型看的上文是"已经上屏的文本"（precedingText），不是 lastCommittedWord
+        // （那个只服务联想）。这里不把它接上，模型就完全看不到这个上下文 ——
+        // 排序评估会得出"喂不喂上文一个样"的假结论（实测：两行数字一模一样）。
+        setPrecedingText(word);
         suggestCacheKey = null;
         decoder.invalidate();
     }
