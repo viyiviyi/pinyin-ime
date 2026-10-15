@@ -54,6 +54,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.io.Reader;
@@ -118,6 +119,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final String FILE_LEARNING = "learning.txt";
     private static final String FILE_APPS = "apps.txt";
     private static final String FILE_USER_DICT = "userdict.txt";
+    /** 在线学习之后的模型权重。出厂那份在 assets 里改不了，所以另存一份在这儿。 */
+    private static final String FILE_MODEL = "model.bin";
     private static final String FILE_CLIPBOARD = "clipboard.txt";
     /**
      * 收藏单独一个文件。
@@ -796,7 +799,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 try {
                     try (InputStream dictIn = getAssets().open("pinyin.dict");
                          InputStream englishIn = openEnglishInput()) {
-                        created = ImeEngine.create(dictIn, null, englishIn, readFuzzySetting());
+                        // 先试一次**出厂模型**再放弃：上面失败的很可能是在线学出来的
+                        // 那一份（写到一半被杀、或者词库换了导致校验不过），而出厂那份
+                        // 是随包发的、不会坏。真不行才退回纯词频。
+                        created = ImeEngine.create(dictIn, openFactoryModel(), englishIn,
+                                readFuzzySetting());
                     }
                 } catch (Exception fatal) {
                     failure = fatal.getMessage() == null
@@ -831,14 +838,28 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 内置的预训练模型。没有它也照样能跑，引擎退回纯词频排序。
+     * 模型权重。**优先读应用私有目录里那份**：1.0.84 起模型会在线学习（把用户
+     * 打过的词教给输出矩阵），学到的东西写在私有目录；读不到、或者读坏了，才退回
+     * assets 里的出厂模型。
      *
-     * <p>这里原先还会优先读 {@code getFilesDir()/model.bin} —— 旧版在设备上做在线训练，
-     * 把练出来的权重写在那儿。在线训练砍掉之后模型只读不写，那个文件即使还在设备上，
-     * 也是旧格式（v5，嵌入与输出是两张表），加载必然失败；留着它只会每次启动白读
-     * 几十兆、再走一遍降级。
+     * 为什么这么排：出厂模型在 assets 里是只读的、改不了，所以在线的更新必须另存
+     * 一份。而私有目录那份可能是坏的（写到一半被杀、或者换了词库导致校验不过），
+     * 所以它只是"首选"，不是唯一。
      */
     private InputStream openModelInput() {
+        File trained = new File(getFilesDir(), FILE_MODEL);
+        if (trained.isFile()) {
+            try {
+                return new FileInputStream(trained);
+            } catch (IOException e) {
+                Log.w(TAG, "读不出在线学出来的模型，退回出厂模型", e);
+            }
+        }
+        return openFactoryModel();
+    }
+
+    /** assets 里那份出厂模型。没有它也能跑，引擎会退回纯词频排序。 */
+    private InputStream openFactoryModel() {
         try {
             return getAssets().open("pinyin.model");
         } catch (IOException e) {
@@ -944,9 +965,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             // 只有这一处 synchronized，没有任何一个写入方去拿这把锁，它连一次互斥
             // 都没产生过（见 PROGRESS.md）。
             //
-            // 模型权重现在也不写在这里了：在线训练已经砍掉（嵌入与输出绑定共用一份，
-            // 没有便宜的输出头可单独更新），模型只读不写，再存一遍只是把刚加载的那份
-            // 原样写回去，白写 8 MB。
+            // 模型权重现在**要**写在这里了：1.0.84 把嵌入与输出解绑，在线学习只更新
+            // 输出矩阵的那几行，所以模型不再是只读的，学到的东西得存下来。
+            // 出厂那份在 assets 里改不了，这里写的是同目录下的副本。
             //
             // 真正要存的是下面这几份"按词统计"的数据：它们和主线程的写入是**结构性**
             // 冲突，遍历到一半被改就会抛 ConcurrentModificationException（1.0.73 的
@@ -970,6 +991,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                         new FileOutputStream(userDictFile), "UTF-8")) {
                     target.userDictionary().save(writer);
                 }
+                writeModelAtomically(target, new File(getFilesDir(), FILE_MODEL));
                 try (Writer writer = new OutputStreamWriter(
                         new FileOutputStream(clipboardFile), "UTF-8")) {
                     clipboardHistory.save(writer);
@@ -988,6 +1010,33 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private void scheduleSave() {
         handler.removeCallbacks(saveTask);
         handler.postDelayed(saveTask, SAVE_DELAY_MS);
+    }
+
+    /**
+     * 把在线学出来的模型权重写进私有目录，**先写临时文件再改名**。
+     *
+     * 为什么要绕这一步：直接往目标文件写的话，写到一半被杀（用户清后台、系统回收）
+     * 就会留下一个半截的模型。下次启动读它必然失败 —— 那比"没有在线学习"还糟，
+     * 用户会看到排序突然变差而且回不去。改名在同一个目录里是原子的：读到的要么是
+     * 上一版完整的文件，要么是这一版完整的文件。
+     */
+    private void writeModelAtomically(ImeEngine target, File file) {
+        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+        try {
+            try (OutputStream out = new FileOutputStream(tmp)) {
+                ModelSerializer.save(target.ranker(), target.vocabulary(), out);
+            }
+            if (!tmp.renameTo(file)) {
+                Log.w(TAG, "模型改名失败，这次不存");
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "模型存盘失败，忽略", e);
+        } finally {
+            if (tmp.isFile() && !tmp.equals(file)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        }
     }
 
     // ------------------------------------------------------------ 界面 ----

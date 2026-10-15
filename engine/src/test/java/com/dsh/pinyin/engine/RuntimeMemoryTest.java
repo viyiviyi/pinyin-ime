@@ -126,7 +126,7 @@ public class RuntimeMemoryTest {
 
         entries = engine.dict().entries().size();
         chars = engine.vocabulary().size();
-        long paramBytes = ModelConfig.attentionParamCount() * 4L;
+        long paramBytes = ModelConfig.paramCount() * 4L;
 
         long dictKb = kb(stage[1] - stage[0]);
         long vocabKb = kb(stage[2] - stage[1]);
@@ -141,7 +141,7 @@ public class RuntimeMemoryTest {
         sb.append(String.format("② ＋字表（%d 字）               %6d KB%n", chars, vocabKb));
         sb.append(String.format("③ ＋模型权重                    %6d KB%n", modelKb));
         sb.append(String.format("   权重是 %d 个 float32 参数，文件 %d KB，载入后 %d KB（%.2f 倍）%n",
-                ModelConfig.attentionParamCount(), kb(fileModel), modelKb,
+                ModelConfig.paramCount(), kb(fileModel), modelKb,
                 (double) modelKb / Math.max(1, kb(fileModel))));
         sb.append(String.format("④ ＋音节树、候选池、各种索引    %6d KB%n", indexKb));
         sb.append(String.format("   ────────────────────────────────────%n"));

@@ -144,6 +144,15 @@ public final class ImeEngine {
      * 挣回前排。位置是挣的，不是谁出生就占住的。
      */
     private static final int USE_STEP = 5000;
+
+    /**
+     * 在线学习的步长（只作用于模型的输出矩阵，见 {@link NeuralRanker#learn}）。
+     *
+     * 这个数要小心：大了会把出厂训练学到的东西一课一课擦掉（"学了就忘"），
+     * 小了用户看不见任何变化。配着"更新后把那一行的长度缩回去"，实测打几次
+     * 就能把一个词的位置提上来，同时常用字、词序那些出厂指标不动。
+     */
+    private static final float ONLINE_LEARNING_RATE = 0.05f;
     /**
      * 纠错信号的权重给得比别的都高：用户"选了、删掉、又换了一个"是一次
      * 明确无误的表态，比"打过几次"这种统计信号可信得多，理应立刻见效。
@@ -2002,6 +2011,9 @@ public final class ImeEngine {
             learning.recordPair(lastCommittedWord, word);
         }
         lastCommitTime = now;
+        // 在线学习要在"把这个词接到上文后面"**之前**做：学的那一刻，上文里
+        // 不能已经有它自己，否则模型是在抄答案。
+        learnFromCommit(word);
         rememberComposition(input, rest, word, phoneticPinyin(word, selectedPinyinOf(word)));
         rememberPreceding(word);
         lastCommittedWord = word;
@@ -2173,6 +2185,34 @@ public final class ImeEngine {
      * 插树那一步必须**当场**做：解码器的成词加成是查用户词库的，这一步不做，
      * 用户会看到"刚打完的词，回头打首字母还是出不来"。
      */
+    /**
+     * 在线学习一步：把刚上屏的内容教给模型的输出矩阵。
+     *
+     * 逐字来：第一个字拿当前的已上屏文本当上文，第二个字拿"上文 + 第一个字"
+     * 当上文，依次类推 —— 这正是模型推理时看到的东西，学的是同一件事。
+     *
+     * **只动输出矩阵**（见 {@link NeuralRanker#learn}），嵌入和注意力层保持出厂
+     * 状态。1.0.78 把在线训练整个砍掉，是因为当时嵌入和输出绑在一起、动输出
+     * 等于动整张嵌入表；1.0.84 解绑之后这件事才重新变得便宜。
+     */
+    private void learnFromCommit(String word) {
+        if (word == null || word.isEmpty()) {
+            return;
+        }
+        int[] tokens = vocab.charsOf(word);
+        if (tokens.length == 0) {
+            return;
+        }
+        NeuralRanker.Context ctx = ranker.context(contextTokens());
+        for (int token : tokens) {
+            if (token < 0 || token >= ModelConfig.CHARS) {
+                continue;
+            }
+            ranker.learn(ctx, token, null, ONLINE_LEARNING_RATE);
+            ctx = ranker.extend(ctx, token);
+        }
+    }
+
     private void rememberPhrase(String pinyin, String word) {
         int count = userDict.record(pinyin, word);
         if (count == UserDictionary.MIN_COUNT) {

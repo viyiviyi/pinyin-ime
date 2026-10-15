@@ -37,13 +37,17 @@ public final class ModelSerializer {
      *   4         float32 直存，字级模型（一个词由它的字拼出来）
      *   5         token 级语言模型，多了字母数字标点 token，
      *             权重里不再有应用嵌入，改成"前 WINDOW 个 token 的窗口"
-     *   6         改成本版：1 层注意力（d=208、4 头、RoPE），嵌入与输出绑定
-     *             共用一份权重，窗口从"固定 6 个 token"换成"最多 3 句"
+     *   6         1 层注意力（d=208、4 头、RoPE），嵌入与输出绑定共用一份
+     *   7         改成本版：嵌入与输出**解绑**，多一块 CHARS × DIM 的输出矩阵 O，
+     *             参数量 1.98M → 3.43M。解绑是为了让模型能在线学习 —— 只更新 O
+     *             里被选中的那一行，嵌入和注意力层保持出厂状态。
+     *
+     * 从 6 升到 7 **不需要重训**：把 O 写成 E 的副本，前向结果和 v6 逐位相同。
      *
      * 版本对不上就直接拒绝加载，让输入法降级到纯词频，而不是让一批权重错位
      * 之后还一声不吭地跑起来。
      */
-    private static final int VERSION = 6;
+    private static final int VERSION = 7;
 
     private ModelSerializer() {
     }
@@ -88,6 +92,7 @@ public final class ModelSerializer {
         // 顺序必须和预训练脚本的 WEIGHT_ORDER 一模一样（见 MODEL-REFACTOR.md
         // §3.2）。错一个就全体错位，而且不报错，只是所有分数都变成乱的。
         writeFloats(out, model.tokenEmbed());
+        writeFloats(out, model.outputWeights());
         writeFloats(out, model.queryWeights());
         writeFloats(out, model.keyWeights());
         writeFloats(out, model.valueWeights());
@@ -131,6 +136,7 @@ public final class ModelSerializer {
 
         int dim = ModelConfig.DIM;
         float[] embed = new float[ModelConfig.CHARS * dim];
+        float[] output = new float[ModelConfig.CHARS * dim];
         float[] wq = new float[dim * dim];
         float[] wk = new float[dim * dim];
         float[] wv = new float[dim * dim];
@@ -145,6 +151,7 @@ public final class ModelSerializer {
         float[] lnfb = new float[dim];
 
         readFloats(in, embed);
+        readFloats(in, output);
         readFloats(in, wq);
         readFloats(in, wk);
         readFloats(in, wv);
@@ -158,7 +165,7 @@ public final class ModelSerializer {
         readFloats(in, lnfg);
         readFloats(in, lnfb);
 
-        return new NeuralRanker(tokenCount, embed, wq, wk, wv, wo,
+        return new NeuralRanker(tokenCount, embed, output, wq, wk, wv, wo,
                 ln1g, ln1b, wf1, wf2, ln2g, ln2b, lnfg, lnfb);
     }
 
@@ -185,7 +192,7 @@ public final class ModelSerializer {
     /** 存盘体积：每个参数 4 字节，外加文件头。 */
     public static long estimatedSizeBytes() {
         long header = MAGIC.length + 2 + 4 + 8;
-        return header + ModelConfig.attentionParamCount() * 4L;
+        return header + ModelConfig.paramCount() * 4L;
     }
 
     /** 供测试判断文件是否被截断。 */

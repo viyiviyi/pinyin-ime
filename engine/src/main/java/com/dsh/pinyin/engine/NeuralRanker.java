@@ -140,6 +140,17 @@ public final class NeuralRanker {
     private final int unknown;
 
     private final float[] embed;    // CHARS × DIM
+    /**
+     * 输出矩阵 CHARS × DIM。1.0.84 起和嵌入**解绑**。
+     *
+     * 解绑是为了能在线学习：用户上屏一个词之后，只把这一行往它该去的方向推一点
+     * （{@link #learn}），嵌入和注意力那几层保持出厂状态。绑在一起的时候动它等于
+     * 动整张嵌入表 —— 那是"学一个词、把别的手感也改了"。
+     *
+     * 出厂模型里 O 就是 E 的副本（见 ModelSerializer 的版本说明），所以解绑前后
+     * 前向结果逐位相同，不需要重训。
+     */
+    private final float[] output;   // CHARS × DIM
     private final float[] wq;       // DIM × DIM
     private final float[] wk;       // DIM × DIM
     private final float[] wv;       // DIM × DIM
@@ -182,6 +193,8 @@ public final class NeuralRanker {
         this.unknown = tokenCount - 1;
         Random rnd = new Random(seed);
         this.embed = randomArray(tokenCount * ModelConfig.DIM, 0.02f, rnd);
+        // 出厂模型里 O 是 E 的副本，这里也照做 —— 兜底路径和正常路径别长得不一样
+        this.output = this.embed.clone();
         this.wq = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
         this.wk = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
         this.wv = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
@@ -198,12 +211,14 @@ public final class NeuralRanker {
     }
 
     /** 从文件读出来的权重用这个构造：数组由 ModelSerializer 填。 */
-    NeuralRanker(int tokenCount, float[] embed, float[] wq, float[] wk, float[] wv, float[] wo,
+    NeuralRanker(int tokenCount, float[] embed, float[] output, float[] wq, float[] wk,
+                 float[] wv, float[] wo,
                  float[] ln1g, float[] ln1b, float[] wf1, float[] wf2,
                  float[] ln2g, float[] ln2b, float[] lnfg, float[] lnfb) {
         this.tokenCount = tokenCount;
         this.unknown = tokenCount - 1;
         this.embed = embed;
+        this.output = output;
         this.wq = wq;
         this.wk = wk;
         this.wv = wv;
@@ -354,7 +369,12 @@ public final class NeuralRanker {
     public static long debugContextCalls;
     public static long debugContextNanos;
 
-    /** 给一个 token 打分：它的嵌入与这个上文的输出向量做点积（权重绑定）。 */
+    /**
+     * 给一个 token 打分：**输出矩阵**里那一行与这个上文的输出向量做点积。
+     *
+     * 1.0.84 起和嵌入解绑。出厂时两行内容一样（所以结果和绑定版逐位相同），
+     * 但在线学习只推 {@code output} 这一边，嵌入保持出厂状态。
+     */
     public float score(Context ctx, int token) {
         if (ctx == null) {
             // 完全没有上文，连一个 token 都没有。模型没有可看的东西，返回 0
@@ -371,13 +391,13 @@ public final class NeuralRanker {
         float s3 = 0f;
         int i = 0;
         for (; i + 4 <= ModelConfig.DIM; i += 4) {
-            s0 += embed[base + i] * h[i];
-            s1 += embed[base + i + 1] * h[i + 1];
-            s2 += embed[base + i + 2] * h[i + 2];
-            s3 += embed[base + i + 3] * h[i + 3];
+            s0 += output[base + i] * h[i];
+            s1 += output[base + i + 1] * h[i + 1];
+            s2 += output[base + i + 2] * h[i + 2];
+            s3 += output[base + i + 3] * h[i + 3];
         }
         for (; i < ModelConfig.DIM; i++) {
-            s0 += embed[base + i] * h[i];
+            s0 += output[base + i] * h[i];
         }
         return (s0 + s1) + (s2 + s3);
     }
@@ -386,6 +406,70 @@ public final class NeuralRanker {
     public void scores(Context ctx, int[] tokens, float[] out) {
         for (int i = 0; i < tokens.length; i++) {
             out[i] = score(ctx, tokens[i]);
+        }
+    }
+
+    /**
+     * 在线学习一步：把 {@code token} 在输出矩阵里的那一行往"更像"的方向推一点，
+     * 同时把它旁边那几个抢位置的往下压。
+     *
+     * **只动输出矩阵，嵌入和注意力层一个字节都不碰。** 这是 1.0.84 解绑的全部理由：
+     * 一个词被上屏，说明"在这个上文之后它是对的"，那正是输出层该学的东西；而嵌入
+     * 一动，token 表对应的语义会跟着漂，别处的手感会被一起改掉。
+     *
+     * 推上去的总量和压下去的总量相等（正样本 rate、负样本各 rate/n），所以各行的
+     * 范数不会一路膨胀。
+     *
+     * @param negatives 负样本 token，调用方挑当前分最高的那几个别的候选最有效
+     * @param rate      步长。大了会"学了就忘"，小了看不见效果，实测值见 ImeEngine
+     */
+    public void learn(Context ctx, int token, int[] negatives, float rate) {
+        if (ctx == null || token < 0 || token >= tokenCount || rate <= 0f) {
+            return;
+        }
+        ensureOutput(ctx);
+        float[] h = ctx.hidden;
+        int base = token * ModelConfig.DIM;
+
+        // 更新前这一行的长度。更新完要把它缩放回同一个长度 —— **只转向、不变长**。
+        //
+        // 这一步是必需的：不做的话，一个反复上屏的词会让它那一行的模长一路涨，
+        // 最后它给什么上文都打高分，把别的手感全压死。老实现靠"负样本把那部分
+        // 压回去"来平衡，可负样本要挑得准；转向 + 归一更省事也更稳。
+        double before = 0;
+        for (int i = 0; i < ModelConfig.DIM; i++) {
+            double v = output[base + i];
+            before += v * v;
+        }
+        before = Math.sqrt(before);
+
+        for (int i = 0; i < ModelConfig.DIM; i++) {
+            output[base + i] += rate * h[i];
+        }
+        if (negatives != null && negatives.length > 0) {
+            float share = rate / negatives.length;
+            for (int neg : negatives) {
+                if (neg < 0 || neg >= tokenCount || neg == token) {
+                    continue;
+                }
+                int negBase = neg * ModelConfig.DIM;
+                for (int i = 0; i < ModelConfig.DIM; i++) {
+                    output[negBase + i] -= share * h[i];
+                }
+            }
+        }
+
+        double after = 0;
+        for (int i = 0; i < ModelConfig.DIM; i++) {
+            double v = output[base + i];
+            after += v * v;
+        }
+        after = Math.sqrt(after);
+        if (before > 1e-6 && after > 1e-6) {
+            float scale = (float) (before / after);
+            for (int i = 0; i < ModelConfig.DIM; i++) {
+                output[base + i] *= scale;
+            }
         }
     }
 
@@ -619,6 +703,10 @@ public final class NeuralRanker {
 
     float[] tokenEmbed() {
         return embed;
+    }
+
+    float[] outputWeights() {
+        return output;
     }
 
     float[] queryWeights() {

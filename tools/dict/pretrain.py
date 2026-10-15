@@ -84,11 +84,16 @@ GELU_CUBIC = 0.044715
 # LayerNorm 的 eps，Java 推理端必须用同一个数
 LAYER_NORM_EPS = 1e-6
 
-FORMAT_VERSION = 6
+FORMAT_VERSION = 7
 
 # 权重写出的**固定顺序**，Java 的 ModelSerializer 按同一顺序读。顺序错一个就
 # 全体错位，而且不报错 —— 只是所有分数都变成乱的。
-WEIGHT_ORDER = ('E', 'Wq', 'Wk', 'Wv', 'Wo',
+#
+# v7 起多了一块 'O'（输出矩阵）。**训练这边嵌入与输出仍然是绑定的**（forward
+# 里就是 h @ E.t()），导出时把同一份 E 写两遍 —— 两边内容一样，前向结果和绑定
+# 版逐位相同。解绑是给推理端的**在线学习**用的：端上只更新 O 那几行，训练这边
+# 不需要为它多学一份。
+WEIGHT_ORDER = ('E', 'O', 'Wq', 'Wk', 'Wv', 'Wo',
                 'ln1_g', 'ln1_b', 'Wf1', 'Wf2',
                 'ln2_g', 'ln2_b', 'lnf_g', 'lnf_b')
 
@@ -621,6 +626,10 @@ def write_model(path, params, tokens, max_sentences):
         f.write(struct.pack('>i', len(tokens) + 1))
         f.write(struct.pack('>q', tokens_hash(tokens, max_sentences)))
         for key in WEIGHT_ORDER:
+            if key == 'O':
+                # 训练时嵌入与输出绑定，导出时把 E 再写一遍当 O
+                f.write(np.asarray(params['E'], dtype='>f4').tobytes())
+                continue
             f.write(np.asarray(params[key], dtype='>f4').tobytes())
     os.replace(tmp, path)
     return os.path.getsize(path)

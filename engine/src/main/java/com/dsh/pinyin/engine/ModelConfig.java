@@ -6,12 +6,13 @@ package com.dsh.pinyin.engine;
  *
  * 模型是**字级语言模型**：给定前面若干 token，给当前位置每一个可能 token 打分。
  *
- *   token 嵌入（与输出绑定共用一份）  CHARS × DIM        = 1,456,000
+ *   token 嵌入                       CHARS × DIM        = 1,456,000
+ *   输出矩阵（1.0.84 起与嵌入解绑）    CHARS × DIM        = 1,456,000
  *   Q/K/V/O 四个投影                 4 × DIM × DIM      =   173,056
  *   前馈两个矩阵（无偏置）            2 × DIM × FFN      =   346,112
  *   LayerNorm                        3 × 2 × DIM        =     1,248
  *   ------------------------------------------------------------------
- *   合计                                                 1,976,416 ≈ 1.98M
+ *   合计                                                 3,432,416 ≈ 3.43M
  *
  * 它**不产生候选**。候选是解码器算出来的：把拼音串切成一串音节位置，每个位置
  * 给出"这个拼音可能是哪些字"（打 zhong 就是 zhong 底下那几十个字，打首字母 z
@@ -49,7 +50,10 @@ public final class ModelConfig {
     // 为什么 RoPE：不占参数，而且是**相对位置** —— 丢掉最旧那句时，剩下几句
     // 的位置含义不会漂移。绝对位置编码在这里会出问题。
     //
-    // 为什么权重绑定：不绑定的话光嵌入加输出头就 2.9M，压不到 2M。
+    // 1.0.84 起**嵌入与输出解绑**：多一份 CHARS × DIM 的输出矩阵，参数量从
+    // 1.98M 涨到 3.43M。解绑是为了让模型能**在线学习** —— 只更新输出矩阵里
+    // 被选中的那一行，嵌入和注意力层保持出厂状态。原来绑定是为了"压到 2M 以内"，
+    // 那条约束已经不需要了（用户明确说 3M 以内没问题）。
 
     /** 注意力维度 d。 */
     public static final int DIM = 208;
@@ -101,26 +105,28 @@ public final class ModelConfig {
     /**
      * 模型的参数总量。
      *
-     *   token 嵌入（与输出绑定共用一份）  CHARS × DIM        = 1,456,000
+     *   token 嵌入                       CHARS × DIM        = 1,456,000
+     *   输出矩阵                          CHARS × DIM        = 1,456,000
      *   Q/K/V/O 四个投影                 4 × DIM × DIM      =   173,056
      *   前馈两个矩阵（无偏置）            2 × DIM × FFN      =   346,112
      *   LayerNorm：注意力前、前馈前、输出前，各带 gain 与 bias
      *                                    3 × 2 × DIM        =     1,248
      *   ------------------------------------------------------------------
-     *   合计                                                 1,976,416 ≈ 1.98M
+     *   合计                                                 3,432,416 ≈ 3.43M
      *
      * 前向（pre-norm，1 层）：
      *   h = E[t]
      *   a = Attention(Wq·LN1(h), Wk·LN1(h), Wv·LN1(h))      q/k 施加 RoPE
      *   h = h + Wo·a
      *   h = h + Wf2 · gelu(Wf1 · LN2(h))
-     *   out = LNF(h)
+     *   out = O · LNF(h)                                     ← 输出矩阵独立
      */
-    public static long attentionParamCount() {
+    public static long paramCount() {
         long embed = (long) CHARS * DIM;
+        long out = (long) CHARS * DIM;
         long attn = 4L * DIM * DIM;
         long ffn = 2L * DIM * FFN;
         long norm = 3L * 2L * DIM;
-        return embed + attn + ffn + norm;
+        return embed + out + attn + ffn + norm;
     }
 }

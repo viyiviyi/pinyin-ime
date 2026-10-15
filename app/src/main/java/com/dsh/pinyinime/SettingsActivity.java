@@ -273,7 +273,7 @@ public class SettingsActivity extends Activity {
      * 说一声，清理入口是下面的「清空学习数据」。
      */
     private String describeModel() {
-        String base = "内置预训练模型（" + ModelConfig.attentionParamCount()
+        String base = "内置预训练模型（" + ModelConfig.paramCount()
                 + " 参数，不会随使用改变）";
         File stale = new File(getFilesDir(), "model.bin");
         if (stale.exists()) {

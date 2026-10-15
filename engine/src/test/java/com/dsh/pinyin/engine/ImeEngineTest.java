@@ -416,10 +416,12 @@ public class ImeEngineTest {
     }
 
     @Test
-    public void 模型体积符合两兆参数的口径() {
-        long params = ModelConfig.attentionParamCount();
-        assertTrue("参数量应该在 1.9M ~ 2.1M 之间，实际 " + params,
-                params > 1_900_000 && params < 2_100_000);
+    public void 模型体积符合三兆参数的口径() {
+        long params = ModelConfig.paramCount();
+        // 1.0.84 起嵌入与输出解绑，多了一份 CHARS × DIM 的输出矩阵：
+        // 1.98M → 3.43M。上限卡在 3.6M，是要挡住"不小心又绑回去"或"又加了一整块"。
+        assertTrue("参数量应该在 3.3M ~ 3.6M 之间，实际 " + params,
+                params > 3_300_000 && params < 3_600_000);
 
         // 参数量的意义是端侧前向跑得动，不是省磁盘 —— 所以权重按 float32
         // 原样存、不做量化。量化的那点体积换来的是"权重的小改动在存盘时被
