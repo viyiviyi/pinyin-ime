@@ -2226,8 +2226,19 @@ public final class ImeEngine {
      * 里看见一堆单字（他报的正是这个）。所以下限是 2。
      */
     private static final int MIN_PHRASE_CHARS = 2;
-    /** 两次上屏间隔超过这个时间就不算"连着打"，不再拼词。 */
-    private static final long COMPOUND_WINDOW_MS = 8000L;
+    /**
+     * 两次上屏间隔超过这个时间就不算"连着打"，不再拼词。
+     *
+     * **原来是 8 秒，太短了。** 用户打 shawany 先选「啥」，再打 wany、翻着候选找
+     * 「玩意」，光是找那一下就可能超过 8 秒；一超，前面那次上屏就被丢掉，于是
+     * 他怎么重复打都拼不出「啥玩意」。实测：两次选词之间停 9 秒的那一组，用户
+     * 词库里是一条都没落下的（词条数 0）。
+     *
+     * 放宽到 60 秒的代价是"打完一个词、停一会儿、再打另一个词"也可能被拼起来。
+     * 这个风险由 {@link UserDictionary#MIN_COUNT} 兜着：偶发的拼接只会出现一两次，
+     * 到不了门槛、不会进候选；只有真的反复连续打的串才累计得上去。
+     */
+    private static final long COMPOUND_WINDOW_MS = 60000L;
 
     /** 清空所有学习成果，回到出厂状态。 */
     public void resetLearning() {

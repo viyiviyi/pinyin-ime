@@ -174,4 +174,36 @@ public class UserWordPolicyTest {
         assertEquals("接着打两次就该到门槛生效", 1, fresh.size());
         assertTrue("生效之后查得到", fresh.contains("bao'dan", "报单"));
     }
+
+    /**
+     * 用户报的真实场景：打 shawany 选「啥」，隔一会儿再打 wany 选「玩意」，
+     * 这样重复十几次，始终造不出「啥玩意」。
+     *
+     * 根因是拼接窗口只有 8 秒：两次上屏隔得久了，前一次就被丢掉，于是每次都只
+     * 记下孤零零一次，永远到不了门槛。用户在中间翻候选找「玩意」很容易超过 8 秒。
+     *
+     * 这条测试中间真的停 9 秒 —— 它必须比 8 秒长，否则钉不住这个毛病。
+     */
+    @Test
+    public void 两次选词之间隔九秒也照样能造出三字词() throws Exception {
+        ImeEngine engine = newEngine();
+
+        engine.candidates("shawany", 40);
+        engine.commit("shawany", "啥");
+        Thread.sleep(9000);
+        engine.candidates("wany", 40);
+        engine.commit("wany", "玩意");
+
+        // 再快速来两轮，凑够门槛（次数才累得起来）
+        for (int i = 0; i < 2; i++) {
+            engine.candidates("shawany", 40);
+            engine.commit("shawany", "啥");
+            engine.candidates("wany", 40);
+            engine.commit("wany", "玩意");
+        }
+
+        assertTrue("隔了九秒也该把「啥玩意」拼出来：" + engine.userDictionary().entries(),
+                contains(engine.candidates("shawany", 60), "啥玩意"));
+        assertTrue("用户词库里该有它", engine.isUserWord("啥玩意"));
+    }
 }

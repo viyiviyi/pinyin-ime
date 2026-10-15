@@ -137,4 +137,128 @@ public class UserWordProbeTest {
             }
         }
     }
+
+    private static void dumpList(PrintWriter out, List<ImeEngine.Candidate> list, int max) {
+        if (list.isEmpty()) {
+            out.println("  （空）");
+            return;
+        }
+        for (int i = 0; i < Math.min(max, list.size()); i++) {
+            ImeEngine.Candidate c = list.get(i);
+            out.println(String.format("  %2d. %-10s pinyin=%-14s score=%7.3f%s",
+                    i + 1, c.word, c.pinyin, c.score, c.complete ? "" : " 半截"));
+        }
+    }
+
+    private static boolean containsWord(List<ImeEngine.Candidate> list, String word) {
+        for (ImeEngine.Candidate c : list) {
+            if (c.word.equals(word)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 用户报的场景：打 shawany 打不出「啥玩意」。 */
+    @Test
+    public void 探针_shawany为什么记不住啥玩意() throws IOException {
+        File report = new File("build/shawany-probe.txt");
+        report.getParentFile().mkdirs();
+        try (PrintWriter out = new PrintWriter(report, StandardCharsets.UTF_8.name())) {
+
+            ImeEngine e = newEngine();
+            out.println("=== 造词之前，打 shawany ===");
+            dumpList(out, e.candidates("shawany", 40), 20);
+            out.println("=== 造词之前，打 wany ===");
+            dumpList(out, e.candidates("wany", 40), 10);
+            out.println("=== 造词之前，打 wanyi ===");
+            dumpList(out, e.candidates("wanyi", 40), 10);
+
+            out.println();
+            out.println("=== 模拟连续 6 轮：打 shawany 选「啥」，再打 wany 选「玩意」 ===");
+            for (int i = 0; i < 6; i++) {
+                e.candidates("shawany", 40);
+                e.commit("shawany", "啥");
+                e.candidates("wany", 40);
+                e.commit("wany", "玩意");
+            }
+            out.println("生效词条数：" + e.userDictionary().size());
+            for (UserDictionary.Entry en : e.userDictionary().entries()) {
+                out.println("  " + en);
+            }
+
+            out.println();
+            out.println("=== 造完词之后 ===");
+            for (String q : new String[]{"shawany", "shawanyi", "wany"}) {
+                List<ImeEngine.Candidate> list = e.candidates(q, 60);
+                out.println("--- candidates(\"" + q + "\") 共 " + list.size()
+                        + " 个；「啥玩意」=" + (containsWord(list, "啥玩意") ? "在里面" : "没有"));
+                dumpList(out, list, 12);
+            }
+
+            // 对照：用户敲完整拼音 sha / wanyi
+            ImeEngine f = newEngine();
+            for (int i = 0; i < 6; i++) {
+                f.candidates("sha", 40);
+                f.commit("sha", "啥");
+                f.candidates("wanyi", 40);
+                f.commit("wanyi", "玩意");
+            }
+            out.println();
+            out.println("=== 对照：敲完整拼音 sha / wanyi，连做 6 轮 ===");
+            out.println("生效词条数：" + f.userDictionary().size());
+            for (UserDictionary.Entry en : f.userDictionary().entries()) {
+                out.println("  " + en);
+            }
+            for (String q : new String[]{"shawany", "shawanyi"}) {
+                List<ImeEngine.Candidate> list = f.candidates(q, 60);
+                out.println("--- candidates(\"" + q + "\") 共 " + list.size()
+                        + " 个；「啥玩意」=" + (containsWord(list, "啥玩意") ? "在里面" : "没有"));
+                dumpList(out, list, 12);
+            }
+
+            // 对照：两次选词之间隔得久（超过 8 秒的拼接窗口）
+            ImeEngine g = newEngine();
+            for (int i = 0; i < 3; i++) {
+                g.candidates("shawany", 40);
+                g.commit("shawany", "啥");
+                try {
+                    Thread.sleep(9000);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                g.candidates("wany", 40);
+                g.commit("wany", "玩意");
+            }
+            out.println();
+            out.println("=== 对照：每轮中间停 9 秒（超过 8 秒拼接窗口），只做 3 轮 ===");
+            out.println("生效词条数：" + g.userDictionary().size());
+            for (UserDictionary.Entry en : g.userDictionary().entries()) {
+                out.println("  " + en);
+            }
+            out.println("「啥玩意」=" + (g.isUserWord("啥玩意") ? "记下了" : "没记住"));
+
+            // 对照：逐字选「啥」「玩」「意」
+            ImeEngine h = newEngine();
+            for (int i = 0; i < 6; i++) {
+                h.candidates("sha", 40);
+                h.commit("sha", "啥");
+                h.candidates("wan", 40);
+                h.commit("wan", "玩");
+                h.candidates("yi", 40);
+                h.commit("yi", "意");
+            }
+            out.println();
+            out.println("=== 对照：逐字选「啥」「玩」「意」，6 轮 ===");
+            out.println("生效词条数：" + h.userDictionary().size());
+            for (UserDictionary.Entry en : h.userDictionary().entries()) {
+                out.println("  " + en);
+            }
+            for (String q : new String[]{"shawany", "shawanyi"}) {
+                List<ImeEngine.Candidate> list = h.candidates(q, 60);
+                out.println("--- candidates(\"" + q + "\") 共 " + list.size()
+                        + " 个；「啥玩意」=" + (containsWord(list, "啥玩意") ? "在里面" : "没有"));
+            }
+        }
+    }
 }
