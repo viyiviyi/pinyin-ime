@@ -53,6 +53,22 @@ public final class LearningStore {
     private final Map<String, Integer> globalCounts = new ConcurrentHashMap<>();
     private long globalTotal;
 
+    /**
+     * 词 → 使用分，以及它上次更新的时刻。
+     *
+     * 这两张表专供**排序**，和上面那些统计表各管各的：排序要的是"这个词最近有多
+     * 常用"，所以得能随时间长掉；而 appCounts 是"在这个应用里打过多少次"的原始
+     * 统计，设置页显示的就是它，不该被衰减动到。
+     *
+     * 为什么不复用 globalCounts：它在 load() 里是从 appCounts 汇总出来的，
+     * 把衰减写进它、下次读盘又会被汇总回来，白减。
+     *
+     * 衰减是**惰性**的：不遍历任何表，只在算某个词的分数时看它一眼，按它距上次
+     * 更新多久减一档，减完写回并更新时间戳 —— 所以同一段空闲只会被扣一次。
+     */
+    private final Map<String, Integer> useScore = new ConcurrentHashMap<>();
+    private final Map<String, Long> useUpdated = new ConcurrentHashMap<>();
+
     /** 上下文键 → 最终被选中的词 → 次数。 */
     private final Map<String, Map<String, Integer>> corrections = new ConcurrentHashMap<>();
     /** 上下文键 → 被用户否掉的词 → 次数。 */
@@ -99,6 +115,8 @@ public final class LearningStore {
         if (globalGone != null) {
             globalTotal = Math.max(0, globalTotal - globalGone);
         }
+        useScore.remove(word);
+        useUpdated.remove(word);
         for (Map.Entry<String, Map<String, Integer>> entry : appCounts.entrySet()) {
             Integer gone = entry.getValue().remove(word);
             if (gone != null) {
@@ -132,9 +150,55 @@ public final class LearningStore {
         appTotals.merge(pkg, 1, Integer::sum);
         globalCounts.merge(word, 1, Integer::sum);
         globalTotal++;
+        // 排序用的那一份：每上屏一次加一分，并记下这次是什么时候
+        useScore.merge(word, 1, Integer::sum);
+        useUpdated.put(word, System.currentTimeMillis());
         if (counts.size() > MAX_WORDS_PER_APP) {
             trimSmallest(counts, MAX_WORDS_PER_APP);
         }
+    }
+
+    /** 3 天以内不算"久不用"。 */
+    private static final long IDLE_QUIET_MS = 3L * 24 * 3600 * 1000;
+    /** 3 到 7 天：用出来的分留六成。 */
+    private static final long IDLE_WEEK_MS = 7L * 24 * 3600 * 1000;
+    /** 7 到 30 天：留三成。 */
+    private static final long IDLE_MONTH_MS = 30L * 24 * 3600 * 1000;
+
+    /**
+     * 这个词现在的"使用分"，顺手把久不用该扣的扣掉。
+     *
+     * **只扣用出来的分，基础词频一分不动**（基础词频在候选那边，见 ImeEngine 的
+     * 打分）。所以一个词无论多久不用，分都不会掉到它的原始值以下：内置词回落到
+     * 词库给它的词频，用户词回落到它出生时那个高基础分。
+     *
+     * 不做任何遍历 —— 只在算到某个词的时候看它一眼，减完写回并更新时间，同一段
+     * 空闲只会被扣一次。
+     *
+     * @param now 当前时刻（毫秒）。由调用方传进来，好让测试能模拟"过了十天"。
+     */
+    public int decayedUse(String word, long now) {
+        if (word == null || word.isEmpty()) {
+            return 0;
+        }
+        Integer score = useScore.get(word);
+        if (score == null || score <= 0) {
+            return 0;
+        }
+        Long updated = useUpdated.get(word);
+        if (updated == null) {
+            useUpdated.put(word, now);
+            return score;
+        }
+        long idle = now - updated;
+        if (idle <= IDLE_QUIET_MS) {
+            return score;
+        }
+        float keep = idle <= IDLE_WEEK_MS ? 0.6f : (idle <= IDLE_MONTH_MS ? 0.3f : 0f);
+        int decayed = (int) (score * keep);
+        useScore.put(word, decayed);
+        useUpdated.put(word, now);
+        return decayed;
     }
 
     /**
@@ -430,6 +494,8 @@ public final class LearningStore {
         appCounts.clear();
         appTotals.clear();
         globalCounts.clear();
+        useScore.clear();
+        useUpdated.clear();
         corrections.clear();
         rejections.clear();
         inputFixes.clear();
@@ -482,7 +548,24 @@ public final class LearningStore {
                 writeRow(out, "P", entry.getKey(), word.getKey(), word.getValue());
             }
         }
+        // 使用分单独一行：S<TAB>词<TAB>分<TAB>上次更新时刻（毫秒）
+        for (Map.Entry<String, Integer> entry : useScore.entrySet()) {
+            Long at = useUpdated.get(entry.getKey());
+            writeScoreRow(out, entry.getKey(), entry.getValue(), at == null ? 0L : at);
+        }
         out.flush();
+    }
+
+    private static void writeScoreRow(BufferedWriter out, String word, int score, long updated)
+            throws IOException {
+        out.write('S');
+        out.write('\t');
+        out.write(encode(word));
+        out.write('\t');
+        out.write(Integer.toString(score));
+        out.write('\t');
+        out.write(Long.toString(updated));
+        out.newLine();
     }
 
     private static void writeRow(BufferedWriter out, String kind, String key, String word, int count)
@@ -523,6 +606,27 @@ public final class LearningStore {
             }
             String[] parts = line.split("\t", -1);
             if (parts.length < 4) {
+                continue;
+            }
+            if ("S".equals(parts[0])) {
+                // S<TAB>词<TAB>分<TAB>上次更新时刻 —— 排序用的使用分，格式和别的行不同
+                String scored = decode(parts[1]);
+                int score;
+                long updated;
+                try {
+                    score = Integer.parseInt(parts[2]);
+                    updated = Long.parseLong(parts[3]);
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                if (scored.isEmpty() || score <= 0) {
+                    continue;
+                }
+                useScore.merge(scored, score, Integer::sum);
+                Long old = useUpdated.get(scored);
+                if (old == null || updated > old) {
+                    useUpdated.put(scored, updated);
+                }
                 continue;
             }
             int count;

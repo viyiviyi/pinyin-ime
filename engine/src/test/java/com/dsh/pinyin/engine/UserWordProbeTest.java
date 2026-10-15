@@ -177,6 +177,113 @@ public class UserWordProbeTest {
         return false;
     }
 
+    /**
+     * 用户报的第二个现象：连着打 shawany 之后，「啥」这个单字在候选里越来越靠后。
+     *
+     * 头几轮还没记住整词，只能分段选（选「啥」再选「玩意」）；等「啥玩意」生效
+     * 之后，用户会直接一次选走整词。这里把这个过程连着做十几轮，每轮记下
+     * 「啥」和「啥玩意」各自排到第几、多少分。
+     */
+    @Test
+    public void 探针_连着打shawany之后啥排到第几() throws IOException {
+        File report = new File("build/shawany-rank-probe.txt");
+        report.getParentFile().mkdirs();
+        try (PrintWriter out = new PrintWriter(report, StandardCharsets.UTF_8.name())) {
+            ImeEngine engine = newEngine();
+            out.println("轮次  操作                 「啥」                「啥玩意」");
+            for (int round = 1; round <= 15; round++) {
+                String action;
+                if (round <= 4) {
+                    // 头几轮：整词还没生效（门槛 3 次），只能分段选
+                    engine.candidates("shawany", 60);
+                    engine.commit("sha", "啥", "wany");
+                    engine.candidates("wany", 60);
+                    engine.commit("wany", "玩意", "");
+                    action = "分段选 啥+玩意";
+                } else {
+                    // 之后候选里已经有整词了，一次选走
+                    engine.candidates("shawany", 60);
+                    engine.commit("shawany", "啥玩意", "");
+                    action = "一次选 啥玩意";
+                }
+                List<ImeEngine.Candidate> list = engine.candidates("shawany", 400);
+                out.println(String.format("%2d    %-18s %s", round, action, describe(list)));
+            }
+            out.println();
+            out.println("生效词条：" + engine.userDictionary().entries());
+        }
+    }
+
+    /** 「啥」和「啥玩意」在第几、多少分。 */
+    private static String describe(List<ImeEngine.Candidate> list) {
+        StringBuilder sb = new StringBuilder();
+        for (String word : new String[]{"啥", "啥玩意"}) {
+            int rank = -1;
+            float score = Float.NaN;
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i).word.equals(word)) {
+                    rank = i + 1;
+                    score = list.get(i).score;
+                    break;
+                }
+            }
+            sb.append(String.format("%-9s 第 %-4s 分 %7.3f     ",
+                    word, rank < 0 ? "没有" : String.valueOf(rank), score));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 用户词条的加成改成"按次数递增"之后，两头都要看：
+     * 一是全拼下它还会不会把常用字挤下去，二是简拼下它还够不够显眼
+     * （简拼的候选池有几百个，加成太小会被埋掉，那又是另一个毛病）。
+     */
+    @Test
+    public void 探针_用户词条的加成够不够与过不过头() throws IOException {
+        File report = new File("build/user-word-rank-probe.txt");
+        report.getParentFile().mkdirs();
+        try (PrintWriter out = new PrintWriter(report, StandardCharsets.UTF_8.name())) {
+            out.println("=== 一、全拼 shawany：「啥」和「啥玩意」各排第几 ===");
+            ImeEngine engine = newEngine();
+            for (int round = 1; round <= 15; round++) {
+                String action;
+                if (round <= 4) {
+                    engine.candidates("shawany", 60);
+                    engine.commit("sha", "啥", "wany");
+                    engine.candidates("wany", 60);
+                    engine.commit("wany", "玩意", "");
+                    action = "分段选 啥+玩意";
+                } else {
+                    engine.candidates("shawany", 60);
+                    engine.commit("shawany", "啥玩意", "");
+                    action = "一次选 啥玩意";
+                }
+                out.println(String.format("%2d  %-18s %s", round, action,
+                        describe(engine.candidates("shawany", 400))));
+            }
+
+            out.println();
+            out.println("=== 二、简拼 yd：「一抖」排第几（候选池几百个，加成太小会被埋）===");
+            ImeEngine brief = newEngine();
+            for (int round = 1; round <= 15; round++) {
+                brief.candidates("yidou", 60);
+                brief.commit("yi", "一", "dou");
+                brief.candidates("dou", 60);
+                brief.commit("dou", "抖", "");
+                List<ImeEngine.Candidate> list = brief.candidates("yd", 400);
+                int rank = -1;
+                for (int i = 0; i < list.size(); i++) {
+                    if (list.get(i).word.equals("一抖")) {
+                        rank = i + 1;
+                        break;
+                    }
+                }
+                out.println(String.format("%2d 打 yidou → 简拼 yd 里「一抖」第 %-4s（共 %d 个候选）",
+                        round, rank < 0 ? "没有" : String.valueOf(rank), list.size()));
+            }
+        }
+    }
+
     /** 用户报的场景：打 shawany 打不出「啥玩意」。 */
     @Test
     public void 探针_shawany为什么记不住啥玩意() throws IOException {

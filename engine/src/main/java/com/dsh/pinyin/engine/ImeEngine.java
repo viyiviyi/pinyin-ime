@@ -136,11 +136,14 @@ public final class ImeEngine {
     /** 应用内词频的权重。 */
     private static final float W_APP = 1.2f;
     /**
-     * 用户自己词库里的词的加成 —— 给得比别的信号都大。
+     * 每上屏一次，"用出来的分"加多少词频。
      *
-     * 理由很直接：用户亲手打过这个词，这是最强的一条证据，比任何统计推断都硬。
+     * 它和 {@link UserDictionary#BASE_FREQ} 配着看：用户词出生的基础词频是 10 万，
+     * 而内置词里 p99 才 4.4 万 —— 所以刚造出来的词先站在前面。但一个内置词只要
+     * 被反复用，每用一次就加 5000，用二十来次就能把 10 万这个门槛迈过去，把自己
+     * 挣回前排。位置是挣的，不是谁出生就占住的。
      */
-    private static final float W_USER = 8.0f;
+    private static final int USE_STEP = 5000;
     /**
      * 纠错信号的权重给得比别的都高：用户"选了、删掉、又换了一个"是一次
      * 明确无误的表态，比"打过几次"这种统计信号可信得多，理应立刻见效。
@@ -662,6 +665,8 @@ public final class ImeEngine {
 
         List<Match> ordered = new ArrayList<>(pool.values());
         int count = ordered.size();
+        // 打分时要问账本"这个词最近有多常用"，顺便让它把久不用该扣的扣掉
+        long now = System.currentTimeMillis();
 
         // 模型分先算成原始 logits，再**在候选集合内**做一次 softmax 归一化。
         //
@@ -688,10 +693,27 @@ public final class ImeEngine {
         List<Candidate> scored = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             Match match = ordered.get(i);
-            // 组合候选和整句候选的"词频"不是查出来的一次次数，而是等效 log 值，
-            // 由各自那条路算好塞在 logScoreOverride 里（见 Match 的说明）。
-            float dictScore = W_DICT * (Float.isNaN(match.logScoreOverride)
-                    ? (float) Math.log(1 + match.freq) : match.logScoreOverride);
+            // 每个词的分都由同一件事决定：**基础词频 + 用出来的分**。
+            //
+            // 基础词频：内置词来自词库；用户词出生就带一个高于绝大多数内置词的
+            // 基础值（见 UserDictionary.BASE_FREQ），所以刚造出来的词一眼可见，
+            // 不用去几百个候选后面翻。
+            //
+            // 用出来的分：每上屏一次加 USE_STEP，久不用的按天减档（衰减在
+            // LearningStore.decayedUse 里惰性做，只减这部分，基础词频一分不动）。
+            // 于是用户反复用的内置词会自己涨上去、把自造词超过去 —— 位置是挣来的，
+            // 不是靠一笔固定的加成占住的。
+            //
+            // 组合候选和整句候选的"词频"不是查出来的次数，而是等效 log 值，由各自
+            // 那条路算好塞在 logScoreOverride 里，它们不适用上面这一套。
+            float dictScore;
+            if (Float.isNaN(match.logScoreOverride)) {
+                float effectiveFreq = match.freq
+                        + USE_STEP * learning.decayedUse(match.word, now);
+                dictScore = W_DICT * (float) Math.log(1 + effectiveFreq);
+            } else {
+                dictScore = W_DICT * match.logScoreOverride;
+            }
             float modelScore = 0f;
             if (usableLogits && !match.english) {
                 // log-softmax：候选集合内的对数概率，范围大致是 [-log(候选数), 0]
@@ -707,7 +729,6 @@ public final class ImeEngine {
             // 这个输入串以前就拼错过、而且救回的就是这个词 —— 直接给一笔加成，
             // 不必再靠容错的折扣价去和精确候选抢位置
             float fixBoost = learning.inputFixBoost(normalized, match.word);
-            float userBoost = userDict.containsWord(match.word) ? 1f : 0f;
             // 常用字档位：只给**单字**候选加（词有整词匹配和词频那一套，不该被
             // 单字的档位搅和），也只给进了常用字表的字加。
             float commonBoost = match.word.length() == 1
@@ -716,7 +737,6 @@ public final class ImeEngine {
             float total = dictScore + modelScore
                     + commonBoost
                     + W_APP * appBoost
-                    + W_USER * userBoost
                     + W_FIX * fixBoost
                     + W_CORRECTION * (corrBoost + rejBoost)
                     + (float) Math.log(match.quality);

@@ -28,12 +28,18 @@ public final class UserDictionary {
 
     /** 最多记多少条，超了就淘汰最不常用的。 */
     private static final int MAX_WORDS = 5000;
-    /** 用户词的基础词频。 */
-    private static final int BASE_FREQ = 150;
-    /** 每多打一次加多少。 */
-    private static final int FREQ_STEP = 80;
-    /** 计数封顶，避免反复打同一个词把它顶到不合理的高度。 */
-    private static final int MAX_COUNT = 20;
+    /**
+     * 用户词出生时的基础词频。
+     *
+     * 定得比绝大多数内置词都高（词库的 p99 是 44371、中位才 1094），这样刚造出来
+     * 的词出生就在候选前排，不必藏在几百个候选后面等用户去翻。
+     *
+     * 但**只高过"出生分"**：内置词被用得多会涨上去（每上屏一次加一档，见
+     * LearningStore.decayedUse 与 ImeEngine 的打分），用户反复用的常用字照样能把
+     * 它超过去。所以这个数不再随造词次数变 —— "用得多"统一由账本那张使用分表
+     * 负责，两处各加一次就成了重复计分。
+     */
+    public static final int BASE_FREQ = 100_000;
 
     /**
      * 累计到这个次数才算"记住了"，之前只计数、不出现在候选里。
@@ -44,6 +50,39 @@ public final class UserDictionary {
      * 才真正进候选，也只有到那时它才是一个"用户确实常打"的词。
      */
     public static final int MIN_COUNT = 3;
+
+    /**
+     * 刚到 {@link #MIN_COUNT} 时，用户词条在排序里只能拿到这么多加成（占满额的比例）。
+     *
+     * 原来是"打够次数就满额"，于是刚造出来的词立刻顶到第一位，把同拼音下用户
+     * 真正在用的常用字挤下去 —— 而且永远退不回来（用户报的正是这个：打了几次
+     * shawany 之后「啥」就再也没回到第一位）。改成从一小笔起步、越用越大：
+     * 偶尔凑出来的词排在常用字附近但不挡路，真正常用的词才顶上去。
+     */
+    private static final float MIN_STRENGTH = 0.35f;
+
+    /**
+     * 打到这个次数拿满额加成。
+     *
+     * 比 {@link #MIN_COUNT} 高一截是有意的：从"记住"到"顶到最前"之间要留一段
+     * 观察期，不然那个门槛就等于"造词的瞬间抢占第一位"。
+     */
+    private static final int FULL_STRENGTH_COUNT = 12;
+
+    /**
+     * 这个词条在排序里该拿多少加成（0 到 1）。
+     *
+     * 没到门槛、或者压根不是用户词条时返回 0。
+     */
+    public float strengthOf(String word) {
+        Integer count = word == null ? null : bestCount.get(word);
+        if (!active(count)) {
+            return 0f;
+        }
+        int c = Math.min(count, FULL_STRENGTH_COUNT);
+        int span = Math.max(1, FULL_STRENGTH_COUNT - MIN_COUNT);
+        return MIN_STRENGTH + (1f - MIN_STRENGTH) * (c - MIN_COUNT) / (float) span;
+    }
 
     /** 累计次数够不够"记住"。 */
     private static boolean active(Integer count) {
@@ -101,9 +140,14 @@ public final class UserDictionary {
      */
     private final Map<String, Integer> bestCount = new ConcurrentHashMap<>();
 
-    /** 次数换算成参与排序的词频。 */
+    /**
+     * 用户词条参与排序用的词频。
+     *
+     * 现在只返回出生基础分，**不再随造词次数变**："用得多就该排得前"这件事由
+     * LearningStore 那张使用分表统一负责（理由见 {@link #BASE_FREQ}）。
+     */
     public static int freqFor(int count) {
-        return BASE_FREQ + FREQ_STEP * Math.min(Math.max(count, 1), MAX_COUNT);
+        return BASE_FREQ;
     }
 
     /**
