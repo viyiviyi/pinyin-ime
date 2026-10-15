@@ -17,7 +17,7 @@
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
 | 当前版本 | **1.0.82**（`versionCode 83`） |
-| 测试 | **409 个**（engine 178 + Android 层 231），全绿 |
+| 测试 | **408 个**（engine 177 + Android 层 231），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
