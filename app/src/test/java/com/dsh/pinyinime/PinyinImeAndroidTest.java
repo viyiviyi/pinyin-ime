@@ -825,10 +825,17 @@ public class PinyinImeAndroidTest {
 
         // 用「这个啦」而不是「这个是」：后者已经被 CC-CEDICT 词库收录了，
         // 那样测的就成了查词而不是自动建词。
-        // 连着打满 MIN_COUNT 遍 —— 按新口径，同一串打够次数才算记住。
+        //
+        // 必须走"一次输入、分两次选"：打 zhegela，选「这个」时吃掉 zhege、
+        // 还剩 la，再选「啦」把 la 也吃掉。分两次输入（先打 zhege 再打 la）
+        // 按新口径不算一个词 —— 那正是要挡住的行为。
         for (int round = 0; round < com.dsh.pinyin.engine.UserDictionary.MIN_COUNT; round++) {
-            typeAndPick(service, "zhege", "这个");
-            typeAndPick(service, "la", "啦");
+            clearComposing(service);
+            for (char c : "zhegela".toCharArray()) {
+                service.onLetter(c);
+            }
+            selectFromCandidates(service, "这个");
+            selectFromCandidates(service, "啦");
         }
 
         ImeEngine engine = PinyinInputMethod.activeEngine();
@@ -2416,6 +2423,15 @@ public class PinyinImeAndroidTest {
         for (char c : pinyin.toCharArray()) {
             service.onLetter(c);
         }
+        selectFromCandidates(service, word);
+    }
+
+    /**
+     * 从当前候选里挑一个词选掉。**不清拼音** —— 选完之后剩下那段还留在输入框里，
+     * 这正是"一次输入分几次选"要走的路（自造词按一次输入聚合，见
+     * {@code ImeEngine.rememberComposition}）。
+     */
+    private static void selectFromCandidates(PinyinInputMethod service, String word) {
         List<String> candidates = service.currentCandidatesForTest();
         int index = candidates.indexOf(word);
         assertTrue("候选里应该有「" + word + "」，实际：" + candidates, index >= 0);
@@ -2435,16 +2451,15 @@ public class PinyinImeAndroidTest {
         PinyinInputMethod service = startService();
         ImeEngine engine = service.engineForTest();
 
-        // 造词直接用引擎调，不走 service 打字：自动建词有个 8 秒的"连着打"时间窗
-        // （见 ImeEngine.COMPOUND_WINDOW_MS），跑整个测试类时机器一忙，两次上屏
-        // 之间就可能超过它，词条建不出来 —— 那是**测试的**时序问题，不是功能问题。
-        // 这个测试要验的是长按菜单，前提就造得干脆一点。
+        // 造词直接用引擎调，不走 service 打字：这个测试要验的是长按菜单，
+        // 前提就造得干脆一点。关键是"一次输入、分两次选"：选「报」时还剩 dan，
+        // 再选「单」把它吃掉（见 ImeEngine.commit 的第三个参数）。
         // 打满门槛才生效，见 com.dsh.pinyin.engine.UserDictionary.MIN_COUNT。
         for (int round = 0; round < com.dsh.pinyin.engine.UserDictionary.MIN_COUNT; round++) {
             engine.candidates("bao", 60);
-            engine.commit("bao", "报");
+            engine.commit("bao", "报", "dan");
             engine.candidates("dan", 60);
-            engine.commit("dan", "单");
+            engine.commit("dan", "单", "");
         }
         assertTrue("前提：该造出「报单」这条自造词，实际词条：" + engine.userDictionary().entries()
                         + "，用户词条数 " + engine.userDictionary().size(),

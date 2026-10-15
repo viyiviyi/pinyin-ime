@@ -188,8 +188,8 @@ public class ModelPersistenceTest {
         int freshRank = rankOf(engine.candidates("yidou", 20), "一抖");
         // 打满门槛，见 UserDictionary.MIN_COUNT —— 同一串要连着打够次数才算记住
         for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
-            engine.commit("yi", "一");
-            engine.commit("dou", "抖");
+            engine.commit("yi", "一", "dou");
+            engine.commit("dou", "抖", "");
         }
         int learnedRank = rankOf(engine.candidates("yidou", 20), "一抖");
 

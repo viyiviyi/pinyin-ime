@@ -1011,6 +1011,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     private void refreshComposing() {
+        // 拼音被清空 = 这一次输入结束了。自造词按"一次输入"聚合，引擎得知道
+        // 这个边界：用户把剩下的拼音删掉重打时，攒到一半的内容要作废，不能
+        // 和新选的字拼成一个他没打过的词。放在最前面，不受下面那个提前返回影响。
+        if (engine != null) {
+            engine.onComposing(composing);
+        }
         // 只看 composingView：弹层本身是延迟创建的（要按文字量宽度），
         // 拿 composingPopup 当准入条件会让这里每次都提前返回，拼音一个字都设不进去。
         if (composingView == null) {
@@ -3796,10 +3802,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 那就用真正触发这次选择的那个拼音去记学习数据
         String normalized = normalizeInput(composing);
         int consumed = Math.min(Math.max(candidate.consumed, 0), normalized.length());
-        engine.commit(normalized.substring(0, consumed), candidate.word);
-
         // 剩下没被吃掉的字母要留在输入框里接着拼，而不是跟着一起清空
-        composing = normalized.substring(consumed);
+        String rest = normalized.substring(consumed);
+        // "还剩多少拼音"一并送过去：自造词靠它划**一次输入**的边界 —— 打 shawany
+        // 先选「啥」时剩下 wany，接着选「玩意」把 wany 也吃掉，这一整串才算一个词；
+        // 下一次重新打进来的拼音，rest 从头开始，绝不会和这一次的内容拼在一起。
+        engine.commit(normalized.substring(0, consumed), candidate.word, rest);
+        composing = rest;
         // 编辑点重新落到"下一个字的首音节"后面：在 luo|xygwqf 上选掉「落」
         // （吃掉 luo）之后剩下 xygwqf，光标停在 x 后面，接着敲 ia 就补成 xia（霞）。
         // 逐字往下打一整句就是这么走通的。

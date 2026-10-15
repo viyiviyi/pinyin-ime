@@ -234,8 +234,11 @@ public final class ImeEngine {
     private final EditTracker editTracker = new EditTracker();
 
     /** 最近上屏的词（连同规范拼音），用来拼出新词条。 */
-    private final Deque<String> recentWords = new ArrayDeque<>();
-    private final Deque<String> recentPinyin = new ArrayDeque<>();
+    /** 这次输入里已经选掉的内容与它们的拼音；拼音被选完时合成一条自造词。 */
+    private final List<String> compositionWords = new ArrayList<>();
+    private final List<String> compositionPinyins = new ArrayList<>();
+    /** 这次输入还剩多少拼音没被选掉（去掉分隔符）；null = 当前没有进行中的输入。 */
+    private String compositionRest = null;
     private long lastCommitTime;
 
     private String packageName = "";
@@ -1922,7 +1925,37 @@ public final class ImeEngine {
      * @param input 触发这次选择的拼音串（纠错表就是按它索引的）
      * @param word  上屏的词
      */
+    /**
+     * Android 层同步过来的"当前还剩多少拼音"。
+     *
+     * 只有一件事要用它：**拼音被清空**说明这一次输入结束了 —— 要么已经选完
+     * （那时 {@link #finishComposition} 已经收过尾），要么是用户把拼音删了、
+     * 这次不打算再选。后一种情况下攒到一半的内容必须作废：不然用户把剩下的
+     * 拼音删掉、重新打一遍，新选的字会和上一次的「啥」拼成一个他没打过的词。
+     *
+     * @param composing 当前的拼音串；空串表示一次输入结束了
+     */
+    public void onComposing(String composing) {
+        if (composing == null || composing.isEmpty()) {
+            compositionWords.clear();
+            compositionPinyins.clear();
+            compositionRest = null;
+        }
+    }
+
     public void commit(String input, String word) {
+        commit(input, word, "");
+    }
+
+    /**
+     * 用户上屏了一个词。
+     *
+     * @param input 触发这次选择的拼音串（被这个词吃掉的那一段）；纠错表按它索引
+     * @param word  上屏的词
+     * @param rest  选择之后**还剩多少拼音没被吃掉**；空串表示这次输入已经选完了。
+     *              自造词靠它划边界，见 {@link #rememberComposition}。
+     */
+    public void commit(String input, String word, String rest) {
         if (word == null || word.isEmpty()) {
             return;
         }
@@ -1944,7 +1977,8 @@ public final class ImeEngine {
                 && now - lastCommitTime <= COMPOUND_WINDOW_MS) {
             learning.recordPair(lastCommittedWord, word);
         }
-        rememberForCompounding(word, selectedPinyinOf(word));
+        lastCommitTime = now;
+        rememberComposition(input, rest, word, phoneticPinyin(word, selectedPinyinOf(word)));
         rememberPreceding(word);
         lastCommittedWord = word;
         decoder.invalidate();
@@ -1970,8 +2004,11 @@ public final class ImeEngine {
         }
 
         learning.recordCommit(packageName, word);
-        // 联想里点出来的词没有拼音输入，只能按字反推
-        rememberForCompounding(word, null);
+        lastCommitTime = now;
+        // 联想里点出来的词没有拼音输入，也就没有"这一次输入"可言：它自己就是一个
+        // 完整的词，按整串单独记一条就行（词库里通常本来就有它）。**不能往上面那次
+        // 输入的累积里塞** —— 那会把"上一串拼音里选的内容"和它拼成一个不相干的词。
+        rememberWholeWord(word, canonicalPinyin(word));
 
         rememberPreceding(word);
         lastCommittedWord = word;
@@ -1990,84 +2027,109 @@ public final class ImeEngine {
     }
 
     /**
-     * 把刚上屏的词和前面几个词拼起来，看看能不能凑出一个内置词库里没有的新词。
+     * 把"这一次输入"里选中的内容攒起来，拼音被选完时合成一条自造词。
      *
-     * 用户打「这个是」的时候，词库里没有这个词，他只能先选「这个」再选「是」。
-     * 这两次上屏一拼就是「这个是」，连同它的完整拼音一起记下来，下次不管打
-     * zgs、zhegs、zges 还是 zhegeshi，它都会出现在候选里。
+     * **口径（用户定的）**：从拼音打完开始选字，一直选到这串拼音被消耗完，中间
+     * 选中的内容按顺序合起来就是用户打的词。所以聚合的边界是**一次输入**，不是
+     * "最近几次上屏" —— 后者会把上一次输入的尾巴和这一次输入的开头合在一起，
+     * 造出「玩意啥」「啥玩意啥」这类用户从来没打过的组合（实测连打六轮会落下
+     * 六条这种垃圾，而且每轮的跨轮组合和真词出现次数一样多，门槛挡不住）。
      *
-     * 三道闸门防止记下一堆没意义的组合：两次上屏之间不能隔太久（跨句不算连着打）、
-     * 组合后不能太长、内置词库里已经有的不记。
+     * 例：打 shawany，先选「啥」（吃掉 sha）、再选「玩意」（吃掉 wany），拼音
+     * 被选完，于是记下一条「啥玩意」(`sha'wan'yi`)。
      *
-     * @param selectedPinyin 用户这次**实际敲出来的**那个拼音（从上次的候选里带过来），
-     *                       取不到时传 null。为什么不能一律按字反推，见
-     *                       {@link #phoneticPinyin}。
+     * 「一次输入」怎么认：Android 层每次上屏都会把"还剩多少拼音"一起送过来
+     * （{@code rest}）。上一次剩下的那段，必须正是这一次被吃掉的那段的前身；
+     * 对不上就说明中间换过一次输入（用户把拼音删了重打），攒下的作废。
+     *
+     * @param input  这一次被吃掉的拼音
+     * @param rest   吃掉之后还剩多少拼音；空串 = 这次输入选完了
+     * @param word   这次上屏的内容
+     * @param pinyin word 的拼音（多字时是逐字的规范拼音，用 ' 连着）
      */
-    private void rememberForCompounding(String word, String selectedPinyin) {
-        long now = System.currentTimeMillis();
-        if (now - lastCommitTime > COMPOUND_WINDOW_MS) {
-            // 隔了一会儿才接着打，多半是新的一句话，不能和前面的拼
-            recentWords.clear();
-            recentPinyin.clear();
-        }
-        lastCommitTime = now;
-
-        String pinyin = phoneticPinyin(word, selectedPinyin);
+    private void rememberComposition(String input, String rest, String word, String pinyin) {
         if (pinyin == null || pinyin.isEmpty()) {
-            // 有字查不到读音，宁可这次不记，也别拿错的拼音去建词条
-            recentWords.clear();
-            recentPinyin.clear();
+            // 有字查不到读音，这就没法建词条了。整个攒下的作废 —— 把"查不到读音的
+            // 那个字"跳过去、让前后的字接在一起，会拼出一个用户没打过的假词。
+            compositionWords.clear();
+            compositionPinyins.clear();
+            compositionRest = null;
             return;
         }
-
-        // 一、这一次上屏的整串，自己就是一个短语候选。
-        //
-        // 用户一次打出一整串（整句上屏，或者一次选了一个长词）时，老逻辑根本记不下：
-        // 下面那个循环的 span 从 2 起算，只记"这一次"和"之前几次"的拼接，单次上屏
-        // 自己永远进不去。用户说的"经常连续输入 2 到 10 个字"主要就是这种打法，
-        // 而且他报的正是"连续打了很多次却始终打不出来"。
-        if (isPhraseLength(word) && !dict.hasExact(pinyin, word)) {
-            rememberPhrase(pinyin, word);
+        String flatInput = flatPinyin(input);
+        if (compositionRest == null || !relatedSound(compositionRest, flatInput)) {
+            // 接不上上一次 → 这是新的一次输入，之前攒的不算
+            compositionWords.clear();
+            compositionPinyins.clear();
         }
-
-        recentWords.addLast(word);
-        recentPinyin.addLast(pinyin);
-        while (recentWords.size() > MAX_COMPOUND_WORDS) {
-            recentWords.removeFirst();
-            recentPinyin.removeFirst();
+        compositionWords.add(word);
+        compositionPinyins.add(pinyin);
+        compositionRest = flatPinyin(rest);
+        if (!compositionRest.isEmpty()) {
+            return;                       // 拼音还没选完，接着攒
         }
+        finishComposition();
+    }
 
-        List<String> words = new ArrayList<>(recentWords);
-        List<String> pinyins = new ArrayList<>(recentPinyin);
-        for (int span = words.size(); span >= 2; span--) {
-            int from = words.size() - span;
-            StringBuilder combinedWord = new StringBuilder();
-            StringBuilder combinedPinyin = new StringBuilder();
-            for (int i = from; i < words.size(); i++) {
-                combinedWord.append(words.get(i));
-                if (combinedPinyin.length() > 0) {
-                    combinedPinyin.append('\'');
-                }
-                combinedPinyin.append(pinyins.get(i));
-            }
-            String newWord = combinedWord.toString();
-            if (!isPhraseLength(newWord)) {
-                continue;
-            }
-            // 二、"同一个片段重复若干遍"是拼接路径的副作用，不是用户想打的词。
-            //
-            // 用户连打三次「报单」时，这个循环把上一次的「报单」和这一次的「报单」
-            // 拼成了「报单报单」——他从来没打过这个词。上面第一条路径不过这道闸门，
-            // 因为「研究研究」这种重叠式确实有人这么打。
-            if (isRepeatedPattern(newWord)) {
-                continue;
-            }
-            String newPinyin = combinedPinyin.toString();
-            if (dict.hasExact(newPinyin, newWord)) {
-                continue;
-            }
-            rememberPhrase(newPinyin, newWord);
+    /**
+     * 这两串拼音是不是"同一段输入的先后两截"。
+     *
+     * 只比开头：{@code rest} 是还没被选掉的那段，{@code input} 是这一次被吃掉的
+     * 那段，后者应当是前者的开头。简拼会让两边长短不一样（打 wany 选「玩意」时
+     * input 可能是 wanyi、rest 是 wany），所以只要有一方是另一方的前缀就算对得上。
+     */
+    private static boolean relatedSound(String rest, String input) {
+        if (rest.isEmpty() || input.isEmpty()) {
+            return true;
         }
+        return rest.startsWith(input) || input.startsWith(rest);
+    }
+
+    /** 去掉拼音串里的分隔符，只留字母，用来比较两段拼音接不接得上。 */
+    private static String flatPinyin(String pinyin) {
+        if (pinyin == null || pinyin.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(pinyin.length());
+        for (int i = 0; i < pinyin.length(); i++) {
+            char ch = pinyin.charAt(i);
+            if (ch != '\'') {
+                sb.append(ch);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** 拼音选完了：把这次输入里选中的内容合成一条自造词。 */
+    private void finishComposition() {
+        compositionRest = null;
+        if (compositionWords.isEmpty()) {
+            return;
+        }
+        String combined = String.join("", compositionWords);
+        String combinedPinyin = String.join("'", compositionPinyins);
+        compositionWords.clear();
+        compositionPinyins.clear();
+        if (!isPhraseLength(combined) || dict.hasExact(combinedPinyin, combined)) {
+            return;
+        }
+        rememberPhrase(combinedPinyin, combined);
+    }
+
+    /**
+     * 一整个词直接上屏时（比如从联想里点的词）按整串记一条。
+     *
+     * 这种上屏没有拼音输入，也就没有"这一次输入"可言，所以**不能**往那串拼音的
+     * 累积里塞 —— 那会把"上一串拼音里选的内容"和它拼成一个不相干的词。
+     */
+    private void rememberWholeWord(String word, String pinyin) {
+        if (pinyin == null || pinyin.isEmpty() || !isPhraseLength(word)) {
+            return;
+        }
+        if (dict.hasExact(pinyin, word)) {
+            return;
+        }
+        rememberPhrase(pinyin, word);
     }
 
     /**
@@ -2077,32 +2139,6 @@ public final class ImeEngine {
      */
     private static boolean isPhraseLength(String word) {
         return word.length() >= MIN_PHRASE_CHARS && word.length() <= MAX_USER_WORD_CHARS;
-    }
-
-    /**
-     * 这个串是不是"同一个片段重复若干遍"。
-     *
-     * 只看最小的那个重复单元：「报单报单」是「报单」两遍、「我我我」是「我」三遍。
-     * 「今天天气」不是重复，「研究研究」是重复。
-     */
-    private static boolean isRepeatedPattern(String word) {
-        int len = word.length();
-        for (int unit = 1; unit <= len / 2; unit++) {
-            if (len % unit != 0) {
-                continue;
-            }
-            boolean same = true;
-            for (int i = unit; i < len; i++) {
-                if (word.charAt(i) != word.charAt(i % unit)) {
-                    same = false;
-                    break;
-                }
-            }
-            if (same) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -2210,13 +2246,6 @@ public final class ImeEngine {
         return editTracker.hasPending();
     }
 
-    /**
-     * 自动造词时最多往回看几个上屏单位。
-     *
-     * 用户说他经常连续输入 2 到 10 个字；逐字上屏时一个字就是一个单位，所以放到 10，
-     * 正好让"打满 10 个字"这一串能整段拼出来。
-     */
-    private static final int MAX_COMPOUND_WORDS = 10;
     /** 自动造出来的短语最多几个汉字 —— 用户给的上限是 10 个字，再长就是整句了。 */
     private static final int MAX_USER_WORD_CHARS = 10;
     /**
@@ -2227,26 +2256,23 @@ public final class ImeEngine {
      */
     private static final int MIN_PHRASE_CHARS = 2;
     /**
-     * 两次上屏间隔超过这个时间就不算"连着打"，不再拼词。
+     * 两次上屏间隔超过这个时间，就不再记"上一个词 → 这个词"的联想关系。
      *
-     * **原来是 8 秒，太短了。** 用户打 shawany 先选「啥」，再打 wany、翻着候选找
-     * 「玩意」，光是找那一下就可能超过 8 秒；一超，前面那次上屏就被丢掉，于是
-     * 他怎么重复打都拼不出「啥玩意」。实测：两次选词之间停 9 秒的那一组，用户
-     * 词库里是一条都没落下的（词条数 0）。
-     *
-     * 放宽到 60 秒的代价是"打完一个词、停一会儿、再打另一个词"也可能被拼起来。
-     * 这个风险由 {@link UserDictionary#MIN_COUNT} 兜着：偶发的拼接只会出现一两次，
-     * 到不了门槛、不会进候选；只有真的反复连续打的串才累计得上去。
+     * 这里只管**联想账本**。自造词不按时间判，它按"一次输入"判：一次拼音从开始选到
+     * 被选完，中间选中的内容才合成一个词（见 {@link #rememberComposition}）。
+     * 早先这个常量还兼职管自造词的拼接，那套按"最近几次上屏"聚合的做法会把两次
+     * 输入的尾巴和头拼起来造出假词，已经整个去掉了。
      */
-    private static final long COMPOUND_WINDOW_MS = 60000L;
+    private static final long COMPOUND_WINDOW_MS = 8000L;
 
     /** 清空所有学习成果，回到出厂状态。 */
     public void resetLearning() {
         learning.clear();
         userDict.clear();
         editTracker.reset();
-        recentWords.clear();
-        recentPinyin.clear();
+        compositionWords.clear();
+        compositionPinyins.clear();
+        compositionRest = null;
         lastCommittedWord = null;
         rebuildTrie();
         decoder.invalidate();
@@ -2276,15 +2302,12 @@ public final class ImeEngine {
             // 剩下的用户词条一起重新插进去，所以顺带就把它清掉了）
             rebuildTrie();
         }
-        // 两个队列是并行的（同一个下标是同一个词的两半），必须一起删
-        java.util.Iterator<String> words = recentWords.iterator();
-        java.util.Iterator<String> pinyins = recentPinyin.iterator();
-        while (words.hasNext() && pinyins.hasNext()) {
-            String pending = words.next();
-            pinyins.next();
-            if (pending.equals(word)) {
-                words.remove();
-                pinyins.remove();
+        // 两个列表是并行的（同一个下标是同一个词的两半），必须一起删：
+        // 不清的话，这次输入选完时又会把它合回去，用户会觉得"明明删了它怎么又回来了"
+        for (int i = compositionWords.size() - 1; i >= 0; i--) {
+            if (compositionWords.get(i).equals(word)) {
+                compositionWords.remove(i);
+                compositionPinyins.remove(i);
             }
         }
         decoder.invalidate();

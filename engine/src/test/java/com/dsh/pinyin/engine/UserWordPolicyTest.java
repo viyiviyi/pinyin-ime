@@ -176,34 +176,47 @@ public class UserWordPolicyTest {
     }
 
     /**
-     * 用户报的真实场景：打 shawany 选「啥」，隔一会儿再打 wany 选「玩意」，
-     * 这样重复十几次，始终造不出「啥玩意」。
+     * 用户报的真实场景：打 shawany，先选「啥」（吃掉 sha、还剩 wany），再选
+     * 「玩意」（把 wany 也吃掉）。**这一次输入**里选中的内容合起来就是「啥玩意」，
+     * 打够门槛之后下次整串就能直接出来。
      *
-     * 根因是拼接窗口只有 8 秒：两次上屏隔得久了，前一次就被丢掉，于是每次都只
-     * 记下孤零零一次，永远到不了门槛。用户在中间翻候选找「玩意」很容易超过 8 秒。
-     *
-     * 这条测试中间真的停 9 秒 —— 它必须比 8 秒长，否则钉不住这个毛病。
+     * 这一条钉的是聚合的边界：一次拼音从开始选到被选完，才算一个词。
      */
     @Test
-    public void 两次选词之间隔九秒也照样能造出三字词() throws Exception {
+    public void 一次输入里分段选出来的词会被记住() throws IOException {
         ImeEngine engine = newEngine();
-
-        engine.candidates("shawany", 40);
-        engine.commit("shawany", "啥");
-        Thread.sleep(9000);
-        engine.candidates("wany", 40);
-        engine.commit("wany", "玩意");
-
-        // 再快速来两轮，凑够门槛（次数才累得起来）
-        for (int i = 0; i < 2; i++) {
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
             engine.candidates("shawany", 40);
-            engine.commit("shawany", "啥");
+            engine.commit("sha", "啥", "wany");
             engine.candidates("wany", 40);
-            engine.commit("wany", "玩意");
+            engine.commit("wany", "玩意", "");
         }
-
-        assertTrue("隔了九秒也该把「啥玩意」拼出来：" + engine.userDictionary().entries(),
+        assertTrue("该记下「啥玩意」：" + engine.userDictionary().entries(),
+                engine.isUserWord("啥玩意"));
+        assertTrue("下次打 shawany 该直接出来：" + engine.candidates("shawany", 60),
                 contains(engine.candidates("shawany", 60), "啥玩意"));
-        assertTrue("用户词库里该有它", engine.isUserWord("啥玩意"));
+    }
+
+    /**
+     * 两次不同的输入，选中的字**绝不能**拼成一个词。
+     *
+     * 用户先打 shawany 选「啥」，然后把剩下的拼音删掉、重新打 wany 选「玩意」——
+     * 这是两次输入，不是「啥玩意」。早先按"最近几次上屏"滑动聚合的实现会在这里
+     * 造出「啥玩意」，连做几轮还会连带造出「玩意啥」这种他从来没打过的组合。
+     */
+    @Test
+    public void 两次不同输入选的字不会被拼成一个词() throws IOException {
+        ImeEngine engine = newEngine();
+        for (int round = 0; round < UserDictionary.MIN_COUNT + 2; round++) {
+            // 第一次输入：只选「啥」，剩下的 wany 被用户删掉了
+            engine.commit("sha", "啥", "wany");
+            engine.onComposing("");            // 拼音被清空 = 这次输入到此为止
+            // 第二次输入：重新打进来的 wany
+            engine.commit("wany", "玩意", "");
+        }
+        assertFalse("两次不同的输入不该拼成一个词：" + engine.userDictionary().entries(),
+                engine.isUserWord("啥玩意"));
+        assertFalse("更不该留下倒过来的组合：" + engine.userDictionary().entries(),
+                engine.isUserWord("玩意啥"));
     }
 }

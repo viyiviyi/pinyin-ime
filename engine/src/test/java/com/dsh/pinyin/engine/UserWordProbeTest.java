@@ -30,10 +30,19 @@ public class UserWordProbeTest {
         }
     }
 
-    /** 逐字打一串字，一个字一次上屏。 */
-    private static void typeCharByChar(ImeEngine engine, String[] pinyins, String[] chars) {
-        for (int i = 0; i < chars.length; i++) {
-            engine.commit(pinyins[i], chars[i]);
+    /**
+     * 打一整串拼音，再一段一段选出来 —— 用户真正的打法。
+     *
+     * 每选掉一段，剩下的拼音还留在输入框里，所以要把"还剩多少"一路传下去；
+     * 全部选完这次输入才算结束（见 {@code ImeEngine.rememberComposition}）。
+     */
+    private static void typeBySelecting(ImeEngine engine, String[] pinyins, String[] words) {
+        for (int i = 0; i < words.length; i++) {
+            StringBuilder rest = new StringBuilder();
+            for (int k = i + 1; k < pinyins.length; k++) {
+                rest.append(pinyins[k]);
+            }
+            engine.commit(pinyins[i], words[i], rest.toString());
         }
     }
 
@@ -67,26 +76,35 @@ public class UserWordProbeTest {
         report.getParentFile().mkdirs();
         try (PrintWriter out = new PrintWriter(report, StandardCharsets.UTF_8.name())) {
 
-            // 场景一：逐字打 8 个字，每次都单独上屏
+            // 场景一：一次打完 8 个字的拼音，再一个个选出来（打满门槛次数）
             ImeEngine a = newEngine();
-            typeCharByChar(a, new String[]{
-                    "jin", "tian", "tian", "qi", "zhen", "hao", "ya", "a"
-            }, new String[]{"今", "天", "天", "气", "真", "好", "呀", "啊"});
-            dump(out, "场景一：逐字打「今天天气真好呀啊」8 个字", a);
+            for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+                typeBySelecting(a, new String[]{
+                        "jin", "tian", "tian", "qi", "zhen", "hao", "ya", "a"
+                }, new String[]{"今", "天", "天", "气", "真", "好", "呀", "啊"});
+            }
+            dump(out, "场景一：一次输入里选出「今天天气真好呀啊」8 个字，连做 3 遍", a);
 
-            // 场景二：逐字打 10 个字
+            // 场景二：一次打完 10 个字的拼音，再一个个选出来
             ImeEngine b = newEngine();
-            typeCharByChar(b, new String[]{
-                    "wo", "men", "yi", "qi", "qu", "kan", "dian", "ying", "hao", "ma"
-            }, new String[]{"我", "们", "一", "起", "去", "看", "电", "影", "好", "吗"});
-            dump(out, "场景二：逐字打「我们一起去看电影好吗」10 个字", b);
+            for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+                typeBySelecting(b, new String[]{
+                        "wo", "men", "yi", "qi", "qu", "kan", "dian", "ying", "hao", "ma"
+                }, new String[]{"我", "们", "一", "起", "去", "看", "电", "影", "好", "吗"});
+            }
+            dump(out, "场景二：一次输入里选出「我们一起去看电影好吗」10 个字，连做 3 遍", b);
 
-            // 场景三：同一个两字词反复打 5 次
+            // 场景三：一次打 baodan，先选「报」再选「单」，连着做 5 遍
             ImeEngine c = newEngine();
             for (int i = 0; i < 5; i++) {
-                c.commit("baodan", "报单");
+                c.candidates("baodan", 60);
+                c.commit("bao", "报", "dan");
+                // 选完「报」之后候选栏会按剩下的 dan 重算 —— 这一步不能省：
+                // 「单」的拼音是从候选里取的，不重算就取不到，会被按字反推成 shan
+                c.candidates("dan", 60);
+                c.commit("dan", "单", "");
             }
-            dump(out, "场景三：同一个两字词「报单」连打 5 次", c);
+            dump(out, "场景三：一次输入里选出「报单」，连做 5 遍", c);
 
             // 场景四：一个字反复打 10 次
             ImeEngine d = newEngine();
@@ -175,12 +193,12 @@ public class UserWordProbeTest {
             dumpList(out, e.candidates("wanyi", 40), 10);
 
             out.println();
-            out.println("=== 模拟连续 6 轮：打 shawany 选「啥」，再打 wany 选「玩意」 ===");
+            out.println("=== 模拟连续 6 轮：打 shawany，选「啥」再选「玩意」 ===");
             for (int i = 0; i < 6; i++) {
                 e.candidates("shawany", 40);
-                e.commit("shawany", "啥");
+                e.commit("sha", "啥", "wany");
                 e.candidates("wany", 40);
-                e.commit("wany", "玩意");
+                e.commit("wany", "玩意", "");
             }
             out.println("生效词条数：" + e.userDictionary().size());
             for (UserDictionary.Entry en : e.userDictionary().entries()) {
@@ -196,13 +214,13 @@ public class UserWordProbeTest {
                 dumpList(out, list, 12);
             }
 
-            // 对照：用户敲完整拼音 sha / wanyi
+            // 对照：用户敲的是完整拼音 sha / wanyi
             ImeEngine f = newEngine();
             for (int i = 0; i < 6; i++) {
                 f.candidates("sha", 40);
-                f.commit("sha", "啥");
+                f.commit("sha", "啥", "wanyi");
                 f.candidates("wanyi", 40);
-                f.commit("wanyi", "玩意");
+                f.commit("wanyi", "玩意", "");
             }
             out.println();
             out.println("=== 对照：敲完整拼音 sha / wanyi，连做 6 轮 ===");
@@ -217,39 +235,31 @@ public class UserWordProbeTest {
                 dumpList(out, list, 12);
             }
 
-            // 对照：两次选词之间隔得久（超过 8 秒的拼接窗口）
+            // 对照：选了「啥」之后把剩下的拼音删掉，重新打 wany 选「玩意」
             ImeEngine g = newEngine();
-            for (int i = 0; i < 3; i++) {
-                g.candidates("shawany", 40);
-                g.commit("shawany", "啥");
-                try {
-                    Thread.sleep(9000);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
-                g.candidates("wany", 40);
-                g.commit("wany", "玩意");
+            for (int i = 0; i < 6; i++) {
+                g.commit("sha", "啥", "wany");
+                g.onComposing("");            // 拼音被清空 = 这次输入到此为止
+                g.commit("wany", "玩意", "");
             }
             out.println();
-            out.println("=== 对照：每轮中间停 9 秒（超过 8 秒拼接窗口），只做 3 轮 ===");
+            out.println("=== 对照：两次不同的输入（选「啥」后删掉拼音，重打 wany）===");
             out.println("生效词条数：" + g.userDictionary().size());
             for (UserDictionary.Entry en : g.userDictionary().entries()) {
                 out.println("  " + en);
             }
-            out.println("「啥玩意」=" + (g.isUserWord("啥玩意") ? "记下了" : "没记住"));
+            out.println("「啥玩意」=" + (g.isUserWord("啥玩意") ? "记下了（不该）" : "没记住（对）"));
 
-            // 对照：逐字选「啥」「玩」「意」
+            // 对照：一次输入里逐字选「啥」「玩」「意」
             ImeEngine h = newEngine();
             for (int i = 0; i < 6; i++) {
-                h.candidates("sha", 40);
-                h.commit("sha", "啥");
-                h.candidates("wan", 40);
-                h.commit("wan", "玩");
-                h.candidates("yi", 40);
-                h.commit("yi", "意");
+                h.candidates("shawany", 40);
+                h.commit("sha", "啥", "wanyi");
+                h.commit("wan", "玩", "yi");
+                h.commit("yi", "意", "");
             }
             out.println();
-            out.println("=== 对照：逐字选「啥」「玩」「意」，6 轮 ===");
+            out.println("=== 对照：一次输入里逐字选「啥」「玩」「意」，6 轮 ===");
             out.println("生效词条数：" + h.userDictionary().size());
             for (UserDictionary.Entry en : h.userDictionary().entries()) {
                 out.println("  " + en);
