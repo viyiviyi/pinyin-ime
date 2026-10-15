@@ -214,6 +214,41 @@ public class UserWordProbeTest {
         }
     }
 
+    /**
+     * 诊断：短输入里冒出来的怪候选是哪条路进来的。
+     *
+     * 用户报"完整或不完整的拼音都很难准确地打出需要的词"。实测里最扎眼的是短输入：
+     * 打 zhe 冒出「乙」排第 5，打 we 时「玩儿」压着「为」。这里把候选连它的来路
+     * （半截 / 容错 / 组合 / 解码）一起打出来，好定位是哪条路在乱入。
+     */
+    @Test
+    public void 诊断_短输入里冒出来的怪候选() throws IOException {
+        File report = new File("build/short-input-diag.txt");
+        report.getParentFile().mkdirs();
+        try (PrintWriter out = new PrintWriter(report, StandardCharsets.UTF_8.name())) {
+            ImeEngine engine = newEngine();
+            for (String input : new String[]{"zhe", "we", "sha", "ni", "nihao"}) {
+                dumpFull(out, engine, input, 25);
+                out.println();
+            }
+        }
+    }
+
+    private static void dumpFull(PrintWriter out, ImeEngine engine, String input, int max) {
+        List<ImeEngine.Candidate> list = engine.candidates(input, 400);
+        out.println("=== " + input + " 共 " + list.size() + " 个候选 ===");
+        for (int i = 0; i < Math.min(max, list.size()); i++) {
+            ImeEngine.Candidate c = list.get(i);
+            out.println(String.format("  %2d. %-8s %-14s 分 %7.3f  %s%s%s%s consumed=%d",
+                    i + 1, c.word, c.pinyin, c.score,
+                    c.complete ? "" : "半截 ",
+                    c.fuzzy ? "容错 " : "",
+                    c.composed ? "组合 " : "",
+                    c.decoded ? "解码 " : "",
+                    c.consumed));
+        }
+    }
+
     /** 「啥」和「啥玩意」在第几、多少分。 */
     private static String describe(List<ImeEngine.Candidate> list) {
         StringBuilder sb = new StringBuilder();

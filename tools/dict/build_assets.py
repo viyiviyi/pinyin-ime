@@ -77,6 +77,10 @@ SECONDARY_BONUS_CAP = 300
 MAX_READINGS_PER_WORD = 4
 # 每个字最多保留几个读音（主音 + 附加音）
 MAX_READINGS_PER_CHAR = 3
+# 读音在 kHanyuPinlu 里查不到时，给它主音词频的百分之几。
+# 不删它（生僻读音也得打得出来），但也不让它挤到常用读音前面 ——
+# 「乙」的 zhe2（笔画名读法）就是这么处理的。
+UNLISTED_READING_SHARE = 0.01
 
 
 # --------------------------------------------------------------- 音节表 ----
@@ -121,24 +125,52 @@ def strip_tone(raw):
 
 def load_readings():
     """
-    返回 {汉字: [读音, ...]}，主音来自 Unihan kMandarin，附加音来自手工多音字表。
-    只有落在音节表里的读音才会被采纳。
+    返回 ({汉字: [读音, ...]}, {汉字: {读音: 频次}})。
+
+    读音的来源有三层，按可信度从高到低：
+
+      1. **kHanyuPinlu**（现代汉语频率词典）—— 它直接给出"这个字每个读音被用过
+         多少次"（如「呵」的 ā(392) hē(64)），是判断"这个读音算不算数"最硬的证据；
+      2. **kMandarin**（Unihan 主音）—— 只有一个音，用作没有频次数据时的兜底；
+      3. **polyphones.txt** —— 人工整理的主音之外的常用读音。
+
+    为什么不能只用 CEDICT 的读音：它会把冷门读法也写进来。「乙」在 CEDICT 里有
+    zhe2（它当"笔画名"时的读法），而词频表记的是"整个字"的总频次、不分读音，
+    照搬的话这个几乎没人用的音会拿到和常用音一样高的分，打 zhe 时排到第 5。
+    按 kHanyuPinlu 判，「乙」只有 yǐ(45)，zhe 直接出局；而「泊」的 pō(26) bó(11)
+    两个都有证据，照留不误。
     """
     primary = {}
+    pinlu = {}
     with io.open(UNIHAN, encoding='utf-8') as f:
         for line in f:
             if not line.startswith('U+'):
                 continue
             parts = line.rstrip('\n').split('\t')
-            if len(parts) < 3 or parts[1] != 'kMandarin':
+            if len(parts) < 3:
                 continue
             try:
                 ch = chr(int(parts[0][2:], 16))
             except ValueError:
                 continue
-            pinyin = strip_tone(parts[2].split(' ')[0])
-            if pinyin in SYLLABLES:
-                primary[ch] = pinyin
+            if parts[1] == 'kMandarin':
+                pinyin = strip_tone(parts[2].split(' ')[0])
+                if pinyin in SYLLABLES:
+                    primary[ch] = pinyin
+            elif parts[1] == 'kHanyuPinlu':
+                counts = {}
+                for item in parts[2].split():
+                    # 形如 yǐ(45)
+                    idx = item.find('(')
+                    if idx <= 0 or not item.endswith(')'):
+                        continue
+                    pinyin = strip_tone(item[:idx])
+                    try:
+                        counts[pinyin] = int(item[idx + 1:-1])
+                    except ValueError:
+                        continue
+                if counts:
+                    pinlu[ch] = counts
 
     extra = defaultdict(list)
     poly_path = os.path.join(HERE, 'polyphones.txt')
@@ -168,7 +200,7 @@ def load_readings():
     for ch, extra_list in extra.items():
         if ch not in readings and extra_list:
             readings[ch] = extra_list[:MAX_READINGS_PER_CHAR]
-    return readings
+    return readings, pinlu
 
 
 # --------------------------------------------------------------- 词典 ----
@@ -426,8 +458,32 @@ def write_dict(words, path):
 def main():
     started = time.time()
     print('== 1/5 载入注音表 ==')
-    readings = load_readings()
-    print('  有注音的汉字：%d' % len(readings))
+    readings, pinlu = load_readings()
+    print('  有注音的汉字：%d，有读音频次数据的：%d' % (len(readings), len(pinlu)))
+
+    def reading_score(ch, pinyin, freq):
+        """
+        单字的一个读音该给多少分。
+
+        主音拿**全部**，其余读音按它在现代汉语频率词典里的相对频次折算。这样：
+          · 「呵」在 ā(392) 拿全分、在 hē(64) 拿 64/392 —— 打 a 时「呵」很靠前，
+            打 he 时也不会消失；
+          · 「乙」的 zhe2 在 kHanyuPinlu 里根本没有，只拿到 1%。
+        两个结果都对。
+
+        为什么主音必须拿全分：模型的 token 顺序是按单字词频排的
+        （Vocabulary.build 取每个字的**最高**频次），主音占着那个最高值，
+        词库的 vocabHash 才不会因为这次调整而变、模型才不会被判成"格式不符"。
+        """
+        if full_reading.get(ch) == pinyin:
+            return freq
+        counts = pinlu.get(ch)
+        if counts:
+            top = max(counts.values())
+            share = counts.get(pinyin)
+            if share:
+                return max(1, int(freq * share / top))
+        return max(1, int(freq * UNLISTED_READING_SHARE))
 
     print('== 2/5 解析 CC-CEDICT ==')
     cedict, trad2simp, lines, bad, short = load_cedict()
@@ -500,13 +556,51 @@ def main():
 
     entries = []
     seen = set()
+    # 单字：CEDICT 里同一个字可能带着冷门读法（「乙」有 zhe2，那是它当"笔画名"
+    # 时的读法），而词频表记的是"整个字"的总频次、并不分读音 —— 照搬的话这个
+    # 几乎没人用的音会拿到和常用音一样高的分，打 zhe 时排到第 5。
+    # 所以单字的每个读音按它自己的使用频次分别给分（见 reading_score）。
+    #
+    # 先定下"每个字哪个读音拿全分"。不光是排序问题：模型的 token 顺序按单字词频
+    # 排，每个字的最高频次必须和以前一模一样，否则 vocabHash 变了、模型会拒绝加载。
+    # 所以哪怕 kHanyuPinlu 里一个都没对上（生僻字、或者 CEDICT 只收了次读音），
+    # 也要从 CEDICT 给的读音里挑一个给全分。
+    full_reading = {}
+    for word in word_freq:
+        if len(word) != 1:
+            continue
+        pinyins = word_pinyin.get(word, [])
+        if not pinyins:
+            continue
+        main = None
+        counts = pinlu.get(word)
+        if counts:
+            for pinyin, _count in sorted(counts.items(), key=lambda kv: -kv[1]):
+                if pinyin in pinyins:
+                    main = pinyin
+                    break
+        if main is None:
+            for pinyin in readings.get(word, []):
+                if pinyin in pinyins:
+                    main = pinyin
+                    break
+        full_reading[word] = main if main is not None else pinyins[0]
+
+    discounted = 0
     for word, freq in ranked:
         for pinyin in word_pinyin.get(word, []):
+            score = freq
+            if len(word) == 1:
+                score = reading_score(word, pinyin, freq)
+                if score < freq:
+                    discounted += 1
             key = (pinyin, word)
             if key in seen:
                 continue
             seen.add(key)
-            entries.append((pinyin, word, freq))
+            entries.append((pinyin, word, score))
+    if discounted:
+        print('  单字的非主音按使用频次折算：%d 条（如「乙」的 zhe2 只拿到 1%%）' % discounted)
     print('  词条：%d（含多音组合）' % len(entries))
 
     # 单字表，按"这个字有多常用"分档定分。
@@ -556,8 +650,6 @@ def main():
             seen.add(key)
             entries.append((pinyin, ch, freq))
             char_count += 1
-    print('  单字：%d 个（高频表 %d + 口语 %d + 一级 %d + 二级 %d），%d 条读音'
-          % (len(char_freq), len(hot), len(spoken), len(primary), len(secondary), char_count))
 
     size = write_dict(entries, OUT_DICT)
     print('== 5/5 写出 ==')
