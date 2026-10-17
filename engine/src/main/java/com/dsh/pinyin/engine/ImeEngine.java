@@ -2108,11 +2108,15 @@ public final class ImeEngine {
             return;
         }
         String flatInput = flatPinyin(input);
-        if (compositionRest == null || !relatedSound(compositionRest, flatInput)) {
-            // 接不上上一次 → 这是新的一次输入，之前攒的不算
+        if (compositionRest == null) {
+            // 上一次输入已经收尾了，这是一次新的
             compositionWords.clear();
             compositionPinyins.clear();
         }
+        // **中途改拼音不影响累积**：用户改拼音是为了修正输入，改完仍然是在完成
+        // 这一次输入（用户原话："改拼音后选的肯定算啊，要不然要这个编辑拼音干嘛"）。
+        // 所以这里**不比较**"这次吃掉的拼音接不接得上上一次剩下的" —— 一次输入的
+        // 边界只有两个：拼音被选完（rest 变空），或者拼音被清空（onComposing("")）。
         compositionWords.add(word);
         compositionPinyins.add(pinyin);
         compositionRest = flatPinyin(rest);
@@ -2122,21 +2126,7 @@ public final class ImeEngine {
         finishComposition();
     }
 
-    /**
-     * 这两串拼音是不是"同一段输入的先后两截"。
-     *
-     * 只比开头：{@code rest} 是还没被选掉的那段，{@code input} 是这一次被吃掉的
-     * 那段，后者应当是前者的开头。简拼会让两边长短不一样（打 wany 选「玩意」时
-     * input 可能是 wanyi、rest 是 wany），所以只要有一方是另一方的前缀就算对得上。
-     */
-    private static boolean relatedSound(String rest, String input) {
-        if (rest.isEmpty() || input.isEmpty()) {
-            return true;
-        }
-        return rest.startsWith(input) || input.startsWith(rest);
-    }
-
-    /** 去掉拼音串里的分隔符，只留字母，用来比较两段拼音接不接得上。 */
+    /** 去掉拼音串里的分隔符，只留字母（记录累积用的"还剩多少拼音"）。 */
     private static String flatPinyin(String pinyin) {
         if (pinyin == null || pinyin.isEmpty()) {
             return "";

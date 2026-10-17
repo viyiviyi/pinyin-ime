@@ -260,13 +260,14 @@ public class UserWordPolicyTest {
     }
 
     /**
-     * 把剩下的拼音整个换成别的之后，**最后选的那个词本身**还是要被记下来。
+     * 把剩下的拼音整个换成别的，**前面选的字仍然要一起算进来**。
      *
-     * 拼接作废（不该和前面的「啥」凑成一个词），但"这一次上屏的整串"仍然是一次
-     * 独立的输入 —— 用户最终选走的东西照样进自造词库。
+     * 用户原话："改拼音后选的肯定算啊，要不然要这个编辑拼音干嘛？我从输拼音到
+     * 消耗完毕选择的字都应该组在一起当做用户词。" 所以改拼音不作废累积 ——
+     * 一次输入的边界只有两个：拼音被选完，或者被清空。
      */
     @Test
-    public void 改拼音之后最后选的那个词本身仍然会被记() throws IOException {
+    public void 改拼音之后选的仍然和前面的字组在一起() throws IOException {
         ImeEngine engine = newEngine();
         assertFalse("前提：「需药」不是词库词", engine.isDictionaryWord("需药"));
         for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
@@ -277,9 +278,7 @@ public class UserWordPolicyTest {
             engine.candidates("xuyao", 40);
             engine.commit("xuyao", "需药", "");
         }
-        assertTrue("最后选的那个词本身该被记：" + engine.userDictionary().entries(),
-                engine.isUserWord("需药"));
-        assertFalse("但不该和前面选的「啥」拼起来",
+        assertTrue("改拼音之后选的该和前面的「啥」组在一起：" + engine.userDictionary().entries(),
                 engine.isUserWord("啥需药"));
     }
 }
