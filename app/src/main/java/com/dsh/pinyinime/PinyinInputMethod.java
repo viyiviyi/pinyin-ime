@@ -202,6 +202,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable saveTask = this::saveNow;
 
+    /** 按住方向键多久开始连发、连发间隔多少毫秒。 */
+    private static final long REPEAT_DELAY_MS = 380;
+    private static final long REPEAT_INTERVAL_MS = 55;
+
+    /** 当前正在连发的那个键（同一时刻只允许一个，见 {@link RepeatTouch}）。 */
+    private RepeatTouch activeRepeat;
+
     /** 自己留一份剪贴板历史 —— 系统的只记最近一次。 */
     private final ClipboardHistory clipboardHistory = new ClipboardHistory();
 
@@ -1278,6 +1285,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 候选一重画，原来那个锚点 View 就没了 —— 菜单再浮着就没地方可依（位置会
         // 停在旧坐标上）。所以重画之前先把它收掉。
         hideCandidateMenu();
+        // 候选栏上的左右箭头会被重画掉，正在连发的那一下必须停 —— 否则它会对着
+        // 一个已经不存在的键继续挪光标。
+        stopRepeat();
         candidateBar.removeAllViews();
         // 候选重算之后要把横向滚动退回开头。用户刚选掉一个词，接下来这一屏是
         // 全新的候选，停在上一轮的滚动位置上没有意义，还会让人以为前面没词了。
@@ -1509,8 +1519,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 光标是**开面板**的开关，和它们不是一类，摆在一排的最后（"收起键盘"前面）。
         // 开面板的和不开面板的混在一起，最容易点错的就是"想挪光标却开了面板"。
         addToolButton(toolButton("Tab", v -> sendKey(KeyEvent.KEYCODE_TAB)));
-        addToolButton(toolButton("←", v -> moveCursor(-1)));
-        addToolButton(toolButton("→", v -> moveCursor(1)));
+        addToolButton(arrowToolButton("←", -1));
+        addToolButton(arrowToolButton("→", 1));
         addToolButton(iconToolButton(ImeIcons.CURSOR, "光标",
                 v -> showPanel(PANEL_CURSOR)));
         addToolButton(iconToolButton(ImeIcons.HIDE_KEYBOARD, "收起键盘",
@@ -1688,6 +1698,19 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         centerKeyText(view);
         view.setContentDescription(label);
         view.setOnClickListener(onClick);
+        return view;
+    }
+
+    /**
+     * 候选条上的左右箭头：按住不放连续移动光标（见 {@link RepeatTouch}）。
+     *
+     * 点击走 {@code onClick} 那条路在这里走不到了 —— 触摸已经被 RepeatTouch
+     * 整段接管，DOWN 就立刻触发一次，行为上仍然等于"点一下移一格"。
+     * contentDescription 照旧由 {@link #toolButton} 设好，无障碍和测试都靠它认键。
+     */
+    private View arrowToolButton(String label, int direction) {
+        View view = toolButton(label, null);
+        view.setOnTouchListener(new RepeatTouch(() -> moveCursor(direction)));
         return view;
     }
 
@@ -1878,6 +1901,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      */
     private void showPanel(int panel) {
         activePanel = panel;
+        // 面板一换，键盘区整块重建，原来按着的方向键已经不在屏幕上了 —— 连发要停
+        stopRepeat();
         // 从替换浮层里点去别的面板（工具排上的设置/光标），浮层要跟着收掉 ——
         // 它浮在候选栏上方，留下来就是一层和当前面板毫无关系的框。
         if (panel != PANEL_KEYBOARD) {
@@ -2485,10 +2510,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /**
      * 方向键：九宫格里九个格子一样大，箭头靠字号把自己和四角那些文字键区分开 ——
      * 28sp 对 15sp，一眼就能看出哪几个是主操作。
+     *
+     * 按住不放连续触发（见 {@link RepeatTouch}）：走长文本时一下一下点太累。
      */
     private TextView arrowKey(String label, int keyCode) {
         TextView view = panelKey(label, v -> sendArrow(keyCode));
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        view.setOnTouchListener(new RepeatTouch(() -> sendArrow(keyCode)));
         return view;
     }
 
@@ -3403,6 +3431,86 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 default:
                     return true;
             }
+        }
+    }
+
+    /**
+     * 按住不放就连续触发。
+     *
+     * 用在光标面板的四个方向键和候选条上的左右箭头上 —— 要挪十几个字的时候，
+     * 一下一下点会把手指点到发麻。
+     *
+     * 触发节奏：按下**先立刻走一次**（单击的手感不能变），停 REPEAT_DELAY_MS
+     * 之后再开始连发，之后每 REPEAT_INTERVAL_MS 一次；抬手或系统取消就停。
+     *
+     * 同一时刻只允许一个键在连发：手指滚到相邻键上、或者面板被重建，上一次的
+     * 连发任务要是还挂着，光标就会朝两个方向轮流跳。所以按下新键时先把旧的停掉，
+     * 换页和候选重算时也调 {@link #stopRepeat}。
+     */
+    private final class RepeatTouch implements View.OnTouchListener {
+        private final Runnable action;
+        private boolean repeating;
+
+        private final Runnable tick = new Runnable() {
+            @Override
+            public void run() {
+                if (!repeating) {
+                    return;
+                }
+                action.run();
+                handler.postDelayed(this, REPEAT_INTERVAL_MS);
+            }
+        };
+
+        RepeatTouch(Runnable action) {
+            this.action = action;
+        }
+
+        @Override
+        public boolean onTouch(View v, MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    stopRepeat();
+                    activeRepeat = this;
+                    repeating = true;
+                    action.run();
+                    handler.postDelayed(tick, REPEAT_DELAY_MS);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    finish();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    // 手指滑出这个键的方块就停 —— 和键盘上长按退格的手感一致：
+                    // 滑走的意思是"我不要了"，不该对着滑到新位置的键继续走
+                    if (repeating && outOfBounds(v, event)) {
+                        finish();
+                    }
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        private boolean outOfBounds(View v, MotionEvent event) {
+            float x = event.getX();
+            float y = event.getY();
+            return x < 0 || y < 0 || x > v.getWidth() || y > v.getHeight();
+        }
+
+        private void finish() {
+            repeating = false;
+            handler.removeCallbacks(tick);
+            if (activeRepeat == this) {
+                activeRepeat = null;
+            }
+        }
+    }
+
+    /** 停掉正在连发的那个键。换面板、重算候选时都要调，否则它会在旧目标上继续跑。 */
+    private void stopRepeat() {
+        if (activeRepeat != null) {
+            activeRepeat.finish();
         }
     }
 

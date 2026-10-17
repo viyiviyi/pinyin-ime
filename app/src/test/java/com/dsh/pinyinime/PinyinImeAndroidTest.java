@@ -21,6 +21,7 @@ import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -2605,6 +2606,183 @@ public class PinyinImeAndroidTest {
         return null;
     }
 
+    // ------------------------------------------------ 方向键长按连发 ----
+
+    /** 按 contentDescription 找工具排里的某一个按钮。 */
+    private static View toolWithDescription(View toolBar, String label) {
+        ViewGroup group = (ViewGroup) toolBar;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            CharSequence name = group.getChildAt(i).getContentDescription();
+            if (name != null && label.contentEquals(name)) {
+                return group.getChildAt(i);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 在工具排上"点一下"某个按钮。
+     *
+     * **不能用 performClick**：候选栏上的左右箭头现在挂的是 OnTouchListener（按住连发），
+     * performClick 直接调 OnClickListener，绕过了触摸这一层 —— 那条路本来就没有监听器，
+     * 点了什么都不会发生。只有真的走 DOWN/UP 才和用户手上的路径一致。
+     */
+    private static void pressTool(PinyinInputMethod service, String label) {
+        View view = toolWithDescription(service.toolBarForTest(), label);
+        assertNotNull("该有工具按钮：" + label, view);
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 10, 10, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 50, MotionEvent.ACTION_UP, 10, 10, 0));
+    }
+
+    /** 按文字在整棵子树里找一个 View（面板里的方向键只有文字）。 */
+    private static View findByText(View root, String text) {
+        if (root instanceof TextView) {
+            CharSequence current = ((TextView) root).getText();
+            if (current != null && text.contentEquals(current)) {
+                return root;
+            }
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) root;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findByText(group.getChildAt(i), text);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 候选条上的左右箭头按住不放要连续移动光标。
+     *
+     * 一次只走一格的话，挪十几步就得点十几下 —— 用户提的就是这条。
+     */
+    @Test
+    public void 候选条的箭头按住会连续移动光标() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> downs = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    downs.add(event.getKeyCode());
+                }
+                return true;
+            }
+        });
+
+        View right = toolWithDescription(service.toolBarForTest(), "→");
+        assertNotNull("该有右箭头", right);
+
+        long t = SystemClock.uptimeMillis();
+        right.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 10, 10, 0));
+        assertEquals("按下那一下就立刻走一格，和单击一样：实际 " + downs, 1, downs.size());
+        assertEquals("该是右方向键", KeyEvent.KEYCODE_DPAD_RIGHT, (int) downs.get(0));
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        int held = downs.size();
+        assertTrue("按住该一直往右走，实际只走了 " + held + " 次", held >= 5);
+        for (int key : downs) {
+            assertEquals("连发出来的都该是右方向键", KeyEvent.KEYCODE_DPAD_RIGHT, key);
+        }
+
+        right.dispatchTouchEvent(MotionEvent.obtain(t, t + 1000, MotionEvent.ACTION_UP, 10, 10, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        assertEquals("抬手之后必须停，否则光标会一直往右跑", held, downs.size());
+    }
+
+    @Test
+    public void 方向键短按只走一格() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<Integer> downs = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    downs.add(event.getKeyCode());
+                }
+                return true;
+            }
+        });
+
+        View left = toolWithDescription(service.toolBarForTest(), "←");
+        assertNotNull("该有左箭头", left);
+        long t = SystemClock.uptimeMillis();
+        left.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 10, 10, 0));
+        left.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, 10, 10, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2));
+
+        assertEquals("点一下只走一格，实际：" + downs, 1, downs.size());
+        assertEquals(KeyEvent.KEYCODE_DPAD_LEFT, (int) downs.get(0));
+    }
+
+    @Test
+    public void 光标面板的方向键按住也会连发() throws Exception {
+        PinyinInputMethod service = startService();
+        service.openCursorPanelForTest();
+        final List<Integer> downs = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    downs.add(event.getKeyCode());
+                }
+                return true;
+            }
+        });
+
+        View up = findByText(service.keyboardAreaForTest(), "↑");
+        assertNotNull("光标面板该有上方向键", up);
+        long t = SystemClock.uptimeMillis();
+        up.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 10, 10, 0));
+        assertEquals("按下立刻走一格", 1, downs.size());
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        int held = downs.size();
+        assertTrue("按住上键该一直往上走，实际 " + held + " 次", held >= 5);
+        for (int key : downs) {
+            assertEquals(KeyEvent.KEYCODE_DPAD_UP, key);
+        }
+
+        up.dispatchTouchEvent(MotionEvent.obtain(t, t + 1000, MotionEvent.ACTION_UP, 10, 10, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        assertEquals("抬手之后必须停", held, downs.size());
+    }
+
+    /**
+     * 面板换掉的时候正在连发的那一下必须停。
+     *
+     * 键都被重画掉了还继续跑，就是对着一个已经不在屏幕上的目标挪光标。
+     */
+    @Test
+    public void 换面板之后连发会停() throws Exception {
+        PinyinInputMethod service = startService();
+        service.openCursorPanelForTest();
+        final List<Integer> downs = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    downs.add(event.getKeyCode());
+                }
+                return true;
+            }
+        });
+
+        View right = findByText(service.keyboardAreaForTest(), "→");
+        assertNotNull("光标面板该有右方向键", right);
+        long t = SystemClock.uptimeMillis();
+        right.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, 10, 10, 0));
+        int before = downs.size();
+
+        service.openCursorPanelForTest();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        assertEquals("面板重建之后不该还对着旧键连发", before, downs.size());
+    }
+
     // ---------------------------------------------------- 候选栏工具按钮 ----
 
     @Test
@@ -4148,8 +4326,8 @@ public class PinyinImeAndroidTest {
             }
         });
 
-        service.clickToolForTest("←");
-        service.clickToolForTest("→");
+        pressTool(service, "←");
+        pressTool(service, "→");
         service.clickToolForTest("Tab");
 
         assertEquals("该依次发左、右、Tab 三个按键",
@@ -4185,12 +4363,12 @@ public class PinyinImeAndroidTest {
             }
         });
 
-        service.clickToolForTest("→");
+        pressTool(service, "→");
         assertEquals(1, metas.size());
         assertEquals("没压修饰键时是裸方向键", 0, metas.get(0).intValue());
 
         service.toggleModifierForTest(PinyinInputMethod.shiftForTest());
-        service.clickToolForTest("→");
+        pressTool(service, "→");
         assertEquals("按键还是右方向键", android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
                 codes.get(1).intValue());
         assertTrue("压着 Shift 时该带 Shift 位，实际 " + metas.get(1),
@@ -4200,7 +4378,7 @@ public class PinyinImeAndroidTest {
 
         // 持续长按（上滑打开）是"从现在起一直带上"，发一次不该把它用掉
         service.swipeModifierForTest("Shift");
-        service.clickToolForTest("←");
+        pressTool(service, "←");
         assertEquals(android.view.KeyEvent.KEYCODE_DPAD_LEFT, codes.get(2).intValue());
         assertTrue("持续长按时也该带 Shift 位，实际 " + metas.get(2),
                 (metas.get(2) & android.view.KeyEvent.META_SHIFT_ON) != 0);
@@ -4208,7 +4386,7 @@ public class PinyinImeAndroidTest {
 
         // Ctrl + 方向键：位要拼在一起，不是一个盖掉另一个
         service.toggleModifierForTest(PinyinInputMethod.ctrlForTest());
-        service.clickToolForTest("←");
+        pressTool(service, "←");
         int both = metas.get(3);
         assertTrue("该带 Ctrl 位，实际 " + both,
                 (both & android.view.KeyEvent.META_CTRL_ON) != 0);
