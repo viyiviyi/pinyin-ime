@@ -158,6 +158,23 @@ public final class LearningStore {
         }
     }
 
+    /**
+     * 为**词里的一个字**补记一次：用户选「天气」，说明他认可「天」和「气」，
+     * 下次打 tian 时「天」该排得更前。
+     *
+     * **只动排序用的那张使用分表**，不碰按应用的统计（`appCounts` / `appTotals`）
+     * 和总数（`globalTotal`）。理由是那几张表算的是"占比"：{@link #appBoost} 拿
+     * "这个词在这个应用里出现几次" 除以总数，把组成字的补记也算进分母，会让所有词
+     * 的偏好一起变低。而且补记只记排序就够了 —— 它就是为排序加的。
+     */
+    public void recordWordPart(String word) {
+        if (word == null || word.isEmpty()) {
+            return;
+        }
+        useScore.merge(word, 1, Integer::sum);
+        useUpdated.put(word, System.currentTimeMillis());
+    }
+
     /** 3 天以内不算"久不用"。 */
     private static final long IDLE_QUIET_MS = 3L * 24 * 3600 * 1000;
     /** 3 到 7 天：用出来的分留六成。 */

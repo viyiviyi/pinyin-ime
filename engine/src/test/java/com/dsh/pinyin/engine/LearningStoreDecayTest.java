@@ -101,4 +101,28 @@ public class LearningStoreDecayTest {
         long now = System.currentTimeMillis();
         assertEquals("清空之后不该还有分", 0, store.decayedUse("啥", now + 2 * DAY));
     }
+
+    @Test
+    public void 补记组成字会动它的使用分() {
+        LearningStore store = new LearningStore();
+        long now = System.currentTimeMillis();
+        store.recordCommit("com.test.app", "天气");
+        for (char ch : "天气".toCharArray()) {
+            store.recordWordPart(String.valueOf(ch));
+        }
+        assertEquals("整词该记一次", 1, store.decayedUse("天气", now + DAY));
+        assertEquals("「天」该记一次", 1, store.decayedUse("天", now + DAY));
+        assertEquals("「气」该记一次", 1, store.decayedUse("气", now + DAY));
+    }
+
+    @Test
+    public void 补记组成字不会把上屏总数撑大() {
+        LearningStore store = new LearningStore();
+        store.recordCommit("com.test.app", "天气");
+        for (char ch : "天气".toCharArray()) {
+            store.recordWordPart(String.valueOf(ch));
+        }
+        // 只上屏了一次（一个词），补记的两个字不该算成两次额外的上屏
+        assertEquals("总上屏数应当还是 1", 1L, store.totalCommits());
+    }
 }

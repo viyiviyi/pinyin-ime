@@ -1996,6 +1996,15 @@ public final class ImeEngine {
         EditTracker.Correction fix = editTracker.commit(input, word, precedingText, now);
 
         learning.recordCommit(packageName, word);
+        // 词里的每个字也各记一次：用户选「天气」，说明他认可「天」和「气」，
+        // 下次打 tian 时「天」该排得更前。只记整词的话，**选词永远不会动单字的
+        // 频率** —— 用户报的正是这个（"输入词选字的时候是不是没有改变字的使用
+        // 频率"）。这些补记只进排序用的使用分，不进按应用的统计。
+        if (word.length() > 1) {
+            for (int i = 0; i < word.length(); i++) {
+                learning.recordWordPart(String.valueOf(word.charAt(i)));
+            }
+        }
         if (fix != null) {
             learning.recordCorrection(fix.precedingText, fix.pinyin, fix.rejected, fix.accepted);
         }
@@ -2040,6 +2049,12 @@ public final class ImeEngine {
         }
 
         learning.recordCommit(packageName, word);
+        // 同上：联想里点出来的词也说明它里面的字被用过
+        if (word.length() > 1) {
+            for (int i = 0; i < word.length(); i++) {
+                learning.recordWordPart(String.valueOf(word.charAt(i)));
+            }
+        }
         lastCommitTime = now;
         // 联想里点出来的词没有拼音输入，也就没有"这一次输入"可言：它自己就是一个
         // 完整的词，按整串单独记一条就行（词库里通常本来就有它）。**不能往上面那次

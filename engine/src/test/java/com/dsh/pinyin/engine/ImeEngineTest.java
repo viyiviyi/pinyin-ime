@@ -2201,4 +2201,26 @@ public class ImeEngineTest {
         }
         return true;
     }
+
+    /**
+     * 选一个**词**，它里面的每个字也该算"被用过一次"。
+     *
+     * 用户报的正是这里：以前 `recordCommit` 只记整词，选「天气」只加「天气」的分，
+     * 「天」和「气」一个字都不动 —— 于是他打了很久「天气」，单独打 `qi` 时「气」
+     * 还是排在同一位置。
+     */
+    @Test
+    public void 选词之后词里的字在候选里排得更前() throws IOException {
+        ImeEngine engine = newEngine();
+        int before = rankOf(engine.candidates("qi", 200), "气");
+        assertTrue("前提：「气」本来就该在候选里，实际 " + before, before >= 0);
+
+        for (int i = 0; i < 12; i++) {
+            engine.commit("tianqi", "天气", "");
+        }
+
+        int after = rankOf(engine.candidates("qi", 200), "气");
+        assertTrue("选过十二次「天气」之后，「气」在 qi 下面该排得更前：" + before + " → " + after,
+                after >= 0 && after < before);
+    }
 }
