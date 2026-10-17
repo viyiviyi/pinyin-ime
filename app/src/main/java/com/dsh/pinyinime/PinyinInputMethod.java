@@ -2639,7 +2639,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         replaceFindCount.setVisibility(View.GONE);
         content.addView(replaceRow(replaceFindBox, replaceFindCount));
         LinearLayout.LayoutParams withParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         withParams.topMargin = dp(6);
         content.addView(replaceRow(replaceWithBox, null), withParams);
 
@@ -2657,9 +2657,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         content.addView(row, rowParams);
 
         int width = replacePopupWidth();
-        content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int height = Math.max(content.getMeasuredHeight(), dp(REPLACE_ROW_HEIGHT_DP * 3));
+        int height = replacePopupHeight(content);
         replacePopup = new PopupWindow(content, width, height);
         // 弹层按定义就画在锚点之外，不关裁剪它根本露不出来
         replacePopup.setClippingEnabled(false);
@@ -2678,7 +2676,50 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return Math.max(width, dp(120));
     }
 
+    /**
+     * 浮层该有多高：内容自己量出来的高度，最少三格（两个框加按钮），
+     * 最多屏高的一半 —— 再高就把底下那个键盘盖掉了，而框里的字还得靠它打进去。
+     */
+    private int replacePopupHeight(View content) {
+        int width = replacePopupWidth();
+        content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int height = Math.max(content.getMeasuredHeight(), dp(REPLACE_ROW_HEIGHT_DP * 3));
+        return Math.min(height, getResources().getDisplayMetrics().heightPixels / 2);
+    }
+
+    /**
+     * 框里多打一行，浮层就要跟着长高。
+     *
+     * PopupWindow 的高度是创建时定死的，不主动 update 的话，第二行字会被裁在框外 ——
+     * 用户在框里打字，却看不见自己打到了哪一行。位置也得一起重算：浮层的底边贴着
+     * 候选栏上沿（见 {@link #showReplacePopup}），高度一变，那个向上的偏移量就变了。
+     */
+    private void resizeReplacePopup() {
+        if (replacePopup == null || topBar == null) {
+            return;
+        }
+        View content = replacePopup.getContentView();
+        if (content == null) {
+            return;
+        }
+        int width = replacePopupWidth();
+        int height = replacePopupHeight(content);
+        if (height == replacePopup.getHeight() && width == replacePopup.getWidth()) {
+            return;
+        }
+        replacePopup.setWidth(width);
+        replacePopup.setHeight(height);
+        if (replacePopup.isShowing() && topBar.getWindowToken() != null) {
+            replacePopup.update(topBar, 0,
+                    -(dp(BAR_HEIGHT_DP) + dp(COMPOSING_HEIGHT_DP) + height), width, height);
+        }
+    }
+
     private static final int REPLACE_ROW_HEIGHT_DP = 40;
+
+    /** 替换框最多显示几行文字。再多就撑得太高，会把底下那个键盘盖住。 */
+    private static final int REPLACE_BOX_MAX_LINES = 6;
 
     /**
      * 造一个替换用的输入框。
@@ -2694,7 +2735,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // （见 PopupEditText 的说明）。两个浮层（内容替换、剪贴板编辑）都走这里。
         EditText box = new PopupEditText(this);
         box.setHint(hint);
-        box.setSingleLine(true);
+        box.setGravity(Gravity.TOP | Gravity.START);
         box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         box.setTextColor(theme.panelText);
         box.setHintTextColor(theme.barSubText);
@@ -2703,6 +2744,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         box.setFocusable(true);
         box.setFocusableInTouchMode(false);
         box.setBackground(null);
+        // **多行必须放在 setInputType / setKeyListener 之后。** 那两个方法会按输入
+        // 类型重算单行模式：TYPE_NULL 身上没有 MULTI_LINE 这个 flag，它们会顺手把
+        // 单行打开、maxLines 打回 1。先设多行会被它们悄悄改回去，框看着还是单行。
+        box.setSingleLine(false);
+        box.setMaxLines(REPLACE_BOX_MAX_LINES);
+        // 空着的时候仍是一行的高度，不然两个框会缩成一条缝
+        box.setMinHeight(dp(REPLACE_ROW_HEIGHT_DP));
         // 点一下就把输入目标换成它。不用真的 requestFocus：焦点一进这个窗口，
         // 系统那边还有一套输入目标的账要算，不值得为一道描边去碰它。
         box.setOnClickListener(v -> setReplaceTarget(box));
@@ -2719,12 +2767,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      */
     private FrameLayout replaceRow(EditText box, TextView extra) {
         FrameLayout row = new FrameLayout(this);
+        // 高度跟着内容走：框里打了几行，这一格就长几行（封顶见 REPLACE_BOX_MAX_LINES），
+        // 不能像原来那样钉死 40dp —— 钉死的话第二行字根本露不出来。
         row.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(REPLACE_ROW_HEIGHT_DP)));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         // 点框里任何一处（包括右边那个数量）都算"我要往这里打字"
         row.setOnClickListener(v -> setReplaceTarget(box));
         row.addView(box, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         if (extra != null) {
             FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
@@ -2770,7 +2820,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         row.setBackground(bg);
         // 查找框右边要让出"N 处"那一块，不然用户打的字会钻到它底下。
         // 走的是内边距而不是遮罩：文字自己就会在它左边停下，长文本也是。
-        box.setPadding(dp(10), 0, dp(box == replaceFindBox ? 54 : 10), 0);
+        // 上下各留 8dp：多行内容贴着上下描边会显得局促，光标也顶到框边。
+        box.setPadding(dp(10), dp(8), dp(box == replaceFindBox ? 54 : 10), dp(8));
     }
 
     /**
@@ -2814,6 +2865,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         replaceActiveBox.setSelection(start + text.length());
         // 打进查找框的每一个字都会让匹配数量变，顺手刷一下
         refreshReplaceMatchCount();
+        // 多行内容可能刚把框撑高，浮层要跟着长
+        resizeReplacePopup();
     }
 
     /** 退格：删光标前面那一个；有选中就删选中的那一段。 */
@@ -2841,6 +2894,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             replaceActiveBox.setSelection(start);
         }
         refreshReplaceMatchCount();
+        // 删掉一行之后框会缩回去，浮层也跟着缩，别留一块空白
+        resizeReplacePopup();
     }
 
     /** 往框里放一段文字，并把光标挪到末尾（不然下一个字会插到开头去）。 */
@@ -2852,6 +2907,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         editable.replace(0, editable.length(), text);
         box.setSelection(editable.length());
         refreshReplaceMatchCount();
+        resizeReplacePopup();
     }
 
     /**
@@ -3842,8 +3898,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     @Override
     public void onEnter() {
-        // 替换浮层开着时回车不往应用里送换行 —— 用户还在往框里填内容
+        // 替换浮层开着时回车不往应用里送换行 —— 用户还在往框里填内容。
+        // 但框本身是多行的，回车在这里就该是"换一行"：整片多行文字没有换行符
+        // 根本打不进去，两个框上的多行也就白做了。
         if (replaceShown) {
+            insertIntoReplaceBox("\n");
             return;
         }
         if (!composing.isEmpty()) {
@@ -4636,6 +4695,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 查找框自己（测试用来比对它和数量控件是不是同一个容器里的）。 */
     View replaceFindBoxForTest() {
         return replaceFindBox;
+    }
+
+    /** 「替换为」那个框（测试用来验多行和换行）。 */
+    View replaceWithBoxForTest() {
+        return replaceWithBox;
     }
 
     /** 在底部那条里按 tag 找控件（剪贴板键）。 */

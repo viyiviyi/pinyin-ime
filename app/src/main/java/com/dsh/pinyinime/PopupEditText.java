@@ -29,8 +29,13 @@ final class PopupEditText extends EditText {
     /** 闪烁半周期，和系统光标一样是 500ms。 */
     private static final long BLINK_MS = 500;
 
-    /** 光标上下各留一点，不贴到框的描边上。 */
-    private static final float CURSOR_INSET_DP = 5f;
+    /**
+     * 光标上下各留一点，不贴到框的描边上。
+     *
+     * 原来是 5dp，比一行字矮掉一截，看着像个短竖杠。现在只留 2dp：基本等于
+     * 一整行的高度，和系统光标那种"一条顶到行顶行底"的样子对得上。
+     */
+    private static final float CURSOR_INSET_DP = 2f;
 
     private final Paint cursorPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean cursorOn = true;
@@ -46,8 +51,10 @@ final class PopupEditText extends EditText {
 
     PopupEditText(Context context) {
         super(context);
-        cursorPaint.setStrokeWidth(dp(1.5f));
-        cursorPaint.setStrokeCap(Paint.Cap.ROUND);
+        // 1dp 比原来的 1.5dp 细。描边线在 1dp 宽度下才不像一根粗杠，
+        // 尤其配上刚加高的长度，太粗会显得很笨重
+        cursorPaint.setStrokeWidth(dp(1f));
+        cursorPaint.setStrokeCap(Paint.Cap.BUTT);
     }
 
     @Override

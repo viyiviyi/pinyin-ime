@@ -5274,6 +5274,141 @@ public class PinyinImeAndroidTest {
     }
 
     /**
+     * 两个框都要能放多行。
+     *
+     * 用户要的："替换功能需要支持输入多行内容。" 原来的框是 setSingleLine(true)，
+     * 换行符根本进不去 —— 一整段多行文字没处落。
+     */
+    @Test
+    public void 替换的两个框都能放多行() throws Exception {
+        PinyinInputMethod service = startService();
+        openReplace(service, hostField("今天的天气", 0, 2));
+
+        for (View view : new View[]{service.replaceFindBoxForTest(),
+                service.replaceWithBoxForTest()}) {
+            assertNotNull("两个框都该建出来", view);
+            EditText box = (EditText) view;
+            assertTrue("框不该是单行模式，实际 maxLines=" + box.getMaxLines(),
+                    box.getMaxLines() > 1);
+            assertTrue("多行内容要从第一行往下排，gravity 得含 TOP，实际 "
+                    + box.getGravity(), (box.getGravity() & Gravity.TOP) != 0);
+        }
+    }
+
+    /** 浮层开着时回车 = 往当前那个框里换一行，不是往宿主应用送换行。 */
+    @Test
+    public void 替换浮层里回车是往框里换行() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText host = openReplace(service, hostField("今天的天气", 0, 2));
+
+        service.onEnter();
+
+        EditText find = (EditText) service.replaceFindBoxForTest();
+        assertEquals("回车该往正在编辑的那个框里塞一个换行，实际："
+                        + find.getText().toString().replace("\n", "\\n"),
+                "\n", find.getText().toString());
+        assertEquals("宿主应用那边一个字都不该动", "今天的天气",
+                host.getText().toString());
+    }
+
+    /** 换行之后第二行也要能画光标（多行框的光标按行算）。 */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void 多行框的光标画在第二行() throws Exception {
+        PopupEditText box = new PopupEditText(app());
+        box.setText("上\n下");
+        box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        box.setTextColor(0xFF000000);
+        int w = 200;
+        int h = 80;
+        // setSelection 会让 TextView 去查自己的布局参数（checkForResize），
+        // 没有 params 就是空指针，所以先给它一份
+        box.setLayoutParams(new ViewGroup.LayoutParams(w, h));
+        box.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+        box.layout(0, 0, w, h);
+        box.setSelection(3);   // 文本末尾，第二行后面
+
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        box.draw(new Canvas(bmp));
+
+        android.text.Layout layout = box.getLayout();
+        int firstLineBottom = layout.getLineBottom(0) + box.getCompoundPaddingTop();
+        int cursorX = Math.round(layout.getPrimaryHorizontal(3))
+                + box.getCompoundPaddingLeft();
+
+        int top = -1;
+        int bottom = -1;
+        for (int y = 0; y < h; y++) {
+            if ((bmp.getPixel(cursorX, y) >>> 24) > 0) {
+                if (top < 0) {
+                    top = y;
+                }
+                bottom = y;
+            }
+        }
+        assertTrue("第二行该画得出来光标，实际没找到", top >= 0);
+        assertTrue("光标该落在第二行（第一行底线 " + firstLineBottom
+                + " 以下），实际从 " + top + " 起", top >= firstLineBottom);
+    }
+
+    /**
+     * 自绘光标的高度要接近一整行。
+     *
+     * 用户的原话："模拟光标需要更高和更细一些。" 原来是上下各留 5dp，比一行字
+     * 矮掉一截，看着像个短竖杠；现在只留 2dp，基本顶满行高。
+     *
+     * 这里渲染成位图数竖线上连续亮着的像素，直接钉住那个高度 —— 光看常量改没改
+     * 不算数，那可能是改了常量却没走到。
+     */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void 自绘光标的高度接近一整行() throws Exception {
+        PopupEditText box = new PopupEditText(app());
+        box.setText("中");
+        box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        box.setTextColor(0xFF000000);
+        int w = 200;
+        int h = 60;
+        box.setLayoutParams(new ViewGroup.LayoutParams(w, h));
+        box.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+        box.layout(0, 0, w, h);
+        box.setSelection(1);
+
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        box.draw(new Canvas(bmp));
+
+        android.text.Layout layout = box.getLayout();
+        int lineHeight = layout.getLineBottom(0) - layout.getLineTop(0);
+        int cursorX = Math.round(layout.getPrimaryHorizontal(1))
+                + box.getCompoundPaddingLeft();
+
+        int tallest = 0;
+        for (int x = Math.max(0, cursorX - 2); x <= Math.min(w - 1, cursorX + 2); x++) {
+            int run = 0;
+            for (int y = 0; y < h; y++) {
+                if ((bmp.getPixel(x, y) >>> 24) > 0) {
+                    run++;
+                    if (run > tallest) {
+                        tallest = run;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+
+        assertTrue("光标该量得出来，实际一个亮像素都没有", tallest > 0);
+        // 上下各留 2dp（density 1 时是 2 像素），所以理论上等于 行高 - 4，留 2 像素余量
+        assertTrue("光标该几乎顶满一整行：行高 " + lineHeight + "，实际 " + tallest
+                        + " 像素。原来上下各留 5dp 时只有 " + (lineHeight - 10) + " 左右",
+                tallest >= lineHeight - 6);
+        assertTrue("光标不该越过文字行：实际 " + tallest + " vs 行高 " + lineHeight,
+                tallest <= lineHeight);
+    }
+
+    /**
      * 候选条往哪边滑，拼音的光标就送到哪一头。
      *
      * 用户的要求是这么定的：向左滑（看后面的候选）→ 移到**第一个拼音**；
