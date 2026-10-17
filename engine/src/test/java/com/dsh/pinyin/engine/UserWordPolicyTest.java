@@ -219,4 +219,67 @@ public class UserWordPolicyTest {
         assertFalse("更不该留下倒过来的组合：" + engine.userDictionary().entries(),
                 engine.isUserWord("玩意啥"));
     }
+
+    /**
+     * 选了字之后**把后面的拼音改一下**再选，还算不算同一次输入。
+     *
+     * 用户问的正是这个：打完 shawany 选了「啥」，又把剩下一截补成 wanyi 再选
+     * 「玩意」，最后选出来的东西到底有没有变成用户词。
+     *
+     * 答案：**算**。改拼音只要还能接上（`wany` 是 `wanyi` 的前缀），攒着的「啥」
+     * 就还在；只有把剩下的拼音**全删掉**才算换了一次输入。
+     */
+    @Test
+    public void 选了一部分之后改拼音再选还算同一次输入() throws IOException {
+        ImeEngine engine = newEngine();
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.candidates("shawany", 40);
+            engine.commit("sha", "啥", "wany");
+            // 用户把剩下那截补全成 wanyi 再选
+            engine.onComposing("wanyi");
+            engine.candidates("wanyi", 40);
+            engine.commit("wanyi", "玩意", "");
+        }
+        assertTrue("补一截拼音再接上，该记成「啥玩意」：" + engine.userDictionary().entries(),
+                engine.isUserWord("啥玩意"));
+    }
+
+    @Test
+    public void 把剩下的拼音全删了重打就不算同一次输入() throws IOException {
+        ImeEngine engine = newEngine();
+        for (int round = 0; round < UserDictionary.MIN_COUNT + 2; round++) {
+            engine.candidates("shawany", 40);
+            engine.commit("sha", "啥", "wany");
+            // 剩下的 wany 被全删掉，改打 dan
+            engine.onComposing("");
+            engine.candidates("dan", 40);
+            engine.commit("dan", "单", "");
+        }
+        assertFalse("全删重打是两次输入，不该拼成「啥单」：" + engine.userDictionary().entries(),
+                engine.isUserWord("啥单"));
+    }
+
+    /**
+     * 把剩下的拼音整个换成别的之后，**最后选的那个词本身**还是要被记下来。
+     *
+     * 拼接作废（不该和前面的「啥」凑成一个词），但"这一次上屏的整串"仍然是一次
+     * 独立的输入 —— 用户最终选走的东西照样进自造词库。
+     */
+    @Test
+    public void 改拼音之后最后选的那个词本身仍然会被记() throws IOException {
+        ImeEngine engine = newEngine();
+        assertFalse("前提：「需药」不是词库词", engine.isDictionaryWord("需药"));
+        for (int round = 0; round < UserDictionary.MIN_COUNT; round++) {
+            engine.candidates("shawany", 40);
+            engine.commit("sha", "啥", "wany");
+            // 把剩下的拼音整个换掉，最后选一个词库外的两字词
+            engine.onComposing("xuyao");
+            engine.candidates("xuyao", 40);
+            engine.commit("xuyao", "需药", "");
+        }
+        assertTrue("最后选的那个词本身该被记：" + engine.userDictionary().entries(),
+                engine.isUserWord("需药"));
+        assertFalse("但不该和前面选的「啥」拼起来",
+                engine.isUserWord("啥需药"));
+    }
 }
