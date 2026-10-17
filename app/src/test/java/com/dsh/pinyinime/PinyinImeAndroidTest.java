@@ -2618,6 +2618,66 @@ public class PinyinImeAndroidTest {
     }
 
     /**
+     * 有候选时，工具排必须按内容收窄，不能继续分走半个顶栏。
+     *
+     * 踩过的坑：候选区和工具排是 `topBar` 里两个 weight=1 的兄弟。收窄按钮本身
+     * （固定 58dp）并不够 —— 容器还是按权重分走一半，用户看到的就是"一个收起
+     * 键盘的图标占了候选栏一半宽度，左边一大片空地"。
+     */
+    @Test
+    public void 有候选时工具排按内容收窄_不占掉半个候选栏() throws Exception {
+        PinyinInputMethod service = startService();
+
+        LinearLayout.LayoutParams idle = (LinearLayout.LayoutParams)
+                service.toolBarForTest().getLayoutParams();
+        assertEquals("空闲时工具排该平铺整条", 1f, idle.weight, 0.001f);
+        assertEquals("空闲时宽度该交给权重算", 0, idle.width);
+
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertFalse("该有候选了", service.visibleCandidatesForTest().isEmpty());
+
+        LinearLayout.LayoutParams typed = (LinearLayout.LayoutParams)
+                service.toolBarForTest().getLayoutParams();
+        assertEquals("有候选时工具排不许再分走权重", 0f, typed.weight, 0.001f);
+        assertEquals("有候选时宽度该按内容算",
+                ViewGroup.LayoutParams.WRAP_CONTENT, typed.width);
+
+        // 进面板之后候选区收起来了，工具排要把整条占回去、按钮靠右
+        service.openCursorPanelForTest();
+        LinearLayout.LayoutParams panel = (LinearLayout.LayoutParams)
+                service.toolBarForTest().getLayoutParams();
+        assertEquals("面板态工具排该恢复平铺", 1f, panel.weight, 0.001f);
+    }
+
+    /** 真量一遍：有候选时候选区的宽度必须远大于那个收起键盘按钮。 */
+    @Test
+    public void 有候选时候选区拿到的宽度远大于收起键盘按钮() throws Exception {
+        PinyinInputMethod service = startService();
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertFalse("该有候选了", service.visibleCandidatesForTest().isEmpty());
+
+        View topBar = service.topBarForTest();
+        int width = 1080;
+        topBar.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(service.barHeightForTest(),
+                        View.MeasureSpec.EXACTLY));
+        topBar.layout(0, 0, width, topBar.getMeasuredHeight());
+
+        View candidateScroll = service.candidateScrollForTest();
+        View toolBar = service.toolBarForTest();
+        int candidates = candidateScroll.getWidth();
+        int tools = toolBar.getWidth();
+        assertTrue("候选区该有实宽，实际 " + candidates, candidates > 0);
+        assertTrue("工具排只剩一个图标，宽度该小得多，实际 " + tools, tools > 0);
+        assertTrue("候选区该比工具排宽一倍以上，实际 候选区=" + candidates + " 工具排=" + tools,
+                candidates > tools * 2);
+    }
+
+    /**
      * 图标不能被撑满整个按钮。
      *
      * 这条是踩过坑的：自绘的 Drawable 忘了重写 getIntrinsicWidth/Height，

@@ -1333,6 +1333,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         refreshPanelTitle();
         if (toolBar != null) {
             toolBar.setVisibility(View.VISIBLE);
+            // 面板态候选区是藏起来的，工具排独占剩余宽度、按钮靠右。从候选态
+            // （那时它是收窄的）进面板必须把宽度还回去，否则按钮会挤到标题旁边。
+            layoutToolBarFill(true);
             buildToolButtons();
         }
     }
@@ -1549,6 +1552,39 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             buildToolButtons(true);
         }
         toolBar.setVisibility(hasSuggestions ? View.GONE : View.VISIBLE);
+        // 候选区收起来之后工具排把整条占回来：空闲时它是五个按钮，得平铺才点得准。
+        // 有联想词时它是藏着的，宽度不影响观感，一并恢复，免得从联想词回到空闲
+        // 那一下还留着候选态收窄过的宽度。
+        layoutToolBarFill(true);
+    }
+
+    /**
+     * 工具排要不要平铺整条顶栏。
+     *
+     * 只有「键盘态、没有候选」时才平铺 —— 那时这一排是五个工具按钮，等分最好点，
+     * 面板态也用平铺（候选区是藏起来的，它独占剩余宽度、按钮靠右）。
+     *
+     * 有候选时**必须按内容收窄**：topBar 里候选区和工具排是各占 weight 1 的两个
+     * 兄弟，工具排里只有一个「收起键盘」图标，却仍然分走半个顶栏，左边那一大片
+     * 空地看上去就像候选被裁掉了一半。
+     */
+    private void layoutToolBarFill(boolean fill) {
+        if (toolBar == null) {
+            return;
+        }
+        ViewGroup.LayoutParams raw = toolBar.getLayoutParams();
+        if (!(raw instanceof LinearLayout.LayoutParams)) {
+            return;
+        }
+        LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) raw;
+        float weight = fill ? 1f : 0f;
+        int width = fill ? 0 : ViewGroup.LayoutParams.WRAP_CONTENT;
+        if (params.weight == weight && params.width == width) {
+            return;
+        }
+        params.weight = weight;
+        params.width = width;
+        toolBar.setLayoutParams(params);
     }
 
     /** 有拼音候选的时候：候选区铺开，工具栏收成只剩「收起键盘」。 */
@@ -1561,6 +1597,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 (LinearLayout.LayoutParams) candidateScroll.getLayoutParams();
         scrollParams.weight = 1f;
         candidateScroll.setLayoutParams(scrollParams);
+        // 候选区和工具排是 topBar 里两个 weight=1 的兄弟。不收窄工具排的话，
+        // 它里面虽然只有一个图标，容器照样分走半个顶栏 —— 用户看到的正是
+        // 「一个收起键盘的按钮占了候选栏一半宽度」，左边那一大片是空的。
+        layoutToolBarFill(false);
         // 工具栏**不再整个藏起来**：用户要的是"有候选时也能收起键盘"。
         // 内容由 buildToolButtons 按 candidateBarActive 重建，这里只负责摆出来。
         if (!candidateBarActive || toolBar.getChildCount() == 0) {
@@ -4348,6 +4388,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         clickByDescription(candidateBar, label);
+    }
+
+    /**
+     * 直接切到光标面板。
+     *
+     * 有候选时工具排只剩「收起键盘」一个，`clickToolForTest("光标")` 点不到它 ——
+     * 可是"候选态进面板"正是要验的路径之一（工具排得把宽度还回去）。
+     */
+    void openCursorPanelForTest() {
+        showPanel(PANEL_CURSOR);
     }
 
     private static boolean clickByDescription(ViewGroup group, String label) {
