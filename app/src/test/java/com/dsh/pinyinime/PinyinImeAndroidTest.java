@@ -2754,15 +2754,30 @@ public class PinyinImeAndroidTest {
         assertEquals(View.VISIBLE, service.toolBarForTest().getVisibility());
     }
 
+    /**
+     * 联想词正在用的时候，也要留一个「收起键盘」。
+     *
+     * 这条原来断言的是"整排藏起来"（1.0.87 之前的旧口径：有候选就整排让位）。
+     * 用户后来说"候选栏在有候选的情况下也要显示收起键盘"，拼音候选那条改了、
+     * 联想词这条漏了 —— 表现是"输完一个词，下一排联想词里没有收起按钮"。
+     */
     @Test
-    public void 有联想词时工具按钮让位() throws Exception {
+    public void 有联想词时也留一个收起键盘() throws Exception {
         PinyinInputMethod service = startService();
         service.setPreviousWordForTest("今天");
-        assertFalse(service.visibleSuggestionsForTest().isEmpty());
+        assertFalse("先得有联想词", service.visibleSuggestionsForTest().isEmpty());
 
         assertEquals(View.VISIBLE, service.candidateScrollForTest().getVisibility());
-        assertEquals("正在往下点的时候，那一排操作图标不该挤在边上",
-                View.GONE, service.toolBarForTest().getVisibility());
+        assertEquals("联想词正在用，工具排也得露出来",
+                View.VISIBLE, service.toolBarForTest().getVisibility());
+        assertEquals("只该剩一个收起键盘，实际：" + service.visibleToolsForTest(),
+                java.util.Collections.singletonList("收起键盘"), service.visibleToolsForTest());
+
+        LinearLayout.LayoutParams params = (LinearLayout.LayoutParams)
+                service.toolBarForTest().getLayoutParams();
+        assertEquals("联想词正在用，工具排该按内容收窄、不抢宽度",
+                0f, params.weight, 0.001f);
+        assertEquals(ViewGroup.LayoutParams.WRAP_CONTENT, params.width);
     }
 
     @Test
@@ -2840,7 +2855,10 @@ public class PinyinImeAndroidTest {
 
         service.setPreviousWordForTest("今天");
         assertFalse("先得有联想词", service.visibleSuggestionsForTest().isEmpty());
-        assertEquals(View.GONE, service.toolBarForTest().getVisibility());
+        assertEquals("联想词正在用的时候也得留一个收起键盘",
+                View.VISIBLE, service.toolBarForTest().getVisibility());
+        assertEquals(java.util.Collections.singletonList("收起键盘"),
+                service.visibleToolsForTest());
 
         service.onBackspace();
 
@@ -2851,6 +2869,13 @@ public class PinyinImeAndroidTest {
         assertEquals("位置换回给工具按钮",
                 View.VISIBLE, service.toolBarForTest().getVisibility());
         assertEquals(View.GONE, service.candidateScrollForTest().getVisibility());
+        // 收联想之后工具排要整排铺回来，不只是"露出来"——宽度也得从收窄状态恢复，
+        // 否则六个按钮会挤在 64dp 里
+        LinearLayout.LayoutParams restored = (LinearLayout.LayoutParams)
+                service.toolBarForTest().getLayoutParams();
+        assertEquals("该恢复平铺", 1f, restored.weight, 0.001f);
+        assertEquals("六个工具按钮", 6,
+                ((ViewGroup) service.toolBarForTest()).getChildCount());
     }
 
     @Test

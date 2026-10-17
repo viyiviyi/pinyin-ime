@@ -1532,30 +1532,34 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 排一下候选栏这一行。三种状态，每一行只干一件事：
+     * 排一下候选栏这一行。三种状态：
      *
-     *   正在拼拼音 → 摆拼音候选
-     *   有联想词   → 摆联想词
-     *   什么都没有 → 摆工具按钮
+     *   正在拼拼音 → 摆拼音候选 + 只剩「收起键盘」
+     *   有联想词   → 摆联想词   + 只剩「收起键盘」
+     *   什么都没有 → 摆六个工具按钮
      *
-     * 联想词和工具按钮**不同时出现**：用户正在一个词一个词往下点的时候，旁边插一排
-     * 操作图标只会碍事，还把联想词挤掉一半宽度。想看工具按钮，按一下退格就回来了
-     * （见 {@code onBackspace}）。
+     * 前两种都是"候选区正在用"，工具排一律收成一个「收起键盘」。
+     *
+     * 原来联想词这一格是**整排藏起来**的，理由是"用户一个词一个词往下点的时候，
+     * 旁边那排操作图标只会碍事、还挤掉一半宽度"。用户随后要求候选栏在有候选时
+     * 也要能收起键盘，拼音候选那条路改了、这一条漏了 —— 表现就是"输完一个词，
+     * 下一个词的那排联想词里没有收起按钮，必须再敲一下退格才收得起来"。
+     * 现在两边一致：只留一个图标，收窄不抢宽度，既不碍事也不挤联想词。
      */
     private void layoutIdleBar(boolean hasSuggestions) {
         if (candidateScroll == null || toolBar == null) {
             return;
         }
         candidateScroll.setVisibility(hasSuggestions ? View.VISIBLE : View.GONE);
-        if (candidateBarActive) {
-            candidateBarActive = false;
+        // 有联想词 = 候选区正在用，跟拼音候选一样收成「只剩收起键盘」；
+        // 没有联想词才把六个工具按钮铺回来。两个方向都要重建，不能只处理回到空闲。
+        if (candidateBarActive != hasSuggestions) {
+            candidateBarActive = hasSuggestions;
             buildToolButtons(true);
         }
-        toolBar.setVisibility(hasSuggestions ? View.GONE : View.VISIBLE);
-        // 候选区收起来之后工具排把整条占回来：空闲时它是五个按钮，得平铺才点得准。
-        // 有联想词时它是藏着的，宽度不影响观感，一并恢复，免得从联想词回到空闲
-        // 那一下还留着候选态收窄过的宽度。
-        layoutToolBarFill(true);
+        toolBar.setVisibility(View.VISIBLE);
+        // 空闲时工具排把整条占回来（五个按钮得平铺才点得准），有联想词时收窄。
+        layoutToolBarFill(!hasSuggestions);
     }
 
     /**
