@@ -2881,14 +2881,20 @@ public class PinyinImeAndroidTest {
         assertFalse("标题不该再在面板里占一行，实际：" + labels, labels.contains("光标"));
     }
 
+    /**
+     * 有候选的时候工具排**不再是整排消失**，只留一个「收起键盘」。
+     *
+     * 这一条 1.0.87 改了口径：原来是"有候选就整排让位"（理由是给候选让空间），
+     * 用户要求"候选栏需要在有候选的情况下也显示收起键盘按钮"。
+     */
     @Test
-    public void 拼了拼音之后工具按钮让位给候选() throws Exception {
+    public void 有候选时工具排只留收起键盘() throws Exception {
         PinyinInputMethod service = startService();
         for (char c : "nihao".toCharArray()) {
             service.onLetter(c);
         }
-        assertTrue("有候选的时候不该还摆着工具按钮，实际：" + service.visibleToolsForTest(),
-                service.visibleToolsForTest().isEmpty());
+        assertEquals("有候选时工具排只该剩「收起键盘」，实际：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("收起键盘"), service.visibleToolsForTest());
     }
 
     @Test
@@ -2931,11 +2937,12 @@ public class PinyinImeAndroidTest {
         assertEquals("cursor", service.activePanelForTest());
 
         List<String> labels = service.keyboardAreaLabelsForTest();
-        // 左边一组编辑键、中间是方向键九宫格（四角各一个键盘顶掉之后的编辑键）、
-        // 右边一组剪贴操作（最后那个是「替换」，粘贴搬到顶栏去了）
+        // 左边一组编辑键；中间九宫格（上排 撤回/↑/退格，下排 空格/Tab/回车，
+        // 这几个是图标键，标签挂在 contentDescription 上）；右边一组剪贴操作
+        // （粘贴/复制/剪切/全选 ——「替换」搬到顶栏去了）
         for (String expected : new String[]{"Home", "End", "Del", "选择",
-                "Tab", "↑", "撤回", "←", "↓", "→", "空格", "回车",
-                "全选", "剪切", "复制", "替换"}) {
+                "撤回", "↑", "退格", "←", "↓", "→", "空格", "Tab", "回车",
+                "粘贴", "复制", "剪切", "全选"}) {
             assertTrue("光标面板里该有「" + expected + "」，实际：" + labels,
                     labels.contains(expected));
         }
@@ -2989,7 +2996,7 @@ public class PinyinImeAndroidTest {
         // 余数必然落在后面那一两格上（量出来 53 / 54 / 54）。1dp 是整数分配的余数，
         // 不是"某几个格子被摆窄了"—— 那一次踩的坑是 59 对 54，差在有没有算外边距。
         int arrowHeight = sizes.get("↑")[1];
-        for (String corner : new String[]{"Tab", "撤回", "空格", "回车"}) {
+        for (String corner : new String[]{"撤回", "退格", "空格", "回车"}) {
             int[] size = sizes.get(corner);
             assertNotNull("四个角该有「" + corner + "」，实际：" + sizes.keySet(), size);
             assertTrue("四角的「" + corner + "」该和方向键一样高，实际 " + size[1]
@@ -3002,7 +3009,8 @@ public class PinyinImeAndroidTest {
 
         // 文字键：够高能点，也别宽得把中间挤没
         for (String label : new String[]{
-                "Home", "End", "Del", "选择", "全选", "剪切", "复制", "替换"}) {
+                "Home", "End", "Del", "选择", "Tab",
+                "粘贴", "复制", "剪切", "全选"}) {
             int[] size = sizes.get(label);
             assertNotNull("该有「" + label + "」，实际：" + sizes.keySet(), size);
             assertTrue("文字键「" + label + "」该有 34dp 高，实际 " + size[1] + "dp",
@@ -3054,6 +3062,9 @@ public class PinyinImeAndroidTest {
      *
      * 右上角原来是「删除」，现在换成「撤回」：删字键盘上那个退格键就能做，而撤回
      * 没有别处可去。
+     *
+     * 1.0.87 起四个角换成图标：左上**撤回**、右上**退格**、左下**空格**、
+     * 右下**回车**（Tab 挪到下排、夹在空格和回车中间）。
      */
     @Test
     public void 光标面板的四个角摆着键盘顶掉之后的四个键() throws Exception {
@@ -3062,14 +3073,14 @@ public class PinyinImeAndroidTest {
         layoutKeyboardArea(service);
 
         java.util.Map<String, int[]> bounds = service.keyboardAreaBoundsForTest();
-        for (String corner : new String[]{"Tab", "撤回", "空格", "回车"}) {
+        for (String corner : new String[]{"撤回", "退格", "空格", "回车"}) {
             assertNotNull("四个角该有「" + corner + "」，实际：" + bounds.keySet(), bounds.get(corner));
         }
 
         int upY = centerY(bounds.get("↑"));
         int downY = centerY(bounds.get("↓"));
         // 上排两角和 ↑ 同一排，下排两角在 ↓ 下面那一排
-        for (String top : new String[]{"Tab", "撤回"}) {
+        for (String top : new String[]{"撤回", "退格"}) {
             assertEquals("「" + top + "」该和 ↑ 同一排", upY, centerY(bounds.get(top)));
         }
         for (String bottom : new String[]{"空格", "回车"}) {
@@ -3078,10 +3089,61 @@ public class PinyinImeAndroidTest {
                     centerY(bounds.get(bottom)) > downY);
         }
         // 左角在中间那一列的左边，右角在右边
-        assertTrue("Tab 该在 ↑ 左边", centerX(bounds.get("Tab")) < centerX(bounds.get("↑")));
-        assertTrue("撤回该在 ↑ 右边", centerX(bounds.get("撤回")) > centerX(bounds.get("↑")));
+        assertTrue("撤回该在 ↑ 左边", centerX(bounds.get("撤回")) < centerX(bounds.get("↑")));
+        assertTrue("退格该在 ↑ 右边", centerX(bounds.get("退格")) > centerX(bounds.get("↑")));
         assertTrue("空格该在 ↓ 左边", centerX(bounds.get("空格")) < centerX(bounds.get("↓")));
         assertTrue("回车该在 ↓ 右边", centerX(bounds.get("回车")) > centerX(bounds.get("↓")));
+        // Tab 夹在空格和回车中间（用户明确要求）
+        int tabX = centerX(bounds.get("Tab"));
+        assertTrue("Tab 该在空格右边", tabX > centerX(bounds.get("空格")));
+        assertTrue("Tab 该在回车左边", tabX < centerX(bounds.get("回车")));
+    }
+
+    /**
+     * 有选中内容时，下排的空格和回车改成「缩进」：给选中的每一行行首加空格 / Tab，
+     * 并在键的左上角标出那两个字。
+     *
+     * 没有选中时它们仍然是普通的空格 / 回车（下面另一条测试盯着）。
+     */
+    @Test
+    public void 有选中时空格和回车变成缩进() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText field = hostField("第一行\n第二行", 0, 7);
+        InputConnection ic = field.onCreateInputConnection(new EditorInfo());
+        assertNotNull(ic);
+        attachInputConnection(service, ic);
+
+        service.clickToolForTest("光标");
+        List<String> labels = service.keyboardAreaLabelsForTest();
+        assertTrue("有选中时该有两个「缩进」键（空格和回车两个位置）：" + labels,
+                labels.contains("缩进"));
+        assertFalse("有选中时不该还是「空格」：" + labels, labels.contains("空格"));
+        assertFalse("有选中时不该还是「回车」：" + labels, labels.contains("回车"));
+
+        // 点空格那个（列表里第一个「缩进」）：每一行前面加两个空格
+        service.clickInKeyboardAreaForTest("缩进");
+        assertEquals("选中内容每行行首都该加两个空格",
+                "  第一行\n  第二行", field.getText().toString());
+    }
+
+    /**
+     * 没有选中内容时，下排仍然是普通空格和回车 —— 缩进只在有选区时出现。
+     */
+    @Test
+    public void 没有选中时空格回车还是普通的() throws Exception {
+        PinyinInputMethod service = startService();
+        assertTrue("引擎加载超时", waitFor(
+                () -> service.isEngineReadyForTest() || service.loadErrorForTest() != null, 60_000));
+        EditText field = hostField("", 0, 0);
+        InputConnection ic = field.onCreateInputConnection(new EditorInfo());
+        assertNotNull(ic);
+        attachInputConnection(service, ic);
+
+        service.clickToolForTest("光标");
+        List<String> labels = service.keyboardAreaLabelsForTest();
+        assertTrue("没有选区时该是「空格」：" + labels, labels.contains("空格"));
+        assertTrue("没有选区时该是「回车」：" + labels, labels.contains("回车"));
+        assertFalse("没有选区时不该冒出「缩进」：" + labels, labels.contains("缩进"));
     }
 
     /**
@@ -3234,27 +3296,40 @@ public class PinyinImeAndroidTest {
         assertNotNull("EditText 该给得出输入连接", ic);
         attachInputConnection(service, ic);
         service.clickToolForTest("光标");
-        service.clickInKeyboardAreaForTest("替换");
+        // 1.0.87 起「替换」从键盘区右列搬到了标题栏
+        service.clickToolForTest("替换");
         return field;
     }
 
-    /** 光标面板右列第四个键是「替换」，粘贴搬到了顶栏上（一个图标）。 */
+    /**
+     * 1.0.87 起：右列四个是 粘贴/复制/剪切/全选，「替换」搬到顶栏了。
+     */
     @Test
-    public void 光标面板的粘贴换成替换_粘贴搬到顶栏() throws Exception {
+    public void 光标面板右列是剪贴四键_替换搬到顶栏() throws Exception {
         PinyinInputMethod service = startService();
         service.clickToolForTest("光标");
 
         List<String> labels = service.keyboardAreaLabelsForTest();
-        assertTrue("光标面板里该有「替换」：" + labels, labels.contains("替换"));
-        assertFalse("粘贴不该再占键盘区一格：" + labels, labels.contains("粘贴"));
+        for (String expected : new String[]{"粘贴", "复制", "剪切", "全选"}) {
+            assertTrue("光标面板右列该有「" + expected + "」：" + labels,
+                    labels.contains(expected));
+        }
+        assertFalse("「替换」搬到顶栏去了，不该再占键盘区一格：" + labels,
+                labels.contains("替换"));
 
-        assertEquals("顶栏上该是粘贴图标 + 返回键盘：" + service.visibleToolsForTest(),
-                java.util.Arrays.asList("粘贴", "返回键盘"), service.visibleToolsForTest());
+        assertEquals("顶栏该是 替换 / 剪贴板 / 返回键盘：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("替换", "剪贴板", "返回键盘"),
+                service.visibleToolsForTest());
     }
 
-    /** 顶栏那个粘贴图标：粘一下，然后自动回键盘。 */
+    /**
+     * 右列的「粘贴」：粘一下，**面板不关**（1.0.87 起粘贴从顶栏搬回了右列）。
+     *
+     * 原来在顶栏时点完会自动回键盘；搬到右列之后它就是个普通的剪贴动作键，
+     * 和复制/剪切/全选一排，不该再自己关面板。
+     */
     @Test
-    public void 顶栏粘贴图标粘完就回键盘() throws Exception {
+    public void 右列粘贴键发一次粘贴() throws Exception {
         PinyinInputMethod service = startService();
         final List<Integer> actions = new ArrayList<>();
         attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
@@ -3266,11 +3341,12 @@ public class PinyinImeAndroidTest {
         });
 
         service.clickToolForTest("光标");
-        service.clickToolForTest("粘贴");
+        service.clickInKeyboardAreaForTest("粘贴");
 
         assertEquals("该发出一次粘贴，实际：" + actions,
                 java.util.Arrays.asList(android.R.id.paste), actions);
-        assertEquals("粘完该回到键盘", "keyboard", service.activePanelForTest());
+        assertEquals("粘贴键在面板里，点完不该自己关面板",
+                "cursor", service.activePanelForTest());
     }
 
     /**

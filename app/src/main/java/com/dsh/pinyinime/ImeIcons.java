@@ -49,6 +49,16 @@ public final class ImeIcons {
      * 所以得有个图形能一眼认出是粘贴 —— 画的就是"板子里有东西"。
      */
     public static final int PASTE = 6;
+    /** 撤回：一条向左弯的弧，末尾带箭头。 */
+    public static final int UNDO = 7;
+    /** 退格：左边一个尖角、右边一个方框，框里一个叉 —— "把字擦掉"的通行画法。 */
+    public static final int BACKSPACE = 8;
+    /** 回车：一条自右向左的横线，左端向上拐一小截。 */
+    public static final int ENTER = 9;
+    /** 替换：两个首尾相反、绕成一圈的箭头。 */
+    public static final int REPLACE = 10;
+    /** 剪贴板：一块板子，顶上压着夹子。 */
+    public static final int CLIPBOARD = 11;
 
     private ImeIcons() {
     }
@@ -96,6 +106,21 @@ public final class ImeIcons {
                 break;
             case PASTE:
                 drawPaste(canvas, cx, cy, unit, stroke);
+                break;
+            case UNDO:
+                drawUndo(canvas, cx, cy, unit, stroke);
+                break;
+            case BACKSPACE:
+                drawBackspace(canvas, cx, cy, unit, stroke);
+                break;
+            case ENTER:
+                drawEnter(canvas, cx, cy, unit, stroke);
+                break;
+            case REPLACE:
+                drawReplace(canvas, cx, cy, unit, stroke);
+                break;
+            case CLIPBOARD:
+                drawClipboard(canvas, cx, cy, unit, stroke);
                 break;
             default:
                 drawHideKeyboard(canvas, cx, cy, unit, fill, stroke);
@@ -262,6 +287,90 @@ public final class ImeIcons {
         chevron.lineTo(cx, headY + unit * 0.28f);
         chevron.lineTo(cx + unit * 0.24f, headY);
         canvas.drawPath(chevron, stroke);
+    }
+
+    /**
+     * 撤回：一条向左弯的弧，末尾带一个小箭头。
+     *
+     * 弧不闭合，只画左上到右下那一段，看上去像"往回拐"。
+     */
+    private static void drawUndo(Canvas canvas, float cx, float cy, float unit, Paint stroke) {
+        float r = unit * 0.31f;
+        RectF oval = new RectF(cx - r, cy - r * 0.72f, cx + r, cy + r * 0.92f);
+        canvas.drawArc(oval, 200, 220, false, stroke);
+        float ax = cx - r * 0.94f;
+        float ay = cy - r * 0.32f;
+        float arm = unit * 0.15f;
+        canvas.drawLine(ax, ay, ax + arm, ay - arm * 0.55f, stroke);
+        canvas.drawLine(ax, ay, ax + arm * 0.45f, ay + arm, stroke);
+    }
+
+    /** 退格：左边一个尖角、右边一个方框，框里一个叉。 */
+    private static void drawBackspace(Canvas canvas, float cx, float cy, float unit, Paint stroke) {
+        float half = unit * 0.36f;
+        float tip = unit * 0.15f;
+        float right = cx + half;
+        float left = cx - half;
+        float top = cy - half * 0.76f;
+        float bottom = cy + half * 0.76f;
+        Path path = new Path();
+        path.moveTo(left + tip, top);
+        path.lineTo(right, top);
+        path.lineTo(right, bottom);
+        path.lineTo(left + tip, bottom);
+        path.lineTo(left, cy);
+        path.close();
+        canvas.drawPath(path, stroke);
+        float x = cx + half * 0.36f;
+        float arm = unit * 0.11f;
+        canvas.drawLine(x - arm, cy - arm, x + arm, cy + arm, stroke);
+        canvas.drawLine(x + arm, cy - arm, x - arm, cy + arm, stroke);
+    }
+
+    /** 回车：一条自右向左的横线，左端向上拐一小截。 */
+    private static void drawEnter(Canvas canvas, float cx, float cy, float unit, Paint stroke) {
+        float half = unit * 0.36f;
+        float y = cy + unit * 0.12f;
+        float turnX = cx - half + unit * 0.12f;
+        float upY = cy - unit * 0.24f;
+        canvas.drawLine(cx + half, y, turnX, y, stroke);
+        canvas.drawLine(turnX, y, turnX, upY, stroke);
+        float arm = unit * 0.11f;
+        canvas.drawLine(turnX, upY, turnX - arm, upY + arm, stroke);
+        canvas.drawLine(turnX, upY, turnX + arm, upY + arm, stroke);
+    }
+
+    /** 替换：两个首尾相反、绕成一圈的箭头。 */
+    private static void drawReplace(Canvas canvas, float cx, float cy, float unit, Paint stroke) {
+        float r = unit * 0.31f;
+        RectF oval = new RectF(cx - r, cy - r * 0.66f, cx + r, cy + r * 0.66f);
+        canvas.drawArc(oval, 20, 160, false, stroke);
+        canvas.drawArc(oval, 200, 160, false, stroke);
+        float arm = unit * 0.12f;
+        float ax = cx + r * 0.62f;
+        float ay = cy - r * 0.42f;
+        canvas.drawLine(ax, ay, ax - arm, ay - arm * 0.25f, stroke);
+        canvas.drawLine(ax, ay, ax + arm * 0.25f, ay - arm, stroke);
+        float bx = cx - r * 0.62f;
+        float by = cy + r * 0.42f;
+        canvas.drawLine(bx, by, bx + arm, by + arm * 0.25f, stroke);
+        canvas.drawLine(bx, by, bx - arm * 0.25f, by - arm, stroke);
+    }
+
+    /** 剪贴板：一块板子，顶上压着夹子，板上两行"字"。 */
+    private static void drawClipboard(Canvas canvas, float cx, float cy, float unit, Paint stroke) {
+        float half = unit * 0.29f;
+        float top = cy - half * 1.05f;
+        RectF board = new RectF(cx - half, top, cx + half, cy + half * 1.15f);
+        canvas.drawRoundRect(board, unit * 0.06f, unit * 0.06f, stroke);
+        float clipHalf = unit * 0.13f;
+        RectF clip = new RectF(cx - clipHalf, top - unit * 0.05f,
+                cx + clipHalf, top + unit * 0.10f);
+        canvas.drawRoundRect(clip, unit * 0.04f, unit * 0.04f, stroke);
+        float lineHalf = half * 0.54f;
+        canvas.drawLine(cx - lineHalf, cy - half * 0.16f, cx + lineHalf, cy - half * 0.16f, stroke);
+        canvas.drawLine(cx - lineHalf, cy + half * 0.34f, cx + lineHalf * 0.66f, cy + half * 0.34f,
+                stroke);
     }
 
     private static final class IconDrawable extends Drawable {

@@ -1420,6 +1420,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 工具排现在按哪一块面板摆的。只有换面板（或换主题）时才需要重建。 */
     private int toolBarPanel = PANEL_KEYBOARD;
 
+    /**
+     * 当前是不是"有候选"的状态。
+     *
+     * 有候选时工具栏不再整排藏起来，而是只留一个「收起键盘」——用户明确要求
+     * "候选栏需要在有候选的情况下也显示收起键盘按钮"。这个标志同时是工具排的
+     * 重建依据（内容跟着它变），所以和 {@link #toolBarPanel} 一起当缓存键。
+     */
+    private boolean candidateBarActive;
+    private boolean toolBarCandidateBar;
+
     private void buildToolButtons() {
         buildToolButtons(false);
     }
@@ -1435,11 +1445,26 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         int panel = activePanel;
-        if (!force && panel == toolBarPanel && toolBar.getChildCount() > 0) {
+        if (!force && panel == toolBarPanel && candidateBarActive == toolBarCandidateBar
+                && toolBar.getChildCount() > 0) {
             return;
         }
         toolBarPanel = panel;
+        toolBarCandidateBar = candidateBarActive;
         toolBar.removeAllViews();
+
+        // 有候选、而且没开面板：这一排只留「收起键盘」一个，**固定宽度**。
+        // 它不能走 addToolButton（那会 weight=1 占满整行），否则候选栏被挤掉一半。
+        if (panel == PANEL_KEYBOARD && candidateBarActive) {
+            toolBar.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    dp(58), ViewGroup.LayoutParams.MATCH_PARENT);
+            params.setMargins(dp(3), dp(5), dp(3), dp(5));
+            toolBar.addView(iconToolButton(ImeIcons.HIDE_KEYBOARD, "收起键盘",
+                    v -> requestHideSelf(0)), params);
+            return;
+        }
+
         if (panel != PANEL_KEYBOARD) {
             // 面板打开时这一排只剩"回键盘"（剪贴板还多两个），靠右摆 ——
             // 手指从右边划过来顺手，也不占左边标题的位置
@@ -1457,22 +1482,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 addPanelBarButton("粘贴", v -> contextMenu(android.R.id.paste));
             }
             if (panel == PANEL_CURSOR) {
-                // 光标面板里原来那个「粘贴」键搬到这儿了：一个图标，点一下就把剪贴板
-                // 的内容粘进输入框，顺手把键盘换回来 —— 粘完接着打字才是常态，
-                // 让人粘完再自己去找一次"返回键盘"是白跑一趟。
-                LinearLayout.LayoutParams pasteParams = new LinearLayout.LayoutParams(
-                        dp(58), ViewGroup.LayoutParams.MATCH_PARENT);
-                pasteParams.setMargins(dp(3), dp(5), dp(3), dp(5));
-                toolBar.addView(iconToolButton(ImeIcons.PASTE, "粘贴", v -> {
-                    contextMenu(android.R.id.paste);
-                    showPanel(PANEL_KEYBOARD);
-                }), pasteParams);
+                // 光标面板顶栏右侧三个，按用户指定的顺序：替换 / 剪贴板 / 回到键盘。
+                // 「替换」从右列第四格搬上来（那一格让给「粘贴」）；
+                // 「剪贴板」是直接跳去剪贴板面板的捷径，省得先回键盘再点底排那个键。
+                toolBar.addView(barIconButton(ImeIcons.REPLACE, "替换",
+                        v -> openReplacePopup()));
+                toolBar.addView(barIconButton(ImeIcons.CLIPBOARD, "剪贴板",
+                        v -> showPanel(PANEL_CLIPBOARD)));
             }
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                    dp(58), ViewGroup.LayoutParams.MATCH_PARENT);
-            params.setMargins(dp(3), dp(5), dp(3), dp(5));
-            toolBar.addView(iconToolButton(ImeIcons.KEYBOARD, "返回键盘",
-                    v -> showPanel(PANEL_KEYBOARD)), params);
+            toolBar.addView(barIconButton(ImeIcons.KEYBOARD, "返回键盘",
+                    v -> showPanel(PANEL_KEYBOARD)));
             return;
         }
         toolBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -1525,10 +1544,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         candidateScroll.setVisibility(hasSuggestions ? View.VISIBLE : View.GONE);
+        if (candidateBarActive) {
+            candidateBarActive = false;
+            buildToolButtons(true);
+        }
         toolBar.setVisibility(hasSuggestions ? View.GONE : View.VISIBLE);
     }
 
-    /** 有拼音候选的时候：候选区铺开，工具按钮让位。 */
+    /** 有拼音候选的时候：候选区铺开，工具栏收成只剩「收起键盘」。 */
     private void layoutCandidateBar() {
         if (candidateScroll == null || toolBar == null) {
             return;
@@ -1538,7 +1561,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 (LinearLayout.LayoutParams) candidateScroll.getLayoutParams();
         scrollParams.weight = 1f;
         candidateScroll.setLayoutParams(scrollParams);
-        toolBar.setVisibility(View.GONE);
+        // 工具栏**不再整个藏起来**：用户要的是"有候选时也能收起键盘"。
+        // 内容由 buildToolButtons 按 candidateBarActive 重建，这里只负责摆出来。
+        if (!candidateBarActive || toolBar.getChildCount() == 0) {
+            candidateBarActive = true;
+            buildToolButtons(true);
+        }
+        toolBar.setVisibility(View.VISIBLE);
     }
 
     /** 每个按钮等宽、垂直居中 —— 这一排要平铺整齐。 */
@@ -1556,6 +1585,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setContentDescription(name);
         view.setScaleType(ImageView.ScaleType.CENTER);
         view.setOnClickListener(onClick);
+        return view;
+    }
+
+    /** 顶栏右侧那种**固定宽度**的图标按钮（面板页用的就是它，不平铺）。 */
+    private View barIconButton(int icon, String name, View.OnClickListener onClick) {
+        View view = iconToolButton(icon, name, onClick);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                dp(58), ViewGroup.LayoutParams.MATCH_PARENT);
+        params.setMargins(dp(3), dp(5), dp(3), dp(5));
+        view.setLayoutParams(params);
         return view;
     }
 
@@ -2266,7 +2305,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
 
-        // 左：编辑键，四个一列
+        // 左：编辑键，四个一列。
+        //
+        // Home / End 走的是 sendKey，而 sendKey **本来就带底部那条 Ctrl/Alt/Shift
+        // 的修饰位**（见 modifierMeta），所以按住 Ctrl 时 Ctrl+Home 会带着 meta
+        // 原样发出去。能不能真的跳到文首取决于输入框认不认这个组合 —— 那是应用
+        // 那边的事，输入法能做的只是把它发对。
         LinearLayout left = panelColumn();
         addWithWeight(left, panelKey("Home", v -> sendKey(KeyEvent.KEYCODE_MOVE_HOME)), 1f);
         addWithWeight(left, panelKey("End", v -> sendKey(KeyEvent.KEYCODE_MOVE_END)), 1f);
@@ -2276,51 +2320,64 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         styleSelectKey(selectKey);
         addWithWeight(left, selectKey, 1f);
 
-        // 中：摆成 3×3 —— 上排 Tab ↑ 撤回，中排 ← ↓ →，下排 空格 回车。
+        // 中：3×3
         //
-        // 关键在中排：← 和 → 落在这一块**正中间那一行**。以前是"↑ 一行、← ↓ → 一行"
-        // 上下平分，← 和 → 被压在块的最下边，它们本来该占的正中那一行白白空着。
-        // 提到正中之后，上排两头和下排两头就空出来了 —— 四个角，一个角一个编辑键。
+        //   上排  撤回(图标)   ↑   退格(图标)
+        //   中排     ←         ↓      →
+        //   下排  空格(图标)  Tab  回车(图标)
         //
-        // 这四个键不是随便挑的：光标面板是**整块顶掉键盘**的一页，键盘没了，
-        // 空格、回车就全都按不到了，Tab 也只有上面工具排上那一小格。留在四角的
-        // 都是"键盘不在时才需要"的键，方向键和它们互不挤占。
+        // 上排两个角原来是 Tab 和「撤回」，这一版换成图标：撤回挪到左边，原来的
+        // 位置让给退格（面板里删字比 Tab 实在得多，Tab 挪到下排去了）。下排原来
+        // 空格和回车中间是留白的，现在 Tab 摆进来 —— 用户要求"tab 按键放在空格
+        // 和回车中间"。
         //
-        // 右上角原来是「删除」，这一版换成「撤回」：删字本来就有退格键，键盘上
-        // 那个按着还能连删，面板里再摆一个等于同一件事开两个门；而**撤回没有别处
-        // 可去** —— 键盘上压根没有这个键，用户改错了字就只剩手动删回来这一条路。
+        // **有选中内容时**，空格和回车改成"给选中的每一行行首加缩进"，键的左上角
+        // 标上「缩进」两个字：那会儿用户要的不是打一个空格，而是整段往右推。
+        boolean selecting = hasSelection();
         LinearLayout center = panelColumn();
         LinearLayout arrowTop = new LinearLayout(this);
         arrowTop.setOrientation(LinearLayout.HORIZONTAL);
-        addWithWeight(arrowTop, panelKey("Tab", v -> sendKey(KeyEvent.KEYCODE_TAB)), 1f);
+        addWithWeight(arrowTop, iconPanelKey(ImeIcons.UNDO, "撤回", null, null,
+                new SwipeUpTouch(this::undo, this::redo)), 1f);
         addWithWeight(arrowTop, arrowKey("↑", KeyEvent.KEYCODE_DPAD_UP), 1f);
-        addWithWeight(arrowTop, undoKey(), 1f);
+        addWithWeight(arrowTop, iconPanelKey(ImeIcons.BACKSPACE, "退格", null,
+                v -> sendKey(KeyEvent.KEYCODE_DEL), null), 1f);
+
         LinearLayout arrowMiddle = new LinearLayout(this);
         arrowMiddle.setOrientation(LinearLayout.HORIZONTAL);
         addWithWeight(arrowMiddle, arrowKey("←", KeyEvent.KEYCODE_DPAD_LEFT), 1f);
         addWithWeight(arrowMiddle, arrowKey("↓", KeyEvent.KEYCODE_DPAD_DOWN), 1f);
         addWithWeight(arrowMiddle, arrowKey("→", KeyEvent.KEYCODE_DPAD_RIGHT), 1f);
+
         LinearLayout arrowBottom = new LinearLayout(this);
         arrowBottom.setOrientation(LinearLayout.HORIZONTAL);
-        addWithWeight(arrowBottom, panelKey("空格", v -> onSpace()), 1f);
-        // 下排中间留白：空格和回车要留在两个角上，中间这一格不补东西，
-        // 但得占着同样的权重，否则它俩会被拉宽、和上面那两排对不齐
-        addWithWeight(arrowBottom, spacerWithKeyMargin(), 1f);
-        addWithWeight(arrowBottom, panelKey("回车", v -> onEnter()), 1f);
+        if (selecting) {
+            addWithWeight(arrowBottom, iconPanelKey(ImeIcons.SPACE, "缩进", "缩进",
+                    v -> indentSelection(false), null), 1f);
+        } else {
+            addWithWeight(arrowBottom, iconPanelKey(ImeIcons.SPACE, "空格", null,
+                    v -> onSpace(), null), 1f);
+        }
+        addWithWeight(arrowBottom, panelKey("Tab", v -> sendKey(KeyEvent.KEYCODE_TAB)), 1f);
+        if (selecting) {
+            addWithWeight(arrowBottom, iconPanelKey(ImeIcons.ENTER, "缩进", "缩进",
+                    v -> indentSelection(true), null), 1f);
+        } else {
+            addWithWeight(arrowBottom, iconPanelKey(ImeIcons.ENTER, "回车", null,
+                    v -> onEnter(), null), 1f);
+        }
         addWithWeight(center, arrowTop, 1f);
         addWithWeight(center, arrowMiddle, 1f);
         addWithWeight(center, arrowBottom, 1f);
 
-        // 右：剪贴操作，也是四个一列，和左边对称。
+        // 右：剪贴板四个动作，从上到下 粘贴 / 复制 / 剪切 / 全选。
         //
-        // 第四个原来是「粘贴」，现在换成「替换」：粘贴搬到顶栏上去了（那儿有个
-        // 粘贴图标，点完自动回键盘），而"把选中的内容换成别的"这件事本来也需要
-        // 一个入口，正好占这一格。
+        // 「替换」从这一列搬去了标题栏（用户要求），「粘贴」从标题栏搬回这一列。
         LinearLayout right = panelColumn();
-        addWithWeight(right, panelKey("全选", v -> contextMenu(android.R.id.selectAll)), 1f);
-        addWithWeight(right, panelKey("剪切", v -> contextMenu(android.R.id.cut)), 1f);
+        addWithWeight(right, panelKey("粘贴", v -> contextMenu(android.R.id.paste)), 1f);
         addWithWeight(right, panelKey("复制", v -> contextMenu(android.R.id.copy)), 1f);
-        addWithWeight(right, panelKey("替换", v -> openReplacePopup()), 1f);
+        addWithWeight(right, panelKey("剪切", v -> contextMenu(android.R.id.cut)), 1f);
+        addWithWeight(right, panelKey("全选", v -> contextMenu(android.R.id.selectAll)), 1f);
 
         // 中列宽得多：这一列里横着要摆下三个格子（上排 Tab ↑ 删除、下排 空格 回车），
         // 左右两列只摆一个。中列窄了，四个角上的字就会挤成两行。
@@ -3071,6 +3128,96 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         params.setMargins(dp(4), dp(4), dp(4), dp(4));
         view.setLayoutParams(params);
         return view;
+    }
+
+    /**
+     * 面板里的**图标键**：外观和 {@link #panelKey} 一样（同底、同圆角、同外边距），
+     * 只是内容从文字换成图标。
+     *
+     * @param badge 左上角那个小角标（有选中内容时的「缩进」），null 就不放
+     * @param touch 额外接管的触摸监听（撤回键要认上滑重做），null 时只用点击
+     */
+    private View iconPanelKey(int icon, String name, String badge,
+                              View.OnClickListener onClick, View.OnTouchListener touch) {
+        FrameLayout holder = new FrameLayout(this);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelKey);
+        bg.setCornerRadius(dp(8));
+        holder.setBackground(bg);
+
+        ImageView image = new ImageView(this);
+        image.setImageDrawable(ImeIcons.of(icon, theme.panelText, dp(22)));
+        image.setScaleType(ImageView.ScaleType.CENTER);
+        holder.addView(image, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        holder.setContentDescription(name);
+        holder.setOnClickListener(onClick);
+        if (touch != null) {
+            holder.setOnTouchListener(touch);
+        }
+        if (badge != null && !badge.isEmpty()) {
+            TextView tag = new TextView(this);
+            tag.setText(badge);
+            tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
+            tag.setTextColor(theme.panelText);
+            tag.setPadding(dp(5), dp(2), 0, 0);
+            holder.addView(tag, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.LEFT));
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMargins(dp(4), dp(4), dp(4), dp(4));
+        holder.setLayoutParams(params);
+        return holder;
+    }
+
+    /** 输入框里现在有没有选中的内容。有些框不实现 getSelectedText，当作"没选中"。 */
+    private boolean hasSelection() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return false;
+        }
+        try {
+            CharSequence selected = ic.getSelectedText(0);
+            return selected != null && selected.length() > 0;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * 给选中的内容**每一行行首**加缩进，然后整段写回去。
+     *
+     * 空格用两个半角空格：制表符在很多输入框里宽度由控件自己定，两三个字宽的缩进
+     * 反而比 Tab 更接近"缩进"的观感；而真需要 Tab 的场合（代码块）用户要的就
+     * 是那个字符本身，所以两个键都留着。
+     */
+    private void indentSelection(boolean asTab) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        CharSequence selected;
+        try {
+            selected = ic.getSelectedText(0);
+        } catch (RuntimeException e) {
+            selected = null;
+        }
+        if (selected == null || selected.length() == 0) {
+            return;
+        }
+        String prefix = asTab ? "\t" : "  ";
+        String[] lines = selected.toString().split("\n", -1);
+        StringBuilder sb = new StringBuilder(selected.length() + lines.length * prefix.length());
+        for (int i = 0; i < lines.length; i++) {
+            if (i > 0) {
+                sb.append('\n');
+            }
+            sb.append(prefix).append(lines[i]);
+        }
+        ic.commitText(sb.toString(), 1);
     }
 
     /** 设置面板里那种"宽扁的整行"。 */
@@ -4422,13 +4569,24 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         float density = getResources().getDisplayMetrics().density;
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
+            CharSequence name = null;
             if (child instanceof TextView) {
                 CharSequence text = ((TextView) child).getText();
                 if (text != null && text.length() > 0) {
-                    out.put(text.toString(), new int[]{
-                            Math.round(child.getWidth() / density),
-                            Math.round(child.getHeight() / density)});
+                    name = text;
                 }
+            }
+            if (name == null) {
+                // 图标键没有文字，标签在 contentDescription 上
+                CharSequence desc = child.getContentDescription();
+                if (desc != null && desc.length() > 0) {
+                    name = desc;
+                }
+            }
+            if (name != null) {
+                out.put(name.toString(), new int[]{
+                        Math.round(child.getWidth() / density),
+                        Math.round(child.getHeight() / density)});
                 continue;
             }
             if (child instanceof ViewGroup) {
@@ -4463,15 +4621,26 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             View child = group.getChildAt(i);
             int left = dx + child.getLeft();
             int top = dy + child.getTop();
+            CharSequence name = null;
             if (child instanceof TextView) {
                 CharSequence text = ((TextView) child).getText();
                 if (text != null && text.length() > 0) {
-                    out.put(text.toString(), new int[]{
-                            Math.round(left / density),
-                            Math.round(top / density),
-                            Math.round((left + child.getWidth()) / density),
-                            Math.round((top + child.getHeight()) / density)});
+                    name = text;
                 }
+            }
+            if (name == null) {
+                // 图标键没有文字，标签在 contentDescription 上
+                CharSequence desc = child.getContentDescription();
+                if (desc != null && desc.length() > 0) {
+                    name = desc;
+                }
+            }
+            if (name != null) {
+                out.put(name.toString(), new int[]{
+                        Math.round(left / density),
+                        Math.round(top / density),
+                        Math.round((left + child.getWidth()) / density),
+                        Math.round((top + child.getHeight()) / density)});
                 continue;
             }
             if (child instanceof ViewGroup) {
@@ -4484,6 +4653,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
             if (child instanceof TextView && label.contentEquals(((TextView) child).getText())) {
+                return child;
+            }
+            // 图标键没有文字，它的标签挂在 contentDescription 上。
+            // 注意 String.contentEquals(null) 会抛 NPE（它内部直接读 cs.length()），
+            // 所以这里必须先判空。
+            CharSequence desc = child.getContentDescription();
+            if (desc != null && label.contentEquals(desc)) {
                 return child;
             }
             if (child instanceof ViewGroup) {
@@ -4503,7 +4679,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 CharSequence text = ((TextView) child).getText();
                 if (text != null && text.length() > 0) {
                     out.add(text.toString());
+                    continue;
                 }
+            }
+            // 图标键的标签在 contentDescription 上（没有文字可收）
+            CharSequence desc = child.getContentDescription();
+            if (desc != null && desc.length() > 0) {
+                out.add(desc.toString());
                 continue;
             }
             if (child instanceof ViewGroup) {
