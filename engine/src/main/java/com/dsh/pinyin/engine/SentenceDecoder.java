@@ -756,8 +756,22 @@ public final class SentenceDecoder {
         Map<String, Candidate> merged = new LinkedHashMap<>();
 
         // 完整路径：整句和词
+        //
+        // 但有一个前提：**整串能切成完整音节时，只认每一段都是完整音节的路径。**
+        //
+        // 解码器允许把每个字母当成一个"半截音节"各出一个字（打 b 就出「吧」「把」），
+        // 逐字选的时候这是必需的。可一旦用它去拼整串，7 个字母的 `baaodan` 就能解出
+        // 7 个字（「保安安哦的按钮」）：每一段都合法，但没有一段是用户真打出来的音节。
+        //
+        // 判据落在"整串切不切得开"上，而不是"有多少半截段"：`zgs` 切不出完整音节，
+        // 它本来就是首字母输入，「这个是」必须留着；`baaodan` 切得开（ba+ao+dan），
+        // 说明用户打的是全拼，那就不该再拿逐字母的解释去凑整句。
+        boolean requireFullSyllables = PinyinSyllables.canSplitIntoFullSyllables(input);
         for (Path path : beams.get(n)) {
             if (path.text().isEmpty()) {
+                continue;
+            }
+            if (requireFullSyllables && !path.allFull) {
                 continue;
             }
             // 覆盖加成：这条解释有多少比例能被词库里的词盖住。

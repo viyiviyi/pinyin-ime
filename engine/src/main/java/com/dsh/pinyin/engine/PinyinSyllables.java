@@ -135,6 +135,46 @@ public final class PinyinSyllables {
     }
 
     /**
+     * 整个输入串能不能**完全**切成合法音节，而且每个音节都是打全的。
+     *
+     * 用例：
+     *
+     *   baodan   → bao + dan            → true（全拼，打得干干净净）
+     *   baaodan  → ba + ao + dan        → true（多出来的那个 a 也自成音节）
+     *   mingtian → ming + tian          → true
+     *   konge    → ko 不是音节，切不开    → false（要靠容错猜「空格」）
+     *   zgs      → z 不是音节，切不开     → false（首字母串）
+     *
+     * 它的用途是分清楚"用户打的是全拼"还是"用户打的是首字母/半截"。两种情况下
+     * 解码器都能把每个字母当成一个"半截音节"各出一个字，于是 `baaodan` 这种
+     * 7 个字母的输入会被解出 7 个字（「保安安哦的按钮」）：每一段都合法，可是
+     * 没有任何一段是用户打出来的音节。整串能切成完整音节的时候，就不该再给
+     * 这种逐字母的解释。
+     */
+    public static boolean canSplitIntoFullSyllables(String input) {
+        if (input == null || input.isEmpty()) {
+            return false;
+        }
+        int n = input.length();
+        // 从后往前填表：ok[i] 表示"从 i 到结尾能不能全切成合法音节"。
+        // 不能用递归裸搜：最坏分支是每个位置试 6 个长度，深了就是指数级。
+        boolean[] ok = new boolean[n + 1];
+        ok[n] = true;
+        for (int i = n - 1; i >= 0; i--) {
+            for (int len = 1; len <= MAX_SYLLABLE_LENGTH && i + len <= n; len++) {
+                if (isValid(input.substring(i, i + len)) && ok[i + len]) {
+                    ok[i] = true;
+                    break;
+                }
+            }
+        }
+        return ok[0];
+    }
+
+    /** 最长的汉语拼音音节是六个字母（zhuang / chuang / shuang）。 */
+    private static final int MAX_SYLLABLE_LENGTH = 6;
+
+    /**
      * 取音节的声母；零声母（a / an / e / ou …）返回空串。
      */
     public static String initialOf(String syllable) {

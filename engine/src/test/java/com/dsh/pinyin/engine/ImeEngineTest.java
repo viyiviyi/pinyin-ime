@@ -2231,4 +2231,57 @@ public class ImeEngineTest {
         assertTrue("选过十二次「天气」之后，「气」在 qi 下面该排得更前：" + before + " → " + after,
                 after >= 0 && after < before);
     }
+
+    // ------------------------------------------ 逐字母解出来的长串 ----
+
+    /**
+     * 全拼串不该被逐字母解成一长串不相干的字。
+     *
+     * 用户截图里的现象：打 `baaodan`（多打了一个 a），候选栏出现「保安安哦的按钮」
+     * 「保安安哦的」。根子是解码器把**每个字母**都当成一个"半截音节"各出一个字，
+     * 7 个字母就凑出 7 个字 —— 每一段都合法，但没有一段是用户真打出来的音节。
+     *
+     * 判据落在"整串能不能切成完整音节"上：`baaodan` 能切成 ba+ao+dan，说明用户在
+     * 打全拼，那就只认每一段都是完整音节的解释。
+     */
+    @Test
+    public void 全拼串不会被逐字母解出生僻长串() throws IOException {
+        ImeEngine engine = newEngineFull();
+        List<ImeEngine.Candidate> list = engine.candidates("baaodan", 40);
+        for (ImeEngine.Candidate c : list) {
+            if (c.composed && c.word.length() >= 5) {
+                org.junit.Assert.fail("baaodan 不该解出「" + c.word + "」这种 "
+                        + c.word.length() + " 个字的串");
+            }
+        }
+        assertTrue("「保单」该还在候选里，实际：" + list,
+                rankOf(list, "保单") >= 0);
+    }
+
+    /** 反方向守一条：`zgs` 切不出完整音节，它是首字母输入，整句解释必须留着。 */
+    @Test
+    public void 首字母串仍然能被解成整句() throws IOException {
+        ImeEngine engine = newEngineFull();
+        List<ImeEngine.Candidate> list = engine.candidates("zgs", 40);
+        assertTrue("zgs 该解出「这个是」，实际：" + list,
+                rankOf(list, "这个是") >= 0);
+    }
+
+    /** 全拼长句仍然能整句解出来，收紧不能把这条主路一起砍掉。 */
+    @Test
+    public void 全拼长句仍然能整句解出来() throws IOException {
+        ImeEngine engine = newEngineFull();
+        List<ImeEngine.Candidate> list = engine.candidates("mingtianwoyaoqugongsi", 40);
+        assertTrue("该解出「明天我要去公司」，实际：" + list,
+                rankOf(list, "明天我要去公司") >= 0);
+    }
+
+    /** 多打一个字母时，正确的那条容错候选不能被牵连砍掉。 */
+    @Test
+    public void 多打一个字母仍然能容错匹配到那个词() throws IOException {
+        ImeEngine engine = newEngineFull();
+        List<ImeEngine.Candidate> list = engine.candidates("konge", 40);
+        assertTrue("konge 该还能猜出「空格」，实际：" + list,
+                rankOf(list, "空格") >= 0);
+    }
 }
