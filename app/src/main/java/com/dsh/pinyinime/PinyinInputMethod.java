@@ -455,6 +455,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 手指按下时在候选条里的横坐标，用来看位移方向。 */
     private float candidateDownX;
     private boolean english;
+    /**
+     * 上一次 onStartInput 拿到的包名。
+     *
+     * 用它区分"换了应用"和"同一个应用把输入会话重启了一遍"：前者要把攒到一半的
+     * 自造词作废，后者必须留着，否则有些应用里永远攒不满生效门槛。
+     */
+    private String lastInputPackage;
+    /**
+     * 正在处理一次 onStartInput。
+     *
+     * 这期间拼音被清空，是换输入会话带出来的，不是用户把拼音删了。onStartInput
+     * 内部会调好几次 refreshComposing（showPanel 里一次、末尾一次），用"下一次
+     * 跳过"那种一次性标记挡不住第二次 —— 第一次被 showPanel 用掉，末尾那次照样
+     * 把引擎里攒到一半的自造词清干净。所以这里用一个覆盖整段过程的开关。
+     */
+    private boolean inputSessionRestarting;
     private List<ImeEngine.Candidate> currentCandidates = Collections.emptyList();
     /** 联想开关。默认开着 —— 一个中文输入法上屏之后不接着猜下一个词是说不过去的。 */
     private boolean suggestEnabled = true;
@@ -715,6 +731,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         composing = "";
         currentCandidates = Collections.emptyList();
         currentSuggestions = Collections.emptyList();
+        // 这一段里拼音被清空是换输入会话带出来的，不是用户把拼音删了。整个过程中
+        // 会有好几次 refreshComposing（showPanel 里一次、方法末尾一次），用一个
+        // 覆盖全程的开关挡住它们；换应用时该作废的那一次由下面的 engine.onComposing
+        // 显式做，不走这条路。
+        inputSessionRestarting = true;
         // 换了输入框就从面板退回键盘，不然用户会对着设置页发呆
         showPanel(PANEL_KEYBOARD);
         clearModifiers();
@@ -724,13 +745,31 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             // 中文引号左右交替的计数也跟着重来：新输入框里的第一对引号该是左引号
             keyboard.resetQuotePairing();
         }
+        String packageName = attribute == null ? "" : attribute.packageName;
         if (engine != null) {
-            engine.setPackage(attribute == null ? "" : attribute.packageName);
+            // 换了应用才算"这一轮输入结束了"，攒到一半的自造词作废 —— 不然会拿
+            // 上一个应用里选的几个字和这个应用里的拼成一个没人打过的词。
+            //
+            // 同一个应用内部的会话重启**不作废**，这是用户报的那个 bug 的根子：
+            // 有些应用（WebView 内核的输入框、自绘编辑器）在上屏之后会把输入会话
+            // 重启一次，onStartInput 于是被反复调用。原来这里把每一次都当成"用户
+            // 放弃输入"，攒到一半的总是被清掉，累计次数停在 1，永远到不了生效门槛
+            // （见 UserDictionary.MIN_COUNT）—— 用户看到的就是"这些应用里怎么打
+            // 都建不出词"，而别的应用正常。
+            if (!packageName.equals(lastInputPackage)) {
+                engine.onComposing("");
+            }
+            lastInputPackage = packageName;
+            engine.setPackage(packageName);
             syncPrecedingText();
         }
+        // 下面 refreshComposing 会带着"拼音现在空了"去通知引擎。这一次清空是换输入
+        // 会话带出来的，不是用户把拼音删了，免死牌在方法开头就挂好了。
         captureClipboard();
         refreshComposing();
         refreshCandidates();
+        // 会话重启这一段过完了，之后的拼音清空才重新算"用户放弃输入"
+        inputSessionRestarting = false;
     }
 
     @Override
@@ -1070,7 +1109,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 拼音被清空 = 这一次输入结束了。自造词按"一次输入"聚合，引擎得知道
         // 这个边界：用户把剩下的拼音删掉重打时，攒到一半的内容要作废，不能
         // 和新选的字拼成一个他没打过的词。放在最前面，不受下面那个提前返回影响。
-        if (engine != null) {
+        if (engine != null && !inputSessionRestarting) {
             engine.onComposing(composing);
         }
         // 只看 composingView：弹层本身是延迟创建的（要按文字量宽度），

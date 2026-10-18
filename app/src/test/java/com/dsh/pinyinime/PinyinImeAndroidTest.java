@@ -2442,6 +2442,91 @@ public class PinyinImeAndroidTest {
     // ------------------------------------------------------ 候选词长按移除 ----
 
     /**
+     * 同一个应用把输入会话重启一遍，不该把攒到一半的自造词清掉。
+     *
+     * 用户报的是："自建词功能有重大问题，我总是无法创建用户词，即使输入了很多次，
+     * 而且奇怪的是在某些应用可以某些应用就是无法创建。"
+     *
+     * 根因：有些应用（WebView 内核的输入框、自绘编辑器）在上屏之后会把输入会话
+     * 重启一次，`onStartInput` 于是被反复调用。它开头把 composing 清空，紧接着
+     * `refreshComposing` 就把"拼音空了"当成"用户放弃输入"通知引擎，引擎于是把攒到
+     * 一半的作废。累计次数永远停在 1，达不到 `UserDictionary.MIN_COUNT` ——
+     * 那些应用里怎么打都建不出词，别的应用却正常。这正是"某些应用可以"的形状。
+     */
+    @Test
+    public void 同一应用重启输入会话不会清掉攒到一半的自造词() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+        ImeEngine engine = service.engineForTest();
+        EditorInfo info = new EditorInfo();
+        info.packageName = "com.example.webview";
+
+        for (int round = 0; round < com.dsh.pinyin.engine.UserDictionary.MIN_COUNT; round++) {
+            service.onStartInput(info, false);
+            // 一次输入：先把 baodan 打全，选「报」时只吃掉 bao，还剩 dan
+            for (char c : "baodan".toCharArray()) {
+                service.onLetter(c);
+            }
+            selectFromCandidates(service, "报");
+            assertEquals("选完「报」之后还剩 dan", "dan", service.composingForTest());
+            assertEquals("选完「报」之后该攒着一个字", 1, engine.compositionCountForTest());
+            // 上屏之后，应用把输入会话重启了一遍（composing 因此被清空）
+            service.onStartInput(info, false);
+            assertEquals("重启会话之后，攒着的那个字该还在", 1,
+                    engine.compositionCountForTest());
+            for (char c : "dan".toCharArray()) {
+                service.onLetter(c);
+            }
+            assertEquals("重启之后重新打 dan", "dan", service.composingForTest());
+            assertEquals("攒着的那个字该还在，等着和「单」拼起来", 1,
+                    engine.compositionCountForTest());
+            selectFromCandidates(service, "单");
+            assertEquals("选完「单」之后这次输入该收尾，累积清空", 0,
+                    engine.compositionCountForTest());
+            // 注意别拿 userDictionary().entries() 当"有没有记上"：它只列已经到门槛
+            // 的条目，第 1、2 轮本来就看不见。这三轮要靠最后的 isUserWord 判断。
+        }
+
+        assertTrue("同一个应用里反复重启会话，也该攒出「报单」。实际词条："
+                        + engine.userDictionary().entries(),
+                engine.isUserWord("报单"));
+    }
+
+    /**
+     * 换了应用，攒到一半的自造词要作废。
+     *
+     * 这是上面那条的另一面：如果一律不清，用户在 A 应用里选了「报」、切到 B 应用
+     * 再选「单」，就会凭空多出一条谁都没打过的「报单」。
+     */
+    @Test
+    public void 换应用时攒到一半的自造词作废() throws Exception {
+        PinyinInputMethod service = startService();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true));
+        ImeEngine engine = service.engineForTest();
+
+        EditorInfo first = new EditorInfo();
+        first.packageName = "com.example.one";
+        EditorInfo second = new EditorInfo();
+        second.packageName = "com.example.two";
+
+        service.onStartInput(first, false);
+        for (char c : "baodan".toCharArray()) {
+            service.onLetter(c);
+        }
+        selectFromCandidates(service, "报");
+
+        // 切到另一个应用：上一个应用里攒的「报」必须作废
+        service.onStartInput(second, false);
+        for (char c : "dan".toCharArray()) {
+            service.onLetter(c);
+        }
+        selectFromCandidates(service, "单");
+
+        assertFalse("跨应用的两个半截不该拼成「报单」：" + engine.userDictionary().entries(),
+                engine.userDictionary().containsWord("报单"));
+    }
+
+    /**
      * 长按一个**自造词**：菜单是「移除自造词」，点了之后它就不再出现。
      *
      * 走真实流程造词（打字 → 选中），因为词条的拼音是从候选里取的

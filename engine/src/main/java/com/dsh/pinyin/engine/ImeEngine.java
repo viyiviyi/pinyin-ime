@@ -754,11 +754,41 @@ public final class ImeEngine {
                     + W_CORRECTION * (corrBoost + rejBoost)
                     + (float) Math.log(match.quality);
             boolean learntCandidate = corrBoost > 0f || fixBoost > 0f;
-            // 短候选必须是"用词库的词拼出来的"，不能是几个单字摞出来的
-            // （判据和理由见 SHORT_MADE_MAX_LEN）。用户教过的除外 —— 那是他自己
-            // 选的词，哪怕词库里没有，也得给他留着。
-            if (match.composed && !learntCandidate
+            // ---- 短候选的准入 ----
+            //
+            // 用户的口径（两次说过，第一次是条件句，第二次是它没生效）：
+            // **"4 个字以内的不在词库的不能作为候选。"** 上一版把它放宽成"每一段
+            // 是词库的词就行"，放行的正是「美股安息」「吃饭爱你」「以及那个」这类
+            // 组合 —— 每一段确实都是词，整条却不成话。用户看到的就是"很多不存在的
+            // 词或短语被当成候选打出来"。
+            //
+            // 现在照字面做：2 到 4 个字，**整条**必须是词库里的一条（或者用户自己
+            // 教过的词），而且要**在它自己那个读音下**是词条 —— 只问"认不认识这个
+            // 词"是不够的：用户造的「报单」记在 bao'dan 下，打 baoshan 时按字拼一遍
+            // 也会得到「报单」，那种串必须被挡住，否则用户会以为自己的词记错了。
+            //
+            // 只管"拼出来的"和"解出来的"两类：词库精确命中的本来就是词；容错候选
+            // （konge 的「空格」）是"打错了一个字母，去词库里找最近的词"，它天生
+            // 不在输入的读音下，套这条会把它一起砍掉。
+            //
+            // 单字不在这里管 —— 单字候选本来就来自词库，逐字选的时候需要它。
+            //
+            // 代价：「今天天气」这种"由两个真词拼出来的四字短句"也不再出现在候选里。
+            // 这是用户明确要的取舍，不是漏掉 —— 想要它，分开打两个字就是了。
+            if ((match.composed || match.decoded) && !learntCandidate
+                    && match.word.length() >= 2
                     && match.word.length() <= SHORT_MADE_MAX_LEN
+                    && !isDictionaryEntryFor(match)) {
+                continue;
+            }
+            // 超过四个字的**拼出来的**串（按词接龙那条路）：每一段都得是词库里的词，
+            // 不能拿单字摞成长串。「名提按我要去公司」这种就是这么被挡掉的。
+            //
+            // **整句解码必须排除在外**：解码候选身上 composed 和 decoded 两个旗标
+            // 都是真的（见字格解码那一段），不排除的话中文长句会被这条判据一起砍掉,
+            // 用户打 mingtianwoyaoqugongsi 就再也拿不到「明天我要去公司」了。
+            if (match.composed && !match.decoded && !learntCandidate
+                    && match.word.length() > SHORT_MADE_MAX_LEN
                     && !isAllDictionaryWords(match.word)) {
                 continue;
             }
@@ -1214,6 +1244,23 @@ public final class ImeEngine {
     private static final float COMPOSE_PENALTY = 10.0f;
     /** 组合出来的候选给的匹配质量比词典里的真词低一档。 */
     private static final float COMPOSE_QUALITY = 0.85f;
+
+    /**
+     * 这个候选是不是"它自己那个读音下的一条词条"—— 词库里的，或者用户教过的。
+     *
+     * 短候选的准入靠它（用户的硬口径："4 个字以内的不在词库的不能作为候选"）。
+     *
+     * **必须带上读音**，不能只问"认不认识这个词"：用户造的「报单」记在 bao'dan
+     * 下面，打 baoshan 时按字拼一遍同样能得到「报单」这条串，只问词面的话它会
+     * 被放行，用户就会看到自己的词跑到别的读音下面去了。
+     */
+    private boolean isDictionaryEntryFor(Match match) {
+        String pinyin = match.pinyin;
+        if (pinyin == null || pinyin.isEmpty()) {
+            return false;
+        }
+        return dict.hasExact(pinyin, match.word) || userDict.contains(pinyin, match.word);
+    }
 
     /**
      * 这一串汉字能不能**完全**切成词库里的词（每一段都是长度 ≥ 2 的真词条）。
@@ -1805,8 +1852,9 @@ public final class ImeEngine {
     private static final float ENGLISH_EXACT_FACTOR = 0.85f;
     /** 整串读得出拼音时的英文词：让位给中文。 */
     private static final float ENGLISH_PINYIN_EXACT_FACTOR = 0.12f;
-    /** 只是英文词前缀、没打全：往后排。 */
-    private static final float ENGLISH_PREFIX_FACTOR = 0.15f;
+    // 原来还有一个 ENGLISH_PREFIX_FACTOR = 0.15f，给"只是英文词前缀、没打全"的那批
+    // 用的。用户要求"打完整才出现英语单词选项"，前缀展开整条路已经删掉，这个常量
+    // 也就没有引用点了 —— 留着只会让人以为那条路还在。
 
     /**
      * 英文候选。
@@ -1820,27 +1868,25 @@ public final class ImeEngine {
      * 时给高一点，让它压过"只是前缀"的那些。
      */
     private void addEnglish(Map<String, Match> pool, String input) {
-        // 输入看起来是在敲拼音（整串是某个合法音节的前缀）时，**只收"整串正好就是
-        // 一个英文词"的那一个**，不收前缀展开的那一批。
+        // **只有整串正好就是一个英文词时，才给英文候选。**
         //
-        // 这条是实测逼出来的：原来的判断是"能不能切成完整音节"，而 `sh` 切不出完整
-        // 音节、`shi` 切得出 —— 于是打 `shi` 时前缀匹配把 shipping / ship / shirts
-        // 一起塞进候选，它们正好压过「时」「使」「事」这些中频字，候选栏第 1 到
-        // 第 7 位全是英文词。打 `sh` 更糟：它切不出音节，整批英文前缀全进来，
-        // 中文单字一个都看不见。
+        // 用户的口径："打完整才出现英语单词选项。" 之前有两种放宽：不像拼音的串
+        // 展开整批前缀词，像拼音的串只收整词。
         //
-        // `sh` 和 `py` 用"能不能切分"分不开，用"是不是某个音节的前缀"一眼就分开：
-        // sh 是 shi 的前缀（在打拼音），py 不是任何音节的前缀（在打 python）。
+        // 上一次修（1.0.64）只是补了"像拼音就不展开"：打 shi 不再冒出 shipping /
+        // ship / shirts 压住「时」「使」「事」。可只要输入的串不像拼音（py、js、
+        // go、c），一整批前缀词照样涌进来 —— 用户看到的正是"打一两个字母时英文
+        // 单词都在前面"。
+        //
+        // 现在没有前缀这条路了：打几个字母就是几个字母，英文词只在打全时出现。
+        // 同时读得出拼音的那些（an / he / she）仍然让位给中文，见下面两档折扣。
         boolean looksLikePinyin = PinyinSyllables.isSyllablePrefix(input);
         for (EnglishDictionary.Entry entry : english.matching(input, ENGLISH_LIMIT)) {
-            boolean exact = entry.word.equals(input);
-            if (!exact && looksLikePinyin) {
+            if (!entry.word.equals(input)) {
                 continue;
             }
-            // 三档折扣见 ENGLISH_EXACT_FACTOR 的说明：打全了正常参与排序，
-            // 没打全的明显往后排，两栖串让位给中文。
-            float factor = !exact ? ENGLISH_PREFIX_FACTOR
-                    : (looksLikePinyin ? ENGLISH_PINYIN_EXACT_FACTOR : ENGLISH_EXACT_FACTOR);
+            float factor = looksLikePinyin
+                    ? ENGLISH_PINYIN_EXACT_FACTOR : ENGLISH_EXACT_FACTOR;
             float logFreq = (float) Math.log(1 + entry.freq) * factor;
             Match existing = pool.get(entry.word);
             if (existing != null) {
@@ -1849,7 +1895,7 @@ public final class ImeEngine {
                     continue;
                 }
                 Match better = new Match(entry.word, input, 1,
-                        exact ? 1.0f : 0.8f, true, false, input.length(), logFreq);
+                        1.0f, true, false, input.length(), logFreq);
                 better.english = true;
                 pool.put(entry.word, better);
                 continue;
@@ -1858,7 +1904,7 @@ public final class ImeEngine {
                 return;
             }
             Match fresh = new Match(entry.word, input, 1,
-                    exact ? 1.0f : 0.8f, true, false, input.length(), logFreq);
+                    1.0f, true, false, input.length(), logFreq);
             fresh.english = true;
             pool.put(entry.word, fresh);
         }
@@ -1974,6 +2020,16 @@ public final class ImeEngine {
             compositionPinyins.clear();
             compositionRest = null;
         }
+    }
+
+    /**
+     * 当前攒到一半的自造词里有几个字。测试用。
+     *
+     * 自造词要累计到门槛才生效（见 UserDictionary.MIN_COUNT），在那之前从外部
+     * 什么也看不出来 —— 只有这个数能回答"攒的东西还在不在"。
+     */
+    public int compositionCountForTest() {
+        return compositionWords.size();
     }
 
     public void commit(String input, String word) {

@@ -613,13 +613,24 @@ public class ImeEngineTest {
             assertFalse("打 fugua 不该出现硬凑的「" + junk + "」", contains(fugua, junk));
         }
 
-        // 由词组成的短句要保住：「今天天气」= 今天 + 天气。
-        // 这是这条规则的分界线 —— 砍到它就说明判据退化成"整条必须在词库"了。
+        // **四字以内必须以词库为准，整条在词库里才作候选。**
+        //
+        // 用户一开始说的是条件句（"不要在把字组成词的时候用排列组合，做不到就 4 个
+        // 字以内的不在词库的不能作为候选"），上一版选了宽松解释："每一段是词就行"。
+        // 那个解释放行的正是「美股安息」「吃饭爱你」「以及那个」—— 每一段都是词，
+        // 整条却不成话。用户后来明确说"很多不存在的词或短语会被打出来"，所以现在
+        // 照字面收紧：「今天天气」也不作候选，分开打两个字就是了。
         List<ImeEngine.Candidate> weather = engine.candidates("jintiantianqi", 120);
-        assertTrue("「今天天气」是「今天」加「天气」两个词拼的，必须留着：" + weather,
+        assertFalse("「今天天气」整条不在词库，按口径不该作候选：" + weather,
                 contains(weather, "今天天气"));
-        // 而它后面那个尾巴是单字的变体不要
-        assertFalse("「今天天其」的尾巴是单字，不该出现：" + weather, contains(weather, "今天天其"));
+
+        // 这条口径要挡住的那一批：两段都是真词、整条不是词。
+        for (String junk : new String[]{"美股安息", "以及那个", "吃饭爱你", "银行安南"}) {
+            for (String input : new String[]{"meiguanxi", "yijing", "chifan", "yinhan"}) {
+                assertFalse("「" + junk + "」整条不在词库，不该作为 " + input + " 的候选",
+                        contains(engine.candidates(input, 120), junk));
+            }
+        }
 
         // 词库里的真词和容错候选不归这条规则管，一条都不能少。
         assertTrue("「张三」是词库真词", contains(engine.candidates("zhangsan", 120), "张三"));
@@ -2161,31 +2172,28 @@ public class ImeEngineTest {
     }
 
     /**
-     * 英文词**没打全**（只是前缀）时要往后排，不能顶掉中文。
+     * **英文词只在打完整时出现**，打一半就是没有英文候选。
      *
-     * `py` 不是任何音节的前缀，所以它走英文那一路，python / pytorch 都会进候选 ——
-     * 但用户只打了两个字母，中文那边「平原」「配有」是更说得通的解释。
+     * 用户的口径："打一两个字母时英文单词会都在前面，我记得我当初对于英文候选的
+     * 要求是打完整才出现英语单词选项。"
+     *
+     * 这条原来测的是"前缀词要排在中文后面"—— 那意味着前缀词照样进候选，只是往后
+     * 排。用户看到的问题正是它们**进得来**，所以现在整条前缀展开的路都删了：
+     * py 只给中文，python 打全了才给英文。
      */
     @Test
-    public void 英文前缀要排在中文后面() throws IOException {
+    public void 英文词打完整才出现() throws IOException {
         ImeEngine engine = newEngineFull();
-        List<ImeEngine.Candidate> list = engine.candidates("py", 12);
 
-        int firstEnglish = -1;
-        int firstChinese = -1;
-        for (int i = 0; i < list.size(); i++) {
-            if (isAsciiWord(list.get(i).word)) {
-                if (firstEnglish < 0) {
-                    firstEnglish = i;
-                }
-            } else if (firstChinese < 0) {
-                firstChinese = i;
-            }
-        }
-        assertTrue("该有英文候选，实际：" + list, firstEnglish >= 0);
-        assertTrue("该有中文候选，实际：" + list, firstChinese >= 0);
-        assertTrue("英文前缀（第 " + firstEnglish + " 位）不该排在中文（第 "
-                + firstChinese + " 位）前面：" + list, firstEnglish > firstChinese);
+        List<ImeEngine.Candidate> half = engine.candidates("py", 12);
+        assertFalse("打 py 还没打全，不该有英文候选，实际：" + half,
+                half.stream().anyMatch(c -> isAsciiWord(c.word)));
+        assertTrue("但中文候选得在，实际：" + half,
+                half.stream().anyMatch(c -> !isAsciiWord(c.word)));
+
+        List<ImeEngine.Candidate> full = engine.candidates("python", 12);
+        assertTrue("打完整 python 该出现英文候选，实际：" + full,
+                full.stream().anyMatch(c -> "python".equals(c.word)));
     }
 
     /** 整串是纯 ASCII 字母的词。 */
