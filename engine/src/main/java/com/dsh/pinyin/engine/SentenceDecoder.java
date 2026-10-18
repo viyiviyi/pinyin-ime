@@ -88,7 +88,7 @@ public final class SentenceDecoder {
      * （「落霞与孤鹜齐飞」的「鹜」）就轮不到。每多一条路径，下一个位置就要
      * 多算一遍隐层，那是解码里最贵的一步，所以也不能放开给。
      */
-    private static final int BEAM = 8;
+    private static final int BEAM = 4;
 
     /**
      * 模型分的权重。归一化之后是候选集合内的对数概率，范围大致 [-log(候选数), 0]。

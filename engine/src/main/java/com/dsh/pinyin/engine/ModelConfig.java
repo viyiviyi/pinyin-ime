@@ -40,20 +40,24 @@ public final class ModelConfig {
 
     // ------------------------------------------------ 现行：按句滑动的注意力 ----
     //
-    // 1 层注意力、d = 208、4 头、RoPE，嵌入与输出**绑定共用一份**。
+    // 3 层注意力、d = 208、4 头、RoPE，嵌入与输出解绑。
     //
-    // 为什么是 1 层：单层下 K/V 只由各 token 自己的嵌入算出，滑窗时直接丢掉
-    // 最旧那句的 K/V 行即可，**不必重算**。两层及以上，第 2 层的 K/V 依赖第 1
-    // 层的输出、而第 1 层已经混了上文，删掉前面就必须把后面整段重算；按
-    // "每 15~25 字滑一次"的频率，多层会把代价放大。
+    // **为什么从 1 层加到 3 层**：1 层且 85% 参数在两张查找表时，模型只能做出
+    // "最近几个字的加权搭配"，做不了句子级组合。实测证据是 40 万步训练把语料过了
+    // 9.6 遍，验证损失从第 7 万步起一直在 3.07~3.2 之间震荡 —— 训练量不是瓶颈，
+    // 是形状到顶了。一句话通不通顺需要跨字组合，一层做不到。
+    //
+    // **多层下 K/V 缓存的代价**：1 层时每个 token 的 K/V 只由它自己的嵌入算出，
+    // 与上文无关，所以滑窗时丢掉最旧那句的 K/V 就行，不用重算。多层时第 L 层的
+    // K/V 依赖第 L-1 层混过上文的输出，丢掉开头就必须把剩下那几层整段重算。
+    // 这个代价收得下：重算只在"第 4 句进来、删掉第 1 句"那一刻发生（约每 23~50 字
+    // 一次），而且重算范围恒定为剩下的 MAX_SENTENCES 句，不随使用时间增长。
     //
     // 为什么 RoPE：不占参数，而且是**相对位置** —— 丢掉最旧那句时，剩下几句
     // 的位置含义不会漂移。绝对位置编码在这里会出问题。
     //
-    // 1.0.84 起**嵌入与输出解绑**：多一份 CHARS × DIM 的输出矩阵，参数量从
-    // 1.98M 涨到 3.43M。解绑是为了让模型能**在线学习** —— 只更新输出矩阵里
-    // 被选中的那一行，嵌入和注意力层保持出厂状态。原来绑定是为了"压到 2M 以内"，
-    // 那条约束已经不需要了（用户明确说 3M 以内没问题）。
+    // 1.0.84 起**嵌入与输出解绑**：多一份 CHARS × DIM 的输出矩阵，为了让模型能
+    // 在线学习 —— 只更新输出矩阵里被选中的那一行，嵌入和注意力层保持出厂状态。
 
     /** 注意力维度 d。 */
     public static final int DIM = 208;
@@ -64,8 +68,13 @@ public final class ModelConfig {
     /** 每头维度。写成字面量，Python 侧是从本文件里解析数字的，不接受表达式。 */
     public static final int HEAD_DIM = 52;
 
-    /** 层数。见上面「为什么是 1 层」。 */
-    public static final int LAYERS = 1;
+    /**
+     * 层数。
+     *
+     * 2 层就能让第 2 层看到"字的组合"，3 层开始具备跨句的部分组合能力。
+     * 再加层收益递减而端侧耗时线性增长，先定 3。
+     */
+    public static final int LAYERS = 3;
 
     /** 前馈隐层宽度。 */
     public static final int FFN = 832;
@@ -105,28 +114,29 @@ public final class ModelConfig {
     /**
      * 模型的参数总量。
      *
-     *   token 嵌入                       CHARS × DIM        = 1,456,000
-     *   输出矩阵                          CHARS × DIM        = 1,456,000
-     *   Q/K/V/O 四个投影                 4 × DIM × DIM      =   173,056
-     *   前馈两个矩阵（无偏置）            2 × DIM × FFN      =   346,112
-     *   LayerNorm：注意力前、前馈前、输出前，各带 gain 与 bias
-     *                                    3 × 2 × DIM        =     1,248
+     *   token 嵌入                       CHARS × DIM              = 1,456,000
+     *   输出矩阵                          CHARS × DIM              = 1,456,000
+     *   每层：Q/K/V/O 四个投影            4 × DIM × DIM            =   173,056
+     *         前馈两个矩阵（无偏置）       2 × DIM × FFN            =   346,112
+     *         注意力前、前馈前各一组 LN      2 × 2 × DIM              =       832
+     *   三层合计                                                   = 1,560,000
+     *   输出前那一组 LN                   2 × DIM                  =       416
      *   ------------------------------------------------------------------
-     *   合计                                                 3,432,416 ≈ 3.43M
+     *   合计                                                        = 4,472,416 ≈ 4.47M
      *
-     * 前向（pre-norm，1 层）：
+     * 前向（pre-norm，L 层）：
      *   h = E[t]
-     *   a = Attention(Wq·LN1(h), Wk·LN1(h), Wv·LN1(h))      q/k 施加 RoPE
-     *   h = h + Wo·a
-     *   h = h + Wf2 · gelu(Wf1 · LN2(h))
-     *   out = O · LNF(h)                                     ← 输出矩阵独立
+     *   对每一层：
+     *     a = Attention(Wq·LN1(h), Wk·LN1(h), Wv·LN1(h))      q/k 施加 RoPE
+     *     h = h + Wo·a
+     *     h = h + Wf2 · gelu(Wf1 · LN2(h))
+     *   out = O · LNF(h)                                        ← 输出矩阵独立
      */
     public static long paramCount() {
         long embed = (long) CHARS * DIM;
         long out = (long) CHARS * DIM;
-        long attn = 4L * DIM * DIM;
-        long ffn = 2L * DIM * FFN;
-        long norm = 3L * 2L * DIM;
-        return embed + out + attn + ffn + norm;
+        long perLayer = 4L * DIM * DIM + 2L * DIM * FFN + 2L * 2L * DIM;
+        long finalNorm = 2L * DIM;
+        return embed + out + perLayer * LAYERS + finalNorm;
     }
 }

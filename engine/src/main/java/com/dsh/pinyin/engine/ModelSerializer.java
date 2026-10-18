@@ -41,13 +41,17 @@ public final class ModelSerializer {
      *   7         改成本版：嵌入与输出**解绑**，多一块 CHARS × DIM 的输出矩阵 O，
      *             参数量 1.98M → 3.43M。解绑是为了让模型能在线学习 —— 只更新 O
      *             里被选中的那一行，嵌入和注意力层保持出厂状态。
+     *   8         从 1 层改成 3 层。每层的权重按层号依次写出（Wq0/Wk0/…/ln2_b2），
+     *             最后才是只有一份的输出前归一化 lnf。参数量 3.43M → 4.47M。
      *
      * 从 6 升到 7 **不需要重训**：把 O 写成 E 的副本，前向结果和 v6 逐位相同。
+     * 从 7 升到 8 **必须重训**：层数变了，权重布局完全不同，旧文件的 3.43M 个
+     * 浮点里没有任何一块能继续用。
      *
      * 版本对不上就直接拒绝加载，让输入法降级到纯词频，而不是让一批权重错位
      * 之后还一声不吭地跑起来。
      */
-    private static final int VERSION = 7;
+    private static final int VERSION = 8;
 
     private ModelSerializer() {
     }
@@ -89,20 +93,22 @@ public final class ModelSerializer {
         out.writeInt(model.tokenCount());
         out.writeLong(vocabHash(vocab));
 
-        // 顺序必须和预训练脚本的 WEIGHT_ORDER 一模一样（见 MODEL-REFACTOR.md
+        // 顺序必须和预训练脚本的 weight_order() 一模一样（见 MODEL-REFACTOR.md
         // §3.2）。错一个就全体错位，而且不报错，只是所有分数都变成乱的。
         writeFloats(out, model.tokenEmbed());
         writeFloats(out, model.outputWeights());
-        writeFloats(out, model.queryWeights());
-        writeFloats(out, model.keyWeights());
-        writeFloats(out, model.valueWeights());
-        writeFloats(out, model.attnOutputWeights());
-        writeFloats(out, model.attnNormGain());
-        writeFloats(out, model.attnNormBias());
-        writeFloats(out, model.ffnFirstWeights());
-        writeFloats(out, model.ffnSecondWeights());
-        writeFloats(out, model.ffnNormGain());
-        writeFloats(out, model.ffnNormBias());
+        for (int layer = 0; layer < ModelConfig.LAYERS; layer++) {
+            writeFloats(out, model.queryWeights()[layer]);
+            writeFloats(out, model.keyWeights()[layer]);
+            writeFloats(out, model.valueWeights()[layer]);
+            writeFloats(out, model.attnOutputWeights()[layer]);
+            writeFloats(out, model.attnNormGain()[layer]);
+            writeFloats(out, model.attnNormBias()[layer]);
+            writeFloats(out, model.ffnFirstWeights()[layer]);
+            writeFloats(out, model.ffnSecondWeights()[layer]);
+            writeFloats(out, model.ffnNormGain()[layer]);
+            writeFloats(out, model.ffnNormBias()[layer]);
+        }
         writeFloats(out, model.finalNormGain());
         writeFloats(out, model.finalNormBias());
 
@@ -135,33 +141,48 @@ public final class ModelSerializer {
         }
 
         int dim = ModelConfig.DIM;
+        int layers = ModelConfig.LAYERS;
         float[] embed = new float[ModelConfig.CHARS * dim];
         float[] output = new float[ModelConfig.CHARS * dim];
-        float[] wq = new float[dim * dim];
-        float[] wk = new float[dim * dim];
-        float[] wv = new float[dim * dim];
-        float[] wo = new float[dim * dim];
-        float[] ln1g = new float[dim];
-        float[] ln1b = new float[dim];
-        float[] wf1 = new float[ModelConfig.FFN * dim];
-        float[] wf2 = new float[dim * ModelConfig.FFN];
-        float[] ln2g = new float[dim];
-        float[] ln2b = new float[dim];
+        float[][] wq = new float[layers][];
+        float[][] wk = new float[layers][];
+        float[][] wv = new float[layers][];
+        float[][] wo = new float[layers][];
+        float[][] ln1g = new float[layers][];
+        float[][] ln1b = new float[layers][];
+        float[][] wf1 = new float[layers][];
+        float[][] wf2 = new float[layers][];
+        float[][] ln2g = new float[layers][];
+        float[][] ln2b = new float[layers][];
+        for (int layer = 0; layer < layers; layer++) {
+            wq[layer] = new float[dim * dim];
+            wk[layer] = new float[dim * dim];
+            wv[layer] = new float[dim * dim];
+            wo[layer] = new float[dim * dim];
+            ln1g[layer] = new float[dim];
+            ln1b[layer] = new float[dim];
+            wf1[layer] = new float[ModelConfig.FFN * dim];
+            wf2[layer] = new float[dim * ModelConfig.FFN];
+            ln2g[layer] = new float[dim];
+            ln2b[layer] = new float[dim];
+        }
         float[] lnfg = new float[dim];
         float[] lnfb = new float[dim];
 
         readFloats(in, embed);
         readFloats(in, output);
-        readFloats(in, wq);
-        readFloats(in, wk);
-        readFloats(in, wv);
-        readFloats(in, wo);
-        readFloats(in, ln1g);
-        readFloats(in, ln1b);
-        readFloats(in, wf1);
-        readFloats(in, wf2);
-        readFloats(in, ln2g);
-        readFloats(in, ln2b);
+        for (int layer = 0; layer < layers; layer++) {
+            readFloats(in, wq[layer]);
+            readFloats(in, wk[layer]);
+            readFloats(in, wv[layer]);
+            readFloats(in, wo[layer]);
+            readFloats(in, ln1g[layer]);
+            readFloats(in, ln1b[layer]);
+            readFloats(in, wf1[layer]);
+            readFloats(in, wf2[layer]);
+            readFloats(in, ln2g[layer]);
+            readFloats(in, ln2b[layer]);
+        }
         readFloats(in, lnfg);
         readFloats(in, lnfb);
 

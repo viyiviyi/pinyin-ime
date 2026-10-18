@@ -16,8 +16,8 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.83**（`versionCode 84`） |
-| 测试 | **409 个**（engine 178 + Android 层 231），全绿 |
+| 当前版本 | **1.0.94**（`versionCode 95`） |
+| 测试 | **438 个**（engine 193 + Android 层 245），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
@@ -68,6 +68,27 @@ adb install -r X:\apks\pinyin-ime-1.0.83-release.apk
 
 > 说明：1.0.69 那次是用户当场报的紧急修复，改完直接修、验证、出包，
 > **没有建计划树节点**（别的版本都有）。这里补记，免得以后翻计划树以为漏了一版。
+
+### 1.0.94：把语言模型从 1 层加到 3 层
+
+用户连问两次「2M 的模型能写故事，你训练的连句子连续性都做不到」，逼出这件事。
+
+- **形状**：`ModelConfig.LAYERS` 1 → 3，参数量 3,432,416 → **4,472,416**，
+  模型文件 13,729,682 → 17,889,682 字节，APK 13.4MB → 17.6MB。
+- **两侧同步改**：`pretrain.py` 每层参数按层号后缀注册（`Wq0/Wk0/…`），
+  导出顺序由 `weight_order(layers)` 生成；`ModelSerializer` 升到 **v8**；
+  `NeuralRanker` 的 `Context` 从一组 K/V 变成每层一组，并新增 `layerOut`
+  （每层输出，供上一层用）。**两侧数值对齐验证过：同一检查点、同一段上文，
+  Java 与 PyTorch 的 20 个 logits 差在 1e-7 量级。**
+- **训练**：40,000 步 / batch 64，验证损失 **3.0826 → 2.7482**（困惑度 21.6 → 15.6）。
+- **质变**：句子连贯性第一次有了区分度 —— 三个通顺句子（-4.2 ~ -5.1）全部高于
+  三个同音垃圾串（-5.8 ~ -7.1）。1 层时代这个关系是**反的**，当时的
+  "模型判不了句子"结论是形状造成的，不是方向错了。
+- **代价**：8 音节输入 53.8ms → **95.0ms**（BEAM 8→4 之后，候选质量指标一个没掉）。
+  滑窗重算实测 **86ms**，每 23~50 字一次，范围恒定为三句。
+- **撤回的一个改动**：把 `scoreWord` 改成逐字条件打分（条件概率上更严格）导致
+  候选池 200 个词各开一条链、每字一次三层前向，单次输入 130ms → 400ms，
+  已回滚，理由写在 `ImeEngine.scoreWord` 的注释里。
 
 ---
 

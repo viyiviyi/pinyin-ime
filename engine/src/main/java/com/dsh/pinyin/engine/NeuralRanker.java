@@ -66,19 +66,29 @@ public final class NeuralRanker {
         final int position;
 
         /**
-         * 这一位的 K，各头拼在一起，DIM 维。**惰性**：往回接一个 token 的时候不算，
-         * 只有这条路径真的要打分时才算（见 {@link NeuralRanker#ensureKeyValue}）。
+         * 这一位在**每一层**的 K，各头拼在一起，DIM 维。第一维是层号。
          *
-         * <p>这一点直接决定解码的速度。beam 在每个位置上会造出成千上万条路径，
-         * 而一个位置只留得下 {@code BEAM} 条 —— 绝大多数路径连一次打分都轮不上。
-         * 给它们算 K/V 就是白算，而一次 K/V 是两个 208×208 的矩阵乘。
+         * <p>**惰性**：往回接一个 token 的时候不算，只有这条路径真的要打分时才
+         * 算。beam 在每个位置上会造出成千上万条路径，而一个位置只留得下
+         * {@code BEAM} 条 —— 绝大多数路径连一次打分都轮不上。
+         *
+         * <p>多层下这里和 1 层时有一个本质区别：第 0 层的 K/V 只由 token 自己的
+         * 嵌入决定（和上文无关），但第 l 层（l≥1）的输入是第 l-1 层混过上文之后
+         * 的输出 —— 所以第 l 层的 K/V **依赖整条链**，必须沿链顺序算，不能只看
+         * 自己那一个 token。见 {@link #computeNodeState}。
          */
-        private float[] key;
+        private float[][] keys;
 
-        /** 这一位的 V，同上。 */
-        private float[] value;
+        /** 这一位在每一层的 V，同上。 */
+        private float[][] values;
 
-        /** 这一位作为预测点的整层输出，惰性计算。 */
+        /**
+         * 这一位在每一层的输出，第一维是层号。第 l 层是给第 l+1 层当输入用的，
+         * 前向只需要沿着链把它接下去，不必重算祖先。
+         */
+        private float[][] layerOut;
+
+        /** 这一位作为预测点的最终输出（最后一层再过一次 LNF），惰性计算。 */
         private float[] hidden;
 
         /** 已经派生出去的子节点，按 token 索引。**只是缓存**，随时可以丢掉。 */
@@ -151,16 +161,22 @@ public final class NeuralRanker {
      * 前向结果逐位相同，不需要重训。
      */
     private final float[] output;   // CHARS × DIM
-    private final float[] wq;       // DIM × DIM
-    private final float[] wk;       // DIM × DIM
-    private final float[] wv;       // DIM × DIM
-    private final float[] wo;       // DIM × DIM
-    private final float[] ln1g;     // DIM
-    private final float[] ln1b;     // DIM
-    private final float[] wf1;      // FFN × DIM
-    private final float[] wf2;      // DIM × FFN
-    private final float[] ln2g;     // DIM
-    private final float[] ln2b;     // DIM
+
+    // 每层一组权重。第一维是层号，第二维是这一层的矩阵。
+    //
+    // 1 层时代这里是一组裸 float[]；3 层起必须按层分开 —— 每层都有自己的
+    // Q/K/V/O 投影和前馈。权重布局见 ModelConfig.paramCount() 的说明。
+    private final float[][] wq;     // LAYERS × (DIM × DIM)
+    private final float[][] wk;     // LAYERS × (DIM × DIM)
+    private final float[][] wv;     // LAYERS × (DIM × DIM)
+    private final float[][] wo;     // LAYERS × (DIM × DIM)
+    private final float[][] ln1g;   // LAYERS × DIM
+    private final float[][] ln1b;   // LAYERS × DIM
+    private final float[][] wf1;    // LAYERS × (FFN × DIM)
+    private final float[][] wf2;    // LAYERS × (DIM × FFN)
+    private final float[][] ln2g;   // LAYERS × DIM
+    private final float[][] ln2b;   // LAYERS × DIM
+    /** 输出前那一组归一化，只有一份（它作用在最后一层的输出上）。 */
     private final float[] lnfg;     // DIM
     private final float[] lnfb;     // DIM
 
@@ -175,6 +191,8 @@ public final class NeuralRanker {
     private float[] bufFfn = new float[ModelConfig.FFN];
     private float[] bufAttn = new float[16];
     private Context[] bufNodes = new Context[16];
+    /** 算单个节点时用的前缀数组，和 {@link #bufNodes} 分开（见 prefixBuffer 的说明）。 */
+    private Context[] bufPrefix = new Context[16];
 
     // 最近一次 chain() 铺出来的链。相同前缀直接复用，不重算。
     private int[] chainTokens = new int[0];
@@ -192,29 +210,32 @@ public final class NeuralRanker {
         this.tokenCount = tokenCount;
         this.unknown = tokenCount - 1;
         Random rnd = new Random(seed);
+        int layers = ModelConfig.LAYERS;
         this.embed = randomArray(tokenCount * ModelConfig.DIM, 0.02f, rnd);
         // 出厂模型里 O 是 E 的副本，这里也照做 —— 兜底路径和正常路径别长得不一样
         this.output = this.embed.clone();
-        this.wq = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
-        this.wk = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
-        this.wv = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
-        this.wo = randomArray(ModelConfig.DIM * ModelConfig.DIM, 0.02f, rnd);
-        this.ln1g = ones(ModelConfig.DIM);
-        this.ln1b = new float[ModelConfig.DIM];
-        this.wf1 = randomArray(ModelConfig.FFN * ModelConfig.DIM, 0.02f, rnd);
-        this.wf2 = randomArray(ModelConfig.DIM * ModelConfig.FFN, 0.02f, rnd);
-        this.ln2g = ones(ModelConfig.DIM);
-        this.ln2b = new float[ModelConfig.DIM];
+        int mat = ModelConfig.DIM * ModelConfig.DIM;
+        this.wq = randomLayers(layers, mat, 0.02f, rnd);
+        this.wk = randomLayers(layers, mat, 0.02f, rnd);
+        this.wv = randomLayers(layers, mat, 0.02f, rnd);
+        this.wo = randomLayers(layers, mat, 0.02f, rnd);
+        this.ln1g = onesLayers(layers, ModelConfig.DIM);
+        this.ln1b = new float[layers][ModelConfig.DIM];
+        this.wf1 = randomLayers(layers, ModelConfig.FFN * ModelConfig.DIM, 0.02f, rnd);
+        this.wf2 = randomLayers(layers, ModelConfig.DIM * ModelConfig.FFN, 0.02f, rnd);
+        this.ln2g = onesLayers(layers, ModelConfig.DIM);
+        this.ln2b = new float[layers][ModelConfig.DIM];
         this.lnfg = ones(ModelConfig.DIM);
         this.lnfb = new float[ModelConfig.DIM];
         this.ropeFreq = ropeFrequencies();
     }
 
     /** 从文件读出来的权重用这个构造：数组由 ModelSerializer 填。 */
-    NeuralRanker(int tokenCount, float[] embed, float[] output, float[] wq, float[] wk,
-                 float[] wv, float[] wo,
-                 float[] ln1g, float[] ln1b, float[] wf1, float[] wf2,
-                 float[] ln2g, float[] ln2b, float[] lnfg, float[] lnfb) {
+    NeuralRanker(int tokenCount, float[] embed, float[] output,
+                 float[][] wq, float[][] wk, float[][] wv, float[][] wo,
+                 float[][] ln1g, float[][] ln1b, float[][] wf1, float[][] wf2,
+                 float[][] ln2g, float[][] ln2b,
+                 float[] lnfg, float[] lnfb) {
         this.tokenCount = tokenCount;
         this.unknown = tokenCount - 1;
         this.embed = embed;
@@ -232,6 +253,22 @@ public final class NeuralRanker {
         this.lnfg = lnfg;
         this.lnfb = lnfb;
         this.ropeFreq = ropeFrequencies();
+    }
+
+    private static float[][] randomLayers(int layers, int size, float scale, Random rnd) {
+        float[][] out = new float[layers][];
+        for (int l = 0; l < layers; l++) {
+            out[l] = randomArray(size, scale, rnd);
+        }
+        return out;
+    }
+
+    private static float[][] onesLayers(int layers, int n) {
+        float[][] out = new float[layers][];
+        for (int l = 0; l < layers; l++) {
+            out[l] = ones(n);
+        }
+        return out;
     }
 
     private static double[] ropeFrequencies() {
@@ -333,28 +370,148 @@ public final class NeuralRanker {
     }
 
     /**
-     * 算一个节点的 K 与 V，算过就留着。
+     * 保证这条链上（含末端节点）每一层、每一个位置的状态都算好了。
      *
-     * <p>只有它自己的嵌入参与，和上文无关 —— 这正是"K/V 能按 token 各自存一份"的
-     * 依据，也是这个模型只做一层的原因。
+     * <p>1 层时代这里只算一个 token 的 K/V，因为它只依赖自己的嵌入。3 层起不是
+     * 这样了：第 l 层的输入是第 l-1 层**混过上文之后**的输出，所以一个位置的
+     * 第 l 层状态依赖它前面每一个位置的第 l-1 层状态。只能从链的开头往后顺序算。
+     *
+     * <p>真正让它快的仍然是缓存：追加一个 token 时，前面所有位置的状态都已经是
+     * 现成的，只需要算新来的那一个；只有"丢掉最旧的一句"时前缀才失效，那时从
+     * 第一个位置重算整条链 —— 也就是每 23 到 50 个字才发生一次。
      */
-    private void ensureKeyValue(Context ctx) {
-        if (ctx.key != null) {
+    private void ensureState(Context ctx) {
+        if (ctx.layerOut != null) {
             return;
         }
-        float[] z = scratch(bufZ, ModelConfig.DIM);
-        bufZ = z;
-        float[] embedding = new float[ModelConfig.DIM];
-        System.arraycopy(embed, ctx.token * ModelConfig.DIM, embedding, 0, ModelConfig.DIM);
-        layernorm(embedding, ln1g, ln1b, z);
+        int n = ctx.length();
+        Context[] nodes = nodesBuffer(n);
+        Context cursor = ctx;
+        for (int i = n - 1; i >= 0; i--) {
+            nodes[i] = cursor;
+            cursor = cursor.parent;
+        }
+        // 从最旧的一直算到末端。前面已经算好的会被跳过，所以追加一个 token 时
+        // 这个循环实际只跑一次。
+        for (int i = 0; i < n; i++) {
+            if (nodes[i].layerOut == null) {
+                computeNodeState(nodes[i], i + 1);
+            }
+        }
+    }
 
-        float[] k = new float[ModelConfig.DIM];
-        matvec(wk, z, k);
-        applyRope(k, ctx.position);
-        float[] v = new float[ModelConfig.DIM];
-        matvec(wv, z, v);
-        ctx.key = k;
-        ctx.value = v;
+    /**
+     * 算一个位置在**每一层**的状态：K、V、和这一层对它的输出。
+     *
+     * @param n 这个位置在链上的序号 +1，也就是参与 attention 的前缀长度
+     */
+    private void computeNodeState(Context ctx, int n) {
+        int dim = ModelConfig.DIM;
+        int layers = ModelConfig.LAYERS;
+        ctx.layerOut = new float[layers][dim];
+        ctx.keys = new float[layers][dim];
+        ctx.values = new float[layers][dim];
+
+        // 从根到自己这 n 个位置，按时间顺序摆好
+        Context[] prefix = prefixBuffer(n);
+        Context cursor = ctx;
+        for (int i = n - 1; i >= 0; i--) {
+            prefix[i] = cursor;
+            cursor = cursor.parent;
+        }
+
+        // 第 0 层的输入是这个 token 自己的嵌入，其余层的输入是上一层的输出
+        float[] h = new float[dim];
+        System.arraycopy(embed, ctx.token * dim, h, 0, dim);
+
+        float[] z = scratch(bufZ, dim);
+        bufZ = z;
+        float[] q = scratch(bufQ, dim);
+        bufQ = q;
+        float[] out = scratch(bufOut, dim);
+        bufOut = out;
+        float[] tmp = scratch(bufTmp, dim);
+        bufTmp = tmp;
+        float[] ffn = scratch(bufFfn, ModelConfig.FFN);
+        bufFfn = ffn;
+        float[] attn = attnBuffer(n);
+        float scale = (float) (1.0 / Math.sqrt(ModelConfig.HEAD_DIM));
+
+        for (int l = 0; l < layers; l++) {
+            // q = RoPE(Wq · LN1(h))
+            layernorm(h, ln1g[l], ln1b[l], z);
+            matvec(wq[l], z, q);
+            applyRope(q, ctx.position);
+
+            // 这一位自己的 K/V
+            float[] k = new float[dim];
+            matvec(wk[l], z, k);
+            applyRope(k, ctx.position);
+            float[] v = new float[dim];
+            matvec(wv[l], z, v);
+            ctx.keys[l] = k;
+            ctx.values[l] = v;
+
+            // 对本层的前缀做注意力。前缀里每一个位置的第 l 层 K/V 都必须已经算好 ——
+            // 这由 ensureState 的顺序保证。
+            java.util.Arrays.fill(out, 0f);
+            for (int head = 0; head < ModelConfig.HEADS; head++) {
+                int base = head * ModelConfig.HEAD_DIM;
+                float max = Float.NEGATIVE_INFINITY;
+                for (int i = 0; i < n; i++) {
+                    float s = dotRange(q, prefix[i].keys[l], base, ModelConfig.HEAD_DIM) * scale;
+                    attn[i] = s;
+                    if (s > max) {
+                        max = s;
+                    }
+                }
+                float sum = 0f;
+                for (int i = 0; i < n; i++) {
+                    float e = (float) Math.exp(attn[i] - max);
+                    attn[i] = e;
+                    sum += e;
+                }
+                if (sum <= 0f) {
+                    continue;
+                }
+                float inv = 1f / sum;
+                for (int i = 0; i < n; i++) {
+                    float w = attn[i] * inv;
+                    if (w == 0f) {
+                        continue;
+                    }
+                    float[] value = prefix[i].values[l];
+                    for (int d = 0; d < ModelConfig.HEAD_DIM; d++) {
+                        out[base + d] += w * value[base + d];
+                    }
+                }
+            }
+
+            // h = h + Wo·out
+            matvec(wo[l], out, tmp);
+            for (int i = 0; i < dim; i++) {
+                h[i] += tmp[i];
+            }
+
+            // h = h + Wf2 · gelu(Wf1 · LN2(h))
+            layernorm(h, ln2g[l], ln2b[l], z);
+            matvec(wf1[l], z, ffn);
+            for (int i = 0; i < ModelConfig.FFN; i++) {
+                ffn[i] = gelu(ffn[i]);
+            }
+            matvec(wf2[l], ffn, tmp);
+            for (int i = 0; i < dim; i++) {
+                h[i] += tmp[i];
+            }
+
+            // 这一层的输出，下一层要用
+            System.arraycopy(h, 0, ctx.layerOut[l], 0, dim);
+        }
+
+        // out = LNF(最后一层的输出)
+        float[] result = new float[dim];
+        layernorm(h, lnfg, lnfb, result);
+        ctx.hidden = result;
     }
 
     // ------------------------------------------------------------ 前向 ----
@@ -473,113 +630,17 @@ public final class NeuralRanker {
         }
     }
 
-    /** 一个上下文末端作为预测点的整层输出。算过就留着，同一条链只算一次。 */
+    /** 一个上下文末端作为预测点的输出。算过就留着，同一条链只算一次。 */
     private void ensureOutput(Context ctx) {
         if (ctx.hidden != null) {
             return;
         }
         long started = debugTiming ? System.nanoTime() : 0L;
-        computeOutput(ctx);
+        ensureState(ctx);
         if (debugTiming) {
             debugContextCalls++;
             debugContextNanos += System.nanoTime() - started;
         }
-    }
-
-    private void computeOutput(Context ctx) {
-        int dim = ModelConfig.DIM;
-
-        // h = E[t]
-        float[] h = new float[dim];
-        System.arraycopy(embed, ctx.token * dim, h, 0, dim);
-
-        // q = RoPE(Wq · LN1(h))
-        float[] z = scratch(bufZ, dim);
-        bufZ = z;
-        layernorm(h, ln1g, ln1b, z);
-        float[] q = scratch(bufQ, dim);
-        bufQ = q;
-        matvec(wq, z, q);
-        applyRope(q, ctx.position);
-
-        // 沿链把每一位的 K/V 收进来，从最旧的开始。位置用的是节点自己的
-        // absolute position，所以 RoPE 解出来的相对距离和训练时一致。
-        int n = ctx.length();
-        Context[] nodes = nodesBuffer(n);
-        Context cursor = ctx;
-        for (int i = n - 1; i >= 0; i--) {
-            nodes[i] = cursor;
-            cursor = cursor.parent;
-        }
-        // K/V 到这一步才算。往回接 token 的时候不算，只有这条路径真的要打分时才算 ——
-        // beam 每个位置造出成千上万条路径，绝大多数连一次打分都轮不上，给它们算
-        // K/V 等于白算，而一次 K/V 是两个 208×208 的矩阵乘。
-        for (int i = 0; i < n; i++) {
-            ensureKeyValue(nodes[i]);
-        }
-
-        float[] out = scratch(bufOut, dim);
-        bufOut = out;
-        java.util.Arrays.fill(out, 0f);
-        float[] attn = attnBuffer(n);
-        float scale = (float) (1.0 / Math.sqrt(ModelConfig.HEAD_DIM));
-        for (int head = 0; head < ModelConfig.HEADS; head++) {
-            int base = head * ModelConfig.HEAD_DIM;
-            float max = Float.NEGATIVE_INFINITY;
-            for (int i = 0; i < n; i++) {
-                float s = dotRange(q, nodes[i].key, base, ModelConfig.HEAD_DIM) * scale;
-                attn[i] = s;
-                if (s > max) {
-                    max = s;
-                }
-            }
-            float sum = 0f;
-            for (int i = 0; i < n; i++) {
-                float e = (float) Math.exp(attn[i] - max);
-                attn[i] = e;
-                sum += e;
-            }
-            if (sum <= 0f) {
-                continue;
-            }
-            float inv = 1f / sum;
-            for (int i = 0; i < n; i++) {
-                float w = attn[i] * inv;
-                if (w == 0f) {
-                    continue;
-                }
-                float[] v = nodes[i].value;
-                for (int d = 0; d < ModelConfig.HEAD_DIM; d++) {
-                    out[base + d] += w * v[base + d];
-                }
-            }
-        }
-
-        // h = h + Wo·out
-        float[] tmp = scratch(bufTmp, dim);
-        bufTmp = tmp;
-        matvec(wo, out, tmp);
-        for (int i = 0; i < dim; i++) {
-            h[i] += tmp[i];
-        }
-
-        // h = h + Wf2 · gelu(Wf1 · LN2(h))
-        layernorm(h, ln2g, ln2b, z);
-        float[] ffn = scratch(bufFfn, ModelConfig.FFN);
-        bufFfn = ffn;
-        matvec(wf1, z, ffn);
-        for (int i = 0; i < ModelConfig.FFN; i++) {
-            ffn[i] = gelu(ffn[i]);
-        }
-        matvec(wf2, ffn, tmp);
-        for (int i = 0; i < dim; i++) {
-            h[i] += tmp[i];
-        }
-
-        // out = LNF(h)
-        float[] result = new float[dim];
-        layernorm(h, lnfg, lnfb, result);
-        ctx.hidden = result;
     }
 
     private Context[] nodesBuffer(int n) {
@@ -587,6 +648,20 @@ public final class NeuralRanker {
             bufNodes = new Context[n];
         }
         return bufNodes;
+    }
+
+    /**
+     * 算一个节点时用到的"从根到自己"的数组。
+     *
+     * 和 {@link #nodesBuffer} 分开是因为两者会在同一次调用里同时用到：
+     * ensureState 先把自己收集的那份摆进 bufNodes，然后逐个调 computeNodeState，
+     * 后者又要收集一遍。共用一个缓冲会把前者的内容覆盖掉。
+     */
+    private Context[] prefixBuffer(int n) {
+        if (bufPrefix.length < n) {
+            bufPrefix = new Context[n];
+        }
+        return bufPrefix;
     }
 
     private float[] attnBuffer(int n) {
@@ -700,6 +775,13 @@ public final class NeuralRanker {
     }
 
     // ------------------------------------------------- 给序列化用的视图 ----
+    //
+    // 1 层时代这些方法直接返回 float[]；3 层起每层一组，返回的第一维是层号，
+    // 序列化按 0、1、2 的顺序写出去（见 ModelSerializer 和 pretrain.py 的
+    // weight_order，两边必须一致）。
+    //
+    // 层数故意不另外存一个字段：它只能来自 ModelConfig.LAYERS，多存一份就多
+    // 一个会漂的地方。
 
     float[] tokenEmbed() {
         return embed;
@@ -709,43 +791,43 @@ public final class NeuralRanker {
         return output;
     }
 
-    float[] queryWeights() {
+    float[][] queryWeights() {
         return wq;
     }
 
-    float[] keyWeights() {
+    float[][] keyWeights() {
         return wk;
     }
 
-    float[] valueWeights() {
+    float[][] valueWeights() {
         return wv;
     }
 
-    float[] attnOutputWeights() {
+    float[][] attnOutputWeights() {
         return wo;
     }
 
-    float[] attnNormGain() {
+    float[][] attnNormGain() {
         return ln1g;
     }
 
-    float[] attnNormBias() {
+    float[][] attnNormBias() {
         return ln1b;
     }
 
-    float[] ffnFirstWeights() {
+    float[][] ffnFirstWeights() {
         return wf1;
     }
 
-    float[] ffnSecondWeights() {
+    float[][] ffnSecondWeights() {
         return wf2;
     }
 
-    float[] ffnNormGain() {
+    float[][] ffnNormGain() {
         return ln2g;
     }
 
-    float[] ffnNormBias() {
+    float[][] ffnNormBias() {
         return ln2b;
     }
 
@@ -760,11 +842,24 @@ public final class NeuralRanker {
     /** 全部参数的绝对值之和，用于做健全性检查。 */
     public double weightMagnitude() {
         double sum = 0;
-        for (float[] block : new float[][] {
-                embed, wq, wk, wv, wo, ln1g, ln1b, wf1, wf2, ln2g, ln2b, lnfg, lnfb}) {
-            for (float v : block) {
-                sum += Math.abs(v);
+        for (float v : embed) {
+            sum += Math.abs(v);
+        }
+        for (float v : output) {
+            sum += Math.abs(v);
+        }
+        for (float[][] layers : new float[][][] {wq, wk, wv, wo, ln1g, ln1b, wf1, wf2, ln2g, ln2b}) {
+            for (float[] block : layers) {
+                for (float v : block) {
+                    sum += Math.abs(v);
+                }
             }
+        }
+        for (float v : lnfg) {
+            sum += Math.abs(v);
+        }
+        for (float v : lnfb) {
+            sum += Math.abs(v);
         }
         return sum;
     }

@@ -91,7 +91,7 @@ public class PinyinImeAndroidTest {
         try (InputStream in = app().getAssets().open("pinyin.model")) {
             NeuralRanker ranker = ModelSerializer.load(in, vocab);
             assertEquals(ModelConfig.CHARS, ranker.tokenCount());
-            assertEquals("参数量应当是约 3.4M", 3432416, ModelConfig.paramCount());
+            assertEquals("参数量应当是约 4.5M（3 层）", 4472416, ModelConfig.paramCount());
 
             // 给一段真实上文才算得出有意义的分数；空上文时模型按约定不表态
             NeuralRanker.Context ctx = ranker.context(vocab.charsOf("今天"));

@@ -84,7 +84,7 @@ GELU_CUBIC = 0.044715
 # LayerNorm 的 eps，Java 推理端必须用同一个数
 LAYER_NORM_EPS = 1e-6
 
-FORMAT_VERSION = 7
+FORMAT_VERSION = 8
 
 # 权重写出的**固定顺序**，Java 的 ModelSerializer 按同一顺序读。顺序错一个就
 # 全体错位，而且不报错 —— 只是所有分数都变成乱的。
@@ -93,9 +93,19 @@ FORMAT_VERSION = 7
 # 里就是 h @ E.t()），导出时把同一份 E 写两遍 —— 两边内容一样，前向结果和绑定
 # 版逐位相同。解绑是给推理端的**在线学习**用的：端上只更新 O 那几行，训练这边
 # 不需要为它多学一份。
-WEIGHT_ORDER = ('E', 'O', 'Wq', 'Wk', 'Wv', 'Wo',
-                'ln1_g', 'ln1_b', 'Wf1', 'Wf2',
-                'ln2_g', 'ln2_b', 'lnf_g', 'lnf_b')
+#
+# v8 起支持**多层**：每层的权重按层号后缀展开（Wq0/Wq1/Wq2…），层数从 Java 的
+# ModelConfig.LAYERS 读。最后那一组最终的 LayerNorm（lnf）只有一份，放在所有层
+# 之后 —— 它是对最后一层输出做归一化，不属于任何单独一层。
+def weight_order(layers):
+    order = ['E', 'O']
+    for l in range(layers):
+        order += ['Wq%d' % l, 'Wk%d' % l, 'Wv%d' % l, 'Wo%d' % l,
+                  'ln1_g%d' % l, 'ln1_b%d' % l,
+                  'Wf1%d' % l, 'Wf2%d' % l,
+                  'ln2_g%d' % l, 'ln2_b%d' % l]
+    order += ['lnf_g', 'lnf_b']
+    return order
 
 
 # ------------------------------------------------- 从 Java 源码读形状 ----
@@ -401,8 +411,9 @@ def main():
           % (len(tr_start), len(va_start), val_docs))
 
     print('== 4/6 建模型 ==')
-    chars, dim, heads, head_dim, ffn = (cfg['CHARS'], cfg['DIM'], cfg['HEADS'],
-                                        cfg['HEAD_DIM'], cfg['FFN'])
+    chars, dim, heads, head_dim, ffn, layers = (
+        cfg['CHARS'], cfg['DIM'], cfg['HEADS'],
+        cfg['HEAD_DIM'], cfg['FFN'], cfg['LAYERS'])
     rope_base = float(cfg['ROPE_BASE'])
 
     def layernorm(x, gain, bias):
@@ -419,16 +430,22 @@ def main():
         def __init__(self):
             super().__init__()
             self.E = torch.nn.Parameter(torch.empty(chars, dim).normal_(0, 0.02))
-            self.Wq = torch.nn.Parameter(torch.empty(dim, dim).normal_(0, 0.02))
-            self.Wk = torch.nn.Parameter(torch.empty(dim, dim).normal_(0, 0.02))
-            self.Wv = torch.nn.Parameter(torch.empty(dim, dim).normal_(0, 0.02))
-            self.Wo = torch.nn.Parameter(torch.empty(dim, dim).normal_(0, 0.02))
-            self.ln1_g = torch.nn.Parameter(torch.ones(dim))
-            self.ln1_b = torch.nn.Parameter(torch.zeros(dim))
-            self.Wf1 = torch.nn.Parameter(torch.empty(ffn, dim).normal_(0, 0.02))
-            self.Wf2 = torch.nn.Parameter(torch.empty(dim, ffn).normal_(0, 0.02))
-            self.ln2_g = torch.nn.Parameter(torch.ones(dim))
-            self.ln2_b = torch.nn.Parameter(torch.zeros(dim))
+            # 每层一套参数，用带层号的属性名注册 —— state_dict 的 key 就是
+            # Wq0 / Wf2 这种，和 weight_order() 一一对应，导出时不必再翻译一遍。
+            for l in range(layers):
+                def p(name, shape):
+                    setattr(self, '%s%d' % (name, l),
+                            torch.nn.Parameter(torch.empty(*shape).normal_(0, 0.02)))
+                p('Wq', (dim, dim))
+                p('Wk', (dim, dim))
+                p('Wv', (dim, dim))
+                p('Wo', (dim, dim))
+                setattr(self, 'ln1_g%d' % l, torch.nn.Parameter(torch.ones(dim)))
+                setattr(self, 'ln1_b%d' % l, torch.nn.Parameter(torch.zeros(dim)))
+                p('Wf1', (ffn, dim))
+                p('Wf2', (dim, ffn))
+                setattr(self, 'ln2_g%d' % l, torch.nn.Parameter(torch.ones(dim)))
+                setattr(self, 'ln2_b%d' % l, torch.nn.Parameter(torch.zeros(dim)))
             self.lnf_g = torch.nn.Parameter(torch.ones(dim))
             self.lnf_b = torch.nn.Parameter(torch.zeros(dim))
 
@@ -442,25 +459,26 @@ def main():
         def forward(self, idx, mask):
             b, L = idx.shape
             h = self.E[idx]
-            z = layernorm(h, self.ln1_g, self.ln1_b)
-            q = (z @ self.Wq.t()).view(b, L, heads, head_dim).transpose(1, 2)
-            k = (z @ self.Wk.t()).view(b, L, heads, head_dim).transpose(1, 2)
-            v = (z @ self.Wv.t()).view(b, L, heads, head_dim).transpose(1, 2)
             cos = torch.cos(torch.outer(torch.arange(L, device=idx.device).float(),
                                         inv_freq.to(idx.device)))[None, None]
             sin = torch.sin(torch.outer(torch.arange(L, device=idx.device).float(),
                                         inv_freq.to(idx.device)))[None, None]
-            q = self.rope(q, cos, sin)
-            k = self.rope(k, cos, sin)
-            att = (q @ k.transpose(-2, -1)) / (head_dim ** 0.5)
-            # mask 的形状已经是 [B, 1, L, L]，直接广播到 [B, H, L, L]；
-            # 多套一层 [:, None] 会变成五维，和 att 广播出 [B, B, H, L, L]
-            att = att.masked_fill(~mask, float('-inf'))
-            att = torch.softmax(att, dim=-1)
-            a = (att @ v).transpose(1, 2).contiguous().reshape(b, L, dim)
-            h = h + a @ self.Wo.t()
-            z = layernorm(h, self.ln2_g, self.ln2_b)
-            h = h + gelu(z @ self.Wf1.t()) @ self.Wf2.t()
+            for l in range(layers):
+                z = layernorm(h, getattr(self, 'ln1_g%d' % l), getattr(self, 'ln1_b%d' % l))
+                q = (z @ getattr(self, 'Wq%d' % l).t()).view(b, L, heads, head_dim).transpose(1, 2)
+                k = (z @ getattr(self, 'Wk%d' % l).t()).view(b, L, heads, head_dim).transpose(1, 2)
+                v = (z @ getattr(self, 'Wv%d' % l).t()).view(b, L, heads, head_dim).transpose(1, 2)
+                q = self.rope(q, cos, sin)
+                k = self.rope(k, cos, sin)
+                att = (q @ k.transpose(-2, -1)) / (head_dim ** 0.5)
+                # mask 的形状已经是 [B, 1, L, L]，直接广播到 [B, H, L, L]；
+                # 多套一层 [:, None] 会变成五维，和 att 广播出 [B, B, H, L, L]
+                att = att.masked_fill(~mask, float('-inf'))
+                att = torch.softmax(att, dim=-1)
+                a = (att @ v).transpose(1, 2).contiguous().reshape(b, L, dim)
+                h = h + a @ getattr(self, 'Wo%d' % l).t()
+                z = layernorm(h, getattr(self, 'ln2_g%d' % l), getattr(self, 'ln2_b%d' % l))
+                h = h + gelu(z @ getattr(self, 'Wf1%d' % l).t()) @ getattr(self, 'Wf2%d' % l).t()
             h = layernorm(h, self.lnf_g, self.lnf_b)
             return h @ self.E.t()
 
@@ -603,14 +621,14 @@ def main():
 
     print('== 6/6 导出 ==')
     params = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
-    size = write_model(args.out, params, tokens, cfg['MAX_SENTENCES'])
+    size = write_model(args.out, params, tokens, cfg['MAX_SENTENCES'], layers)
     print('  参数量：%d（%.3f M）' % (param_count, param_count / 1e6))
     print('  %s  (%.1f MB)' % (args.out, size / 1048576.0))
     print('  用时 %.0f 秒' % (time.time() - started))
 
 
 # ----------------------------------------------------------- 导出 ----
-def write_model(path, params, tokens, max_sentences):
+def write_model(path, params, tokens, max_sentences, layers):
     """
     格式必须和 Java 的 ModelSerializer 一致（大端 float32），布局见
     MODEL-REFACTOR.md §3.2。
@@ -625,7 +643,7 @@ def write_model(path, params, tokens, max_sentences):
         f.write(struct.pack('>H', FORMAT_VERSION))
         f.write(struct.pack('>i', len(tokens) + 1))
         f.write(struct.pack('>q', tokens_hash(tokens, max_sentences)))
-        for key in WEIGHT_ORDER:
+        for key in weight_order(layers):
             if key == 'O':
                 # 训练时嵌入与输出绑定，导出时把 E 再写一遍当 O
                 f.write(np.asarray(params['E'], dtype='>f4').tobytes())

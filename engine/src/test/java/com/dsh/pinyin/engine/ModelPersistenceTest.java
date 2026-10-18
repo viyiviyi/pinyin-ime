@@ -85,7 +85,7 @@ public class ModelPersistenceTest {
         Vocabulary vocab = Vocabulary.build(dict);
         NeuralRanker model = loadModel(vocab);
 
-        float[] first = model.queryWeights().clone();
+        float[] first = model.queryWeights()[0].clone();
         double firstMagnitude = model.weightMagnitude();
 
         for (int round = 0; round < 50; round++) {
@@ -94,7 +94,7 @@ public class ModelPersistenceTest {
             model = ModelSerializer.load(new ByteArrayInputStream(out.toByteArray()), vocab);
         }
 
-        float worst = maxDiff(first, model.queryWeights());
+        float worst = maxDiff(first, model.queryWeights()[0]);
         double magnitudeDrift = Math.abs(model.weightMagnitude() - firstMagnitude);
 
         Files.write(Paths.get("build/persistence-report.txt"),
@@ -126,15 +126,15 @@ public class ModelPersistenceTest {
         NeuralRanker model = loadModel(vocab);
 
         float[] beforeEmbed = model.tokenEmbed().clone();
-        float[] beforeQ = model.queryWeights().clone();
-        float[] beforeFfn = model.ffnFirstWeights().clone();
+        float[] beforeQ = model.queryWeights()[0].clone();
+        float[] beforeFfn = model.ffnFirstWeights()[0].clone();
         float[] beforeNorm = model.finalNormBias().clone();
 
         // 幅度取小一点：量化存储当年就是在这种"挪一点点"的情形下静默失效的
         model.tokenEmbed()[12345] += 0.001f;
         model.tokenEmbed()[999] -= 0.0005f;
-        model.queryWeights()[77] -= 0.002f;
-        model.ffnFirstWeights()[31] += 0.003f;
+        model.queryWeights()[0][77] -= 0.002f;
+        model.ffnFirstWeights()[0][31] += 0.003f;
         model.finalNormBias()[5] += 0.004f;
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -143,12 +143,12 @@ public class ModelPersistenceTest {
                 vocab);
 
         float embedMoved = maxDiff(beforeEmbed, model.tokenEmbed());
-        float qMoved = maxDiff(beforeQ, model.queryWeights());
-        float ffnMoved = maxDiff(beforeFfn, model.ffnFirstWeights());
+        float qMoved = maxDiff(beforeQ, model.queryWeights()[0]);
+        float ffnMoved = maxDiff(beforeFfn, model.ffnFirstWeights()[0]);
         float normMoved = maxDiff(beforeNorm, model.finalNormBias());
         float embedLoss = maxDiff(model.tokenEmbed(), reloaded.tokenEmbed());
-        float qLoss = maxDiff(model.queryWeights(), reloaded.queryWeights());
-        float ffnLoss = maxDiff(model.ffnFirstWeights(), reloaded.ffnFirstWeights());
+        float qLoss = maxDiff(model.queryWeights()[0], reloaded.queryWeights()[0]);
+        float ffnLoss = maxDiff(model.ffnFirstWeights()[0], reloaded.ffnFirstWeights()[0]);
         float normLoss = maxDiff(model.finalNormBias(), reloaded.finalNormBias());
 
         StringBuilder sb = new StringBuilder();
