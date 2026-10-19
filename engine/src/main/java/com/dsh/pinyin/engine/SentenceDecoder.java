@@ -61,13 +61,22 @@ public final class SentenceDecoder {
         public final boolean complete;
         /** 构成它的每一段都是完整音节（不是首字母、不是半截拼音）。 */
         public final boolean fullPinyin;
+        /**
+         * 模型对这句话的**平均**对数概率（每字一份，越高越像话）。
+         *
+         * 拆掉了字频那一部分，所以它只回答"这句话通不通"，不掺"这些字常不常见"。
+         * 单字候选没有整句可言，这里给 0。
+         */
+        public final float modelAverage;
 
-        Candidate(String text, int consumed, float score, boolean complete, boolean fullPinyin) {
+        Candidate(String text, int consumed, float score, boolean complete, boolean fullPinyin,
+                  float modelAverage) {
             this.text = text;
             this.consumed = consumed;
             this.score = score;
             this.complete = complete;
             this.fullPinyin = fullPinyin;
+            this.modelAverage = modelAverage;
         }
 
         @Override
@@ -334,6 +343,17 @@ public final class SentenceDecoder {
         private String text;
         final float score;
         /**
+         * 路径上**模型分**那一部分的累加值，不含字频。
+         *
+         * 为什么要单拆一份：总分数里字频和模型混在一起，十几万词频 log 出来的
+         * 正分能轻松盖过模型的负分，于是"模型认为这句话不像话"这件事在总分上
+         * 根本看不出来 —— `wysdshzge` 解出的「我也是的时候这个」总分 -20.9，
+         * 看起来很低，可它低是因为字频那份也不高，分不清到底是字不常见还是
+         * 句子不通。拆开之后 `modelSum / 字数` 就是纯的"模型觉得这句话通不通"，
+         * 可以被单独拿来当门槛（见 {@link #MIN_AVG_MODEL_LOGPROB}）。
+         */
+        final float modelSum;
+        /**
          * 这一条路径当前的上文状态。
          *
          * <p>原来这里是一个固定长度的 token 数组。换成带 K/V 的链之后，"往末尾
@@ -351,11 +371,12 @@ public final class SentenceDecoder {
         /** 上面那个词已经加过多少分。 */
         final float activeBonus;
 
-        Path(Path parent, String segment, float score, NeuralRanker.Context context,
-             boolean allFull, int activeStart, float activeBonus) {
+        Path(Path parent, String segment, float score, float modelSum,
+             NeuralRanker.Context context, boolean allFull, int activeStart, float activeBonus) {
             this.parent = parent;
             this.segment = segment;
             this.score = score;
+            this.modelSum = modelSum;
             this.context = context;
             this.allFull = allFull;
             this.activeStart = activeStart;
@@ -371,7 +392,7 @@ public final class SentenceDecoder {
         }
 
         static Path empty() {
-            return new Path(null, "", 0f, null, true, -1, 0f);
+            return new Path(null, "", 0f, 0f, null, true, -1, 0f);
         }
 
         /** 带上"这次输入之前说过的话"作为起手上下文。 */
@@ -379,18 +400,18 @@ public final class SentenceDecoder {
             Path path = empty();
             if (seed != null) {
                 for (int token : seed) {
-                    path = path.append(ranker, "", token, 0f, true, -1, 0f);
+                    path = path.append(ranker, "", token, 0f, 0f, true, -1, 0f);
                 }
             }
             return path;
         }
 
-        Path append(NeuralRanker ranker, String ch, int tokenId, float add, boolean full,
-                    int wordStart, float wordBonus) {
+        Path append(NeuralRanker ranker, String ch, int tokenId, float add, float modelPart,
+                    boolean full, int wordStart, float wordBonus) {
             int start = wordStart >= 0 ? wordStart : activeStart;
             float bonus = wordStart >= 0 ? wordBonus : activeBonus;
-            return new Path(this, ch, score + add, ranker.extend(context, tokenId),
-                    allFull && full, start, bonus);
+            return new Path(this, ch, score + add, modelSum + modelPart,
+                    ranker.extend(context, tokenId), allFull && full, start, bonus);
         }
 
         /**
@@ -398,12 +419,13 @@ public final class SentenceDecoder {
          *
          * 一个词是多个 token，得逐个推进窗口；这是"词作为搜索单元"落地的地方。
          */
-        Path append(NeuralRanker ranker, String text, int[] tokens, float add, boolean full) {
+        Path append(NeuralRanker ranker, String text, int[] tokens, float add, float modelPart,
+                    boolean full) {
             NeuralRanker.Context next = context;
             for (int token : tokens) {
                 next = ranker.extend(next, token);
             }
-            return new Path(this, text, score + add, next, allFull && full,
+            return new Path(this, text, score + add, modelSum + modelPart, next, allFull && full,
                     activeStart, activeBonus);
         }
     }
@@ -484,8 +506,9 @@ public final class SentenceDecoder {
                 }
                 Path base = path;
                 for (Unit unit : units) {
-                    float add = modelWeight * unit.meanLogProb(logProb) + unit.baseScore;
-                    Path next = base.append(ranker, unit.text, unit.tokens, add, unit.full);
+                    float modelPart = modelWeight * unit.meanLogProb(logProb);
+                    float add = modelPart + unit.baseScore;
+                    Path next = base.append(ranker, unit.text, unit.tokens, add, modelPart, unit.full);
                     beams.get(pos + unit.chars).add(next);
                     if (!unit.word) {
                         recordChar(charPool.get(pos + unit.chars), unit, next.score);
@@ -783,7 +806,9 @@ public final class SentenceDecoder {
             // 它随路径长度膨胀 —— 一旦有一项会随长度增长，"能拼出更多词"的
             // 垃圾路径就会盖过正确答案，这个坑在成词加成上已经踩过一次。
             float score = path.score + W_COVER * coverageOf(path.text());
-            put(merged, new Candidate(path.text(), n, score, true, path.allFull));
+            int length = path.text().length();
+            float modelAverage = length == 0 ? 0f : path.modelSum / length;
+            put(merged, new Candidate(path.text(), n, score, true, path.allFull, modelAverage));
         }
 
         // 每个位置上的单字。前面的位置多留一些 —— 用户是"从前往后"逐字选的，
@@ -801,7 +826,7 @@ public final class SentenceDecoder {
                 float[] meta = item.getValue();
                 int consumed = meta.length > 3 ? (int) meta[3] : pos;
                 put(merged, new Candidate(item.getKey(), consumed, meta[0], false,
-                        meta[2] > 0.5f));
+                        meta[2] > 0.5f, 0f));
             }
         }
 

@@ -96,11 +96,13 @@ public final class ImeEngine {
          * 只有用户真教过之后，才允许他的习惯覆盖默认。
          */
         public final boolean learnt;
+        /** 模型对这句话的平均对数概率（每字一份，越高越像话）；非解码候选为 0。 */
+        public final float modelAverage;
 
         Candidate(String word, String pinyin, float score,
                   boolean fromCorrection, boolean appPreferred, boolean complete,
                   boolean fuzzy, int consumed, boolean composed, boolean decoded,
-                  boolean learnt) {
+                  boolean learnt, float modelAverage) {
             this.word = word;
             this.pinyin = pinyin;
             this.score = score;
@@ -112,6 +114,7 @@ public final class ImeEngine {
             this.composed = composed;
             this.decoded = decoded;
             this.learnt = learnt;
+            this.modelAverage = modelAverage;
         }
 
         @Override
@@ -795,7 +798,7 @@ public final class ImeEngine {
             scored.add(new Candidate(match.word, match.pinyin, total,
                     corrBoost > 0f, appBoost > 0.5f, match.complete, match.fuzzy,
                     match.consumed, match.composed, match.decoded,
-                    learntCandidate));
+                    learntCandidate, match.modelAverage));
         }
 
         tick(5);
@@ -1429,6 +1432,14 @@ public final class ImeEngine {
          * 不欠模型什么，所以打分时把模型项跳过。
          */
         boolean english;
+        /**
+         * 模型对这条候选的**平均**对数概率（每字一份；非解码候选为 0）。
+         *
+         * 这是"这句话通不通"的纯模型判断，字频那部分被拆掉了。用户报的正是
+         * "字母多、有错音节、或全首字母时出现莫名其妙的组合" —— 那些组合的
+         * 这个值明显偏低（-2 以下），而正常句子在 0 附近或更高。
+         */
+        float modelAverage;
 
         Match(String word, String pinyin, int freq, float quality,
               boolean complete, boolean fuzzy, int consumed) {
@@ -1767,11 +1778,27 @@ public final class ImeEngine {
             return;
         }
         int added = 0;
+        // 输入**切不成完整音节**（全首字母、或者打了错音节）时，解码器给出的整句
+        // 只能靠猜：每个字母有几十个声母字可选，组合爆炸，模型也没见过这种残缺
+        // 上文。实测两条的分不开 —— `nimenzaiganma` 的正确解「你们在干吗」模型
+        // 平均 -1.97，而 `nhxddx` 的垃圾「宁海县的新」是 -1.86，垃圾反而更高。
+        //
+        // 所以这类输入**不按模型分筛，按总分筛**：解出来的整句如果连自己算出来的
+        // 总分都是负的，说明既没词库支撑、模型也不看好，那就别摆出来恶心人 ——
+        // 这种输入正确的用法本来就是逐字选（单字候选全是正分，排在后面等着）。
+        boolean splittable = PinyinSyllables.canSplitIntoFullSyllables(input);
         for (SentenceDecoder.Candidate item : decoder.decode(input, seed, DECODE_LIMIT)) {
             // 只收**完整解**。部分解（吃到一半的）对候选没有价值 —— 那个位置上的
             // 单字，词级路径已经用"只吃一个字母"的方式给出来了，而且给出的
             // consumed 才是对的。放进来只会把单字的 consumed 带偏。
             if (!item.complete || item.text.isEmpty()) {
+                continue;
+            }
+            // **含英文字母的解码豁免**：中英混排（`woyongpythonxiechengxu`）本来
+            // 就切不成完整音节，它的整句分也常常是负的，可它是唯一能打出这句话的
+            // 路 —— 拼音那一路压根认不出 python。凡是解出来的文本里带 ASCII 字母的，
+            // 说明它靠"句中认英文词"才成立，那是功能不是噪声。
+            if (!splittable && item.score < 0f && !hasAsciiLetter(item.text)) {
                 continue;
             }
             Match existing = pool.get(item.text);
@@ -1803,9 +1830,21 @@ public final class ImeEngine {
                     true, false, item.consumed, item.score);
             match.composed = true;
             match.decoded = true;
+            match.modelAverage = item.modelAverage;
             pool.put(item.text, match);
             added++;
         }
+    }
+
+    /** 这段文本里有没有 ASCII 字母（中英混排的解码候选靠它认出来）。 */
+    private static boolean hasAsciiLetter(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 一个字符串里各字在词库中的 log(1+词频) 的平均值。 */
