@@ -567,6 +567,45 @@ public final class NeuralRanker {
     }
 
     /**
+     * 同一个上文上**把整个字表都打一遍分**，结果按下标写进 out。
+     *
+     * <p>和逐个调 {@link #score} 的区别只在循环的摆法：隐藏层算一次，之后就是一
+     * 行一行的点积。逐个调的时候每次都要走一遍方法调用和外层循环，实测慢一个
+     * 量级；这里七千个字的点积只是一百四十万次乘加，几毫秒的事。
+     *
+     * <p>联想要用它：联想得先知道"下一个字最可能是哪几个字"，才谈得上从词库里
+     * 挑出以它们开头的词。
+     */
+    public void scoresAll(Context ctx, float[] out) {
+        if (ctx == null) {
+            java.util.Arrays.fill(out, 0f);
+            return;
+        }
+        ensureOutput(ctx);
+        float[] h = ctx.hidden;
+        int dim = ModelConfig.DIM;
+        int limit = Math.min(tokenCount, out.length);
+        for (int t = 0; t < limit; t++) {
+            int base = t * dim;
+            float s0 = 0f;
+            float s1 = 0f;
+            float s2 = 0f;
+            float s3 = 0f;
+            int i = 0;
+            for (; i + 4 <= dim; i += 4) {
+                s0 += output[base + i] * h[i];
+                s1 += output[base + i + 1] * h[i + 1];
+                s2 += output[base + i + 2] * h[i + 2];
+                s3 += output[base + i + 3] * h[i + 3];
+            }
+            for (; i < dim; i++) {
+                s0 += output[base + i] * h[i];
+            }
+            out[t] = (s0 + s1) + (s2 + s3);
+        }
+    }
+
+    /**
      * 在线学习一步：把 {@code token} 在输出矩阵里的那一行往"更像"的方向推一点，
      * 同时把它旁边那几个抢位置的往下压。
      *

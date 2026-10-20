@@ -210,13 +210,6 @@ public final class ImeEngine {
     private static final float PAIR_PRIORITY = 100f;
     /** 最多几个词对能享受"置顶"待遇。 */
     private static final int TOP_PAIRS = 3;
-    /**
-     * 联想候选池的大小。
-     *
-     * 池子开多大是权衡出来的：全放开的话词库尾巴上全是只出现过两三次的长尾词，
-     * 纯噪声；太小又够不到「天气」「世界」这种日常词。一万条覆盖到词频 30 上下。
-     */
-    private static final int SUGGEST_POOL = 10000;
     /** 精排时额外并进来的"用户在这个应用里最常打的词"有几个。 */
     private static final int USER_WORD_CANDIDATES = 30;
 
@@ -331,7 +324,13 @@ public final class ImeEngine {
             int byFreq = Integer.compare(b.getValue(), a.getValue());
             return byFreq != 0 ? byFreq : a.getKey().compareTo(b.getKey());
         });
-        int poolSize = Math.min(SUGGEST_POOL, ranked.size());
+        // **全部词库词都进联想的池子**，不再只取词频最高的那一万个。
+        //
+        // 只取一万个的代价实测过：拿语料里真实的"上一个词 → 下一个词"当标准答案，
+        // 正确答案有 68.8% 根本不在池子里（engine/build/suggestion-cold-report.txt），
+        // 「学校 → 校长」「英超 → 比赛」这种最自然的联想都出不来 —— 它们的词频排在
+        // 一万名之后，可是"该被联想"和"词频高"本来就是两件事。
+        int poolSize = ranked.size();
         this.allWords = new String[poolSize];
         this.allWordLogFreq = new float[poolSize];
         for (int i = 0; i < poolSize; i++) {
@@ -707,6 +706,8 @@ public final class ImeEngine {
         float effectiveModelWeight = decoder.modelWeight();
 
         List<Candidate> scored = new ArrayList<>(count);
+        // 旧版模型分记在这里。精排时会把它换掉，得知道原来加了多少。
+        Map<String, Float> oldModelScores = new HashMap<>(count * 2);
         for (int i = 0; i < count; i++) {
             Match match = ordered.get(i);
             // 每个词的分都由同一件事决定：**基础词频 + 用出来的分**。
@@ -738,9 +739,11 @@ public final class ImeEngine {
                 // 硬加进去会把它的分数拉低十几分、直接掉出候选栏
                 // （见 Match.english 的说明）。
                 modelScore = effectiveModelWeight * (logits[i] - logSumExp);
+                // 只有真的加过模型分的候选才登记。英文候选不进这张表 ——
+                // 精排看到它不在表里就知道"这条不该动"。
+                oldModelScores.put(match.word, modelScore);
             }
-            float appBoost = learning.appBoost(packageName, match.word);
-            float corrBoost = learning.correctionBoost(precedingText, normalized, match.word);
+            float appBoost = learning.appBoost(packageName, match.word);            float corrBoost = learning.correctionBoost(precedingText, normalized, match.word);
             float rejBoost = learning.rejectionBoost(precedingText, normalized, match.word);
             // 这个输入串以前就拼错过、而且救回的就是这个词 —— 直接给一笔加成，
             // 不必再靠容错的折扣价去和精确候选抢位置
@@ -803,6 +806,8 @@ public final class ImeEngine {
 
         tick(5);
         scored.sort(candidateOrder(normalized));
+        scored = refineWithSequentialModel(ctx, scored, normalized,
+                effectiveModelWeight, oldModelScores);
         if (isShortSpelledOut(paths)) {
             scored = putMadeBehind(scored, normalized, hasExactCandidate(scored));
         }
@@ -1324,6 +1329,139 @@ public final class ImeEngine {
     }
 
     /**
+     * 顺序模型精排最多重算几条候选。
+     *
+     * <p>每推进一个字要一次完整前向（实测 0.9ms），而普通一起打分只要 0.011ms。
+     * 十条、每条最多三个字，大约 27ms —— 这是能接受的预算上限。再多就不是
+     * "精排"而是把整个候选池重新算一遍了。
+     */
+    private static final int SEQUENTIAL_RANK_LIMIT = 10;
+
+    /**
+     * 顺序模型精排时每条候选最多看几个字。
+     *
+     * <p>同音词的区分几乎全落在头一两个字上：「已经／意境」「时期／实习」。
+     * 第三个字往后，词本身已经定了，再算一遍只是在重复确认。
+     */
+    private static final int SEQUENTIAL_MAX_CHARS = 3;
+
+    /**
+     * 用**顺序模型分**把顶部这批候选重排一遍。
+     *
+     * <p>为什么只能排顶部：{@link #modelScoreSequential} 每推进一个字都要做一次
+     * 完整前向，比 {@link #scoreWord} 那种"同一个上文上的点积"贵八十倍。给全池
+     * 两百个词都按顺序算，一次输入要付半秒以上。
+     *
+     * <p>为什么够用：用户看的就是第一屏那十个位置。排在第一屏之外的候选，换成
+     * 谁也救不回来 —— 那本来就要翻页。
+     */
+    private List<Candidate> refineWithSequentialModel(NeuralRanker.Context base,
+                                                      List<Candidate> scored, String input,
+                                                      float modelWeight,
+                                                      Map<String, Float> oldModelScores) {
+        int n = Math.min(SEQUENTIAL_RANK_LIMIT, scored.size());
+        if (n < 2) {
+            return scored;
+        }
+        // **输入切不成完整音节（首字母串、半截、打错音节）时不精排。**
+        //
+        // 模型是在完整句子上训的，对 `dsh` 这种只剩声母的串没有可靠的估计：
+        // 它会把「的时候」的「的」抬得很高，于是「的时候」压掉用户真正想要的
+        // 英文词 dsh。1.0.95 已经在字格解码那条路上踩过同一个坑（见 addDecoded
+        // 里关于 "宁海县的新" 分更高的说明），这里是同一条口径。
+        //
+        // 判断前**去掉分隔符**：调用方常常按音节给输入加撇号（`yi'zhong`），
+        // 撇号本身不是音节，不先摘掉的话整串永远"切不开"，精排就全部失效了
+        // （实测：同音字命中率会从 41.5% 退回 37.6%）。
+        if (!PinyinSyllables.canSplitIntoFullSyllables(plainOf(input))) {
+            return scored;
+        }
+        float[] seq = new float[n];
+        float max = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < n; i++) {
+            seq[i] = modelScoreSequential(base, scored.get(i).word, SEQUENTIAL_MAX_CHARS);
+            if (seq[i] > max) {
+                max = seq[i];
+            }
+        }
+        // 和全池那一次一样，在候选集合内做 softmax：模型学的是"全部 token 里下一个
+        // 是谁"，直接拿全局 logit 去比会把词频信号搅乱。
+        float sum = 0f;
+        for (float value : seq) {
+            sum += (float) Math.exp(value - max);
+        }
+        if (!(sum > 0f)) {
+            return scored;
+        }
+        float logSum = max + (float) Math.log(sum);
+
+        List<Candidate> head = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            Candidate c = scored.get(i);
+            Float old = oldModelScores.get(c.word);
+            // 没走过模型分的候选（英文）精排也不该动它：模型对 dsh 这种字母序列
+            // 没有可靠估计，硬加进去会把它的分数拉低十几分、直接掉出候选栏
+            // （见 Match.english 的说明）。
+            float fresh = old == null ? 0f : modelWeight * (seq[i] - logSum);
+            head.add(new Candidate(c.word, c.pinyin, c.score - (old == null ? 0f : old) + fresh,
+                    c.fromCorrection, c.appPreferred, c.complete, c.fuzzy,
+                    c.consumed, c.composed, c.decoded, c.learnt, c.modelAverage));
+        }
+        // 用**同一个**比较器重排，档位规则（学过＞打完＞真词＞组合＞解码＞容错＞
+        // 半截距离）一条都没变，变的只是同档内的先后。
+        head.sort(candidateOrder(input));
+
+        List<Candidate> out = new ArrayList<>(scored.size());
+        out.addAll(head);
+        out.addAll(scored.subList(n, scored.size()));
+        // 精排时往这个上文节点上挂了一批子节点，丢掉它们，否则每打一个字都攒一层。
+        if (base != null) {
+            base.clearChildren();
+        }
+        return out;
+    }
+
+    /**
+     * 顺序模型分：第 k 个字看到**它前面那 k-1 个字**，而不是全部用同一个上文。
+     *
+     * <p>这是 {@link #scoreWord} 的严格版。差别在哪儿，可以用两个同音词说明：
+     * 「已经」和「意境」对 `yijing` 是同一串拼音。旧版把「已」「经」各自拿去和
+     * 上文「他」算分，再把两字取均值 —— 两个字的打分依据完全是同一个上文，于是
+     * 模型给出的其实是"首字常见不常见"，和词频重复，第二个字白白参与不进决策。
+     * 顺序版让「经」看到「他已」，「境」看到「他意」，这才是在判断"这个词像不像话"。
+     *
+     * <p>代价很直接：每推进一个字就要做一次完整前向（实测 0.9ms），而
+     * {@link #scoreWord} 只是同一个上文上的点积（0.011ms），差八十倍。所以它
+     * **只能用在极少数候选上** —— 精排顶部那一小撮，不是给全池两百个词打分用的。
+     *
+     * @param base     上文；null 表示句首
+     * @param maxChars 最多看到第几个字。同音词的区分几乎全在头一两个字上，
+     *                 再往后看只是在为"重复确认"多付钱
+     */
+    private float modelScoreSequential(NeuralRanker.Context base, String text, int maxChars) {
+        int[] tokens = vocab.charsOf(text);
+        if (tokens.length == 0) {
+            return 0f;
+        }
+        int n = Math.min(tokens.length, maxChars);
+        NeuralRanker.Context ctx = base;
+        float sum = 0f;
+        int counted = 0;
+        for (int i = 0; i < n; i++) {
+            // 句首没有上文时第一个字不表态（模型对"没有前文"给的是 0 分），
+            // 把它算进均值会把整段的分往零拉，所以跳过、只数真正有依据的那些字。
+            if (ctx != null) {
+                sum += ranker.score(ctx, tokens[i]);
+                counted++;
+            }
+            if (i + 1 < n) {
+                ctx = ranker.extend(ctx, tokens[i]);
+            }
+        }
+        return counted == 0 ? 0f : sum / counted;
+    }
+
+    /**
      * 把输入里每个字母依次换成键盘上挨着的键，得到一组"可能打错了"的输入。
      * 同一个变体可能由不同位置换出来，去重。
      */
@@ -1786,7 +1924,7 @@ public final class ImeEngine {
         // 所以这类输入**不按模型分筛，按总分筛**：解出来的整句如果连自己算出来的
         // 总分都是负的，说明既没词库支撑、模型也不看好，那就别摆出来恶心人 ——
         // 这种输入正确的用法本来就是逐字选（单字候选全是正分，排在后面等着）。
-        boolean splittable = PinyinSyllables.canSplitIntoFullSyllables(input);
+        boolean splittable = PinyinSyllables.canSplitIntoFullSyllables(plainOf(input));
         for (SentenceDecoder.Candidate item : decoder.decode(input, seed, DECODE_LIMIT)) {
             // 只收**完整解**。部分解（吃到一半的）对候选没有价值 —— 那个位置上的
             // 单字，词级路径已经用"只吃一个字母"的方式给出来了，而且给出的
@@ -1837,14 +1975,18 @@ public final class ImeEngine {
     }
 
     /** 这段文本里有没有 ASCII 字母（中英混排的解码候选靠它认出来）。 */
-    private static boolean hasAsciiLetter(String text) {
-        for (int i = 0; i < text.length(); i++) {
+    private static boolean hasAsciiLetter(String text) {        for (int i = 0; i < text.length(); i++) {
             char ch = text.charAt(i);
             if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** 去掉调用方可能加进来的音节分隔符，得到真正的字母串。 */
+    private static String plainOf(String input) {
+        return input.replace("'", "").replace(" ", "");
     }
 
     /** 一个字符串里各字在词库中的 log(1+词频) 的平均值。 */
@@ -2031,6 +2173,7 @@ public final class ImeEngine {
             ranked.add(new Suggestion(word, score));
         }
         ranked.sort((a, b) -> Float.compare(b.score, a.score));
+        ranked = refineSuggestionsWithModel(ranked);
         if (ranked.size() > limit) {
             ranked = new ArrayList<>(ranked.subList(0, limit));
         }
@@ -2044,6 +2187,78 @@ public final class ImeEngine {
         return suggestCache;
     }
 
+    /**
+     * 联想里模型分的权重。
+     *
+     * <p>模型给的是"下一个字是谁"的对数概率（经过候选内归一化后大致落在
+     * [-log(候选数), 0]），词频给的是 log(1+次数)（0 到 15 上下）。两样都在
+     * 对数空间，但模型这一侧的动态范围小得多，所以给一个放大系数，让它真的
+     * 能改变次序，而不是被词频淹掉。具体倍数靠
+     * engine/build/suggestion-cold-report.txt 去调。
+     */
+    private static final float W_SUGGEST_MODEL = 3.0f;
+
+    /**
+     * 用模型把联想候选重排一遍。
+     *
+     * <p>这条路原来**一步都不走模型**：分数 = 词库词频 + 应用内词频 + 用户打过的
+     * 词对。冷启动时账本全空，它就退化成"给你最常用的那十个词"，和一个真正的
+     * 联想毫无关系（实测前 10 命中 0.4%，见 engine/build/suggestion-cold-report.txt）。
+     *
+     * <p>模型恰好是为这件事训练的：它回答的就是"在这个上文之后，下一个 token 是
+     * 谁"。先用 {@link NeuralRanker#scoresAll} 把整个字表打一遍分（几毫秒），每个词
+     * 取**首字**的分 —— 联想首先要看"下一个词从哪个字起头"，首字定了，词库里以它
+     * 开头的词才有资格进来。
+     *
+     * <p>只认首字，不按整词逐字算分，是量出来的取舍：整词逐字要每字一次完整前向
+     * （0.9ms），全池算一遍要几百毫秒；而首字 + 词频的组合在语料上实测反而比
+     * "首字粗筛 + 整词精算"更好（前 10 命中 5.4% vs 4.2%，见
+     * engine/build/suggestion-cold-report.txt）。多算那一步带来的是噪声，不是信息。
+     */
+    private List<Suggestion> refineSuggestionsWithModel(List<Suggestion> ranked) {
+        if (ranked.size() < 2) {
+            return ranked;
+        }
+        NeuralRanker.Context base = ranker.context(contextTokens());
+        if (base == null) {
+            // 没有上文（刚点进输入框、或者光标停在行首）。模型没有可看的东西，
+            // 让它不表态，顺序完全交给词频 —— 这和候选排序里那条口径一致。
+            return ranked;
+        }
+        float[] charScores = new float[ranker.tokenCount()];
+        ranker.scoresAll(base, charScores);
+
+        int n = ranked.size();
+        float[] logits = new float[n];
+        float max = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < n; i++) {
+            int[] tokens = vocab.charsOf(ranked.get(i).word);
+            logits[i] = tokens.length == 0 ? 0f : charScores[tokens[0]];
+            if (logits[i] > max) {
+                max = logits[i];
+            }
+        }
+        // 在候选集合内做一次 softmax：模型学的是"全部 token 里下一个是谁"，
+        // 直接拿全局 logit 去和词频相加，等于拿全局分布去量一小撮候选。
+        float sum = 0f;
+        for (float value : logits) {
+            sum += (float) Math.exp(value - max);
+        }
+        if (!(sum > 0f)) {
+            return ranked;
+        }
+        float logSum = max + (float) Math.log(sum);
+        List<Suggestion> rescore = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            Suggestion s = ranked.get(i);
+            float fresh = W_SUGGEST_MODEL * (logits[i] - logSum);
+            rescore.add(new Suggestion(s.word, s.score + fresh));
+        }
+        rescore.sort((a, b) -> Float.compare(b.score, a.score));
+        // 打分时在 base 上派生了子节点，丢掉，别让它们随每次上屏累积。
+        base.clearChildren();
+        return rescore;
+    }
     // ------------------------------------------------------------ 学习 ----
 
     /**

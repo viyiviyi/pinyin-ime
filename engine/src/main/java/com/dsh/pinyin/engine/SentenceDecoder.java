@@ -789,7 +789,10 @@ public final class SentenceDecoder {
         // 判据落在"整串切不切得开"上，而不是"有多少半截段"：`zgs` 切不出完整音节，
         // 它本来就是首字母输入，「这个是」必须留着；`baaodan` 切得开（ba+ao+dan），
         // 说明用户打的是全拼，那就不该再拿逐字母的解释去凑整句。
-        boolean requireFullSyllables = PinyinSyllables.canSplitIntoFullSyllables(input);
+        // 判断前去掉分隔符：调用方常按音节加撇号（`yi'zhong`），撇号不是音节，
+        // 不摘掉的话整串永远"切不开"，这条过滤就整个失效了。
+        boolean requireFullSyllables = PinyinSyllables.canSplitIntoFullSyllables(
+                input.replace("'", "").replace(" ", ""));
         for (Path path : beams.get(n)) {
             if (path.text().isEmpty()) {
                 continue;
