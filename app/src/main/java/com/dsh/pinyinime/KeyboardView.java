@@ -51,6 +51,16 @@ public class KeyboardView extends View {
 
         /** 上滑出来的字符（数字、符号）。 */
         void onSwipe(String text);
+
+        /** 长按空格进入了语音输入：开始录音。 */
+        void onVoiceStart();
+
+        /**
+         * 这次语音结束。
+         *
+         * @param cancelled 手指上滑出去了，这次不要上屏
+         */
+        void onVoiceEnd(boolean cancelled);
     }
 
     /** 特殊键的动作码，用负数避开普通字符。 */
@@ -629,6 +639,12 @@ public class KeyboardView extends View {
         boolean settled;
         /** 这根手指的长按连发任务。 */
         Runnable repeatTask;
+        /** 这根手指按的是空格、而且已经长按进了语音输入。 */
+        boolean voiceActive;
+        /** 语音状态下手指上滑超过了阈值 —— 这时候松手是取消，不上屏。 */
+        boolean voiceCancelled;
+        /** 这根手指的长按语音计时器。 */
+        Runnable voiceTask;
 
         Finger(int pointerId) {
             this.pointerId = pointerId;
@@ -639,6 +655,13 @@ public class KeyboardView extends View {
     private static final long REPEAT_START_DELAY_MS = 400L;
     /** 连续触发的间隔。 */
     private static final long REPEAT_INTERVAL_MS = 55L;
+    /**
+     * 空格按住多久之后进语音输入。
+     *
+     * 380ms 比退格的连发延迟（400ms）略短：退格连发一触发就会删字，等久一点更稳；
+     * 语音只是开始录音，早一点没有副作用，跟手更重要。
+     */
+    private static final long VOICE_HOLD_DELAY_MS = 380L;
 
     private final Handler repeatHandler = new Handler(Looper.getMainLooper());
 
@@ -1645,6 +1668,9 @@ public class KeyboardView extends View {
         if (repeats(finger.downKey)) {
             startRepeat(finger);
         }
+        if (finger.downKey != null && finger.downKey.code == CODE_SPACE) {
+            startVoiceHold(finger);
+        }
         invalidate();
         // 一律消费掉这次按下。返回 false 的话后面的 MOVE/UP 就不会再送到
         // 这个 View 上，这一次点击就彻底丢了 —— 宁可接住什么都不做，
@@ -1674,6 +1700,15 @@ public class KeyboardView extends View {
      */
     private void trackFinger(Finger finger, float x, float y) {
         Key down = finger.downKey;
+        if (finger.voiceActive) {
+            // 语音状态下只有一件事要判：手指是不是往上滑出去了。
+            //
+            // 用 downY 和当前位置的差，而不是"现在在哪一行"：语音时手指可能已经
+            // 滑到键盘外面，位置并不落在任何一个键上。往回滑到阈值以内就恢复，
+            // 所以这个判据是实时的，松手那一刻的值才算数。
+            finger.voiceCancelled = finger.downY - y > swipeThreshold;
+            return;
+        }
         if (finger.swipeDir == SWIPE_NONE && down != null
                 && x >= down.bounds.left - keyGap
                 && x <= down.bounds.right + keyGap) {
@@ -1692,9 +1727,10 @@ public class KeyboardView extends View {
             if (current != finger.pressedKey) {
                 finger.pressedKey = current;
             }
-            // 手指挪到别的键上了，就别再接着连删了
+            // 手指挪到别的键上了，就别再接着连删了，也别再算长按语音
             if (current != finger.downKey) {
                 stopRepeat(finger);
+                stopVoiceHold(finger);
             }
         }
     }
@@ -1721,7 +1757,15 @@ public class KeyboardView extends View {
         }
         finger.settled = true;
         stopRepeat(finger);
+        stopVoiceHold(finger);
         fingers.remove(finger);
+        if (finger.voiceActive) {
+            // 语音已经开过了，松手就是"说完了"或者"不要了"，不能再补一个空格
+            if (listener != null) {
+                listener.onVoiceEnd(finger.voiceCancelled);
+            }
+            return;
+        }
         Key down = finger.downKey;
         if (down == null) {
             return;
@@ -1775,6 +1819,12 @@ public class KeyboardView extends View {
         for (Finger finger : fingers) {
             finger.settled = true;
             stopRepeat(finger);
+            stopVoiceHold(finger);
+            if (finger.voiceActive && listener != null) {
+                // 正在录的时候界面被收走（切应用、键盘被隐藏），按取消处理，
+                // 不然录音线程会一直开着
+                listener.onVoiceEnd(true);
+            }
         }
         fingers.clear();
         invalidate();
@@ -1995,6 +2045,37 @@ public class KeyboardView extends View {
         if (finger.repeatTask != null) {
             repeatHandler.removeCallbacks(finger.repeatTask);
             finger.repeatTask = null;
+        }
+    }
+
+    /**
+     * 空格按住的时间够了：进语音输入。
+     *
+     * <p>计时器挂在**这根手指**身上，和连发一个道理：多指一起按的时候，谁的长按
+     * 归谁，谁抬起来就停谁的。
+     *
+     * <p>到点之前手指挪出空格键，{@link #trackFinger} 会把这个计时器停掉 ——
+     * 用户是在连打别的键，不是在长按空格。
+     */
+    private void startVoiceHold(final Finger finger) {
+        stopVoiceHold(finger);
+        finger.voiceTask = new Runnable() {
+            @Override
+            public void run() {
+                if (finger.settled || !fingers.contains(finger) || listener == null) {
+                    return;
+                }
+                finger.voiceActive = true;
+                listener.onVoiceStart();
+            }
+        };
+        repeatHandler.postDelayed(finger.voiceTask, VOICE_HOLD_DELAY_MS);
+    }
+
+    private void stopVoiceHold(Finger finger) {
+        if (finger.voiceTask != null) {
+            repeatHandler.removeCallbacks(finger.voiceTask);
+            finger.voiceTask = null;
         }
     }
 

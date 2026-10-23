@@ -960,6 +960,114 @@ public class PinyinImeAndroidTest {
                 0, service.candidateScrollXForTest());
     }
 
+    // ------------------------------------------------------ 语音输入 ----
+
+    @Test
+    public void 长按空格进语音_松手上屏() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float x = view.centerXForTest("空格");
+        float y = view.centerYForTest("空格");
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200));
+        assertTrue("还没到长按阈值，不该开始录音：" + events, events.isEmpty());
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300));
+        assertEquals("长按满 380ms 该开始录音：" + events, 1, events.size());
+        assertEquals("voice-start", events.get(0));
+
+        // 手指不动，直接抬起
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 800, MotionEvent.ACTION_UP, x, y, 0));
+        assertEquals("松手该结束语音，而且不能补一个空格：" + events, 2, events.size());
+        assertEquals("voice-end:false", events.get(1));
+    }
+
+    @Test
+    public void 语音时上滑出去再松手是取消() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float x = view.centerXForTest("空格");
+        float y = view.centerYForTest("空格");
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500));
+        assertEquals("voice-start", events.get(0));
+
+        // 往上滑出去，再松手
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 600, MotionEvent.ACTION_MOVE, x, y - 120, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 700, MotionEvent.ACTION_UP, x, y - 120, 0));
+
+        assertEquals("语音只结束一次：" + events, 2, events.size());
+        assertEquals("上滑出去再松手是取消", "voice-end:true", events.get(1));
+    }
+
+    @Test
+    public void 语音上滑出去之后滑回来就不取消() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float x = view.centerXForTest("空格");
+        float y = view.centerYForTest("空格");
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500));
+
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 600, MotionEvent.ACTION_MOVE, x, y - 120, 0));
+        // 反悔了，滑回空格上
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 700, MotionEvent.ACTION_MOVE, x, y, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 800, MotionEvent.ACTION_UP, x, y, 0));
+
+        assertEquals("滑回来就该照常上屏：" + events, 2, events.size());
+        assertEquals("voice-end:false", events.get(1));
+    }
+
+    @Test
+    public void 短按空格还是出空格() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float x = view.centerXForTest("空格");
+        float y = view.centerYForTest("空格");
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 150, MotionEvent.ACTION_UP, x, y, 0));
+
+        assertEquals("短按空格还是空格：" + events, 1, events.size());
+        assertEquals("space", events.get(0));
+
+        // 松手之后语音计时器不能再响，否则每次点空格都会莫名其妙开始录音
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2));
+        assertEquals("松手之后不该再开始录音：" + events, 1, events.size());
+    }
+
+    @Test
+    public void 长按空格时先把手指挪走就不会开始录音() {
+        KeyboardView view = newKeyboard();
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float x = view.centerXForTest("空格");
+        float y = view.centerYForTest("空格");
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        // 没到 380ms 就滑到别的键上：用户是在连打，不是在长按
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 100, MotionEvent.ACTION_MOVE, x + 120, y, 0));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600));
+
+        for (String event : events) {
+            assertFalse("挪走之后不该还进语音：" + events, event.startsWith("voice-"));
+        }
+    }
+
     @Test
     public void 长按退格会连续删除() {
         KeyboardView view = new KeyboardView(app());
@@ -4925,6 +5033,16 @@ public class PinyinImeAndroidTest {
         @Override
         public void onSwipe(String text) {
             events.add("swipe:" + text);
+        }
+
+        @Override
+        public void onVoiceStart() {
+            events.add("voice-start");
+        }
+
+        @Override
+        public void onVoiceEnd(boolean cancelled) {
+            events.add("voice-end:" + cancelled);
         }
     }
 

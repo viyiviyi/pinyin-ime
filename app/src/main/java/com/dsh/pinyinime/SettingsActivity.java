@@ -42,6 +42,7 @@ public class SettingsActivity extends Activity {
     private TextView statsView;
     private TextView appsView;
     private TextView crashCountView;
+    private TextView voiceStatusView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -121,8 +122,20 @@ public class SettingsActivity extends Activity {
         root.addView(reset, resetParams);
         root.addView(hint("清空后模型回到内置的出厂状态，内置词库不受影响。"));
 
-        root.addView(section("崩溃日志"));
-        crashCountView = body("");
+        root.addView(section("语音输入"));
+        voiceStatusView = body("");
+        root.addView(voiceStatusView);
+        Button voiceButton = new Button(this);
+        voiceButton.setText("下载或重新下载语音模型");
+        voiceButton.setOnClickListener(v -> openVoiceSetup());
+        LinearLayout.LayoutParams voiceParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        voiceParams.topMargin = dp(12);
+        root.addView(voiceButton, voiceParams);
+        root.addView(hint("按住空格 380 毫秒开始说话，松手上屏，手指往上滑出去再松手就不上屏。\n"
+                + "模型 239MB，只下载一次，之后识别完全在手机本地进行，录音不会离开设备。"));
+
+        root.addView(section("崩溃日志"));        crashCountView = body("");
         root.addView(crashCountView);
         root.addView(hint("输入法崩了之后系统会立刻把它拉起来，看着就像「闪了一下」。\n"
                 + "这里记下了每一次的现场（版本、机型、屏幕和窗口尺寸、异常堆栈），"
@@ -221,6 +234,27 @@ public class SettingsActivity extends Activity {
         crashCountView.setText(crashes == 0
                 ? "还没有记录到崩溃。"
                 : "记录了 " + crashes + " 次崩溃，导出后可以发给开发者分析。");
+
+        voiceStatusView.setText(VoiceModelStore.isReady(this)
+                ? "模型已就绪，可以直接用语音输入。"
+                : "还没下载模型。按住空格时会先带你去下载。");
+    }
+
+    /** 打开语音模型的下载界面。已经下好了的先确认一次再删，免得手滑白下 239MB。 */
+    private void openVoiceSetup() {
+        if (!VoiceModelStore.isReady(this)) {
+            VoiceSetupActivity.launch(this);
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("重新下载模型")
+                .setMessage("会先删掉现在这份 239MB 的模型，再从头下一遍。")
+                .setPositiveButton("重新下载", (dialog, which) -> {
+                    VoiceModelStore.clear(this);
+                    VoiceSetupActivity.launch(this);
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private UserDictionary loadUserDictionary() {

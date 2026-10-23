@@ -521,6 +521,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     @Override
     public void onDestroy() {
         handler.removeCallbacks(saveTask);
+        // 正在录音时输入法被销毁：先把麦克风松开，再把模型那 239MB 还回去。
+        // 这两件事都不做的话，进程看起来退了，native 那边还攥着麦克风和几百 MB
+        voiceRecorder.discard();
+        hideVoicePopup();
+        if (voiceRecognizer != null) {
+            voiceRecognizer.release();
+            voiceRecognizer = null;
+        }
         dismissComposingPopup();
         saveNow();
         super.onDestroy();
@@ -537,6 +545,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     public void onWindowHidden() {
         dismissComposingPopup();
         hideReplacePopup();
+        // 语音浮层和录音也要跟着收：窗口都没了，浮层会留在屏幕上无处可去
+        hideVoicePopup();
+        voiceRecorder.discard();
         super.onWindowHidden();
     }
 
@@ -3933,6 +3944,159 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         commitText(" ");
+    }
+
+    // ------------------------------------------------------------ 语音 ----
+    //
+    // 交互：按住空格 380ms 开始录音，松手上屏，手指上滑出去再松手是取消。
+    // 为什么选 239MB 的 SenseVoice、为什么模型不进 APK，见 VoiceRecognizer 与
+    // VoiceModelStore 的类注释。
+
+    private final VoiceRecorder voiceRecorder = new VoiceRecorder();
+    /** 模型只在第一次识别时加载。239MB 的 onnx，不能每次说话都重来一遍。 */
+    private VoiceRecognizer voiceRecognizer;
+    /** 正在录音或正在识别。识别期间再长按不会重复触发。 */
+    private boolean voiceBusy;
+    private PopupWindow voicePopup;
+
+    @Override
+    public void onVoiceStart() {
+        if (voiceBusy) {
+            return;
+        }
+        if (!VoicePermissionActivity.hasPermission(this)) {
+            // 第一次用：去要权限。授权之后用户得再按住一次空格 —— 权限框弹出来的
+            // 这段时间里手指早就抬起来了，这是系统流程本身的节奏，不是我把它做复杂了
+            VoicePermissionActivity.request(this);
+            return;
+        }
+        if (!VoiceModelStore.isReady(this)) {
+            // 还没有模型：去下载。下完之后同样要再按住一次
+            VoiceSetupActivity.launch(this);
+            return;
+        }
+        if (!voiceRecorder.start()) {
+            Toast.makeText(this, "麦克风打不开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        showVoicePopup("正在听…  松手上屏 · 上滑取消");
+    }
+
+    @Override
+    public void onVoiceEnd(boolean cancelled) {
+        short[] pcm = voiceRecorder.stop();
+        hideVoicePopup();
+        if (cancelled) {
+            // 上滑出去了：用户改主意了，这一句不要
+            return;
+        }
+        if (pcm == null) {
+            // 按得太短，或者一句话都没录到
+            return;
+        }
+        recognizeAndCommit(pcm);
+    }
+
+    /** 把录到的 PCM 送去识别，结果回到主线程上屏。 */
+    private void recognizeAndCommit(final short[] pcm) {
+        if (voiceBusy) {
+            return;
+        }
+        voiceBusy = true;
+        showVoicePopup("正在识别…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String text = null;
+                String failure = null;
+                try {
+                    if (voiceRecognizer == null || !voiceRecognizer.isReady()) {
+                        VoiceRecognizer fresh = new VoiceRecognizer();
+                        fresh.load(getAssets(),
+                                VoiceModelStore.modelFile(PinyinInputMethod.this).getAbsolutePath(),
+                                VoiceModelStore.tokensFile(PinyinInputMethod.this).getAbsolutePath());
+                        voiceRecognizer = fresh;
+                    }
+                    text = voiceRecognizer.recognize(pcm);
+                } catch (Throwable t) {
+                    failure = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                    // 加载失败时把半成品扔掉，下次重新加载，别让一个坏实例一直挡着
+                    if (voiceRecognizer != null) {
+                        voiceRecognizer.release();
+                        voiceRecognizer = null;
+                    }
+                }
+                final String result = text;
+                final String broken = failure;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        voiceBusy = false;
+                        hideVoicePopup();
+                        if (broken != null) {
+                            Toast.makeText(PinyinInputMethod.this,
+                                    "语音识别不可用：" + broken, Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        if (result == null || result.isEmpty()) {
+                            Toast.makeText(PinyinInputMethod.this, "没听清", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        commitVoiceText(result);
+                    }
+                });
+            }
+        }, "ime-voice-recognize").start();
+    }
+
+    /** 语音结果上屏。有拼音挂着的话先把它收掉，不然屏幕上会留一串没用的字母。 */
+    private void commitVoiceText(String text) {
+        if (!composing.isEmpty()) {
+            composing = "";
+            refreshComposing();
+            refreshCandidates();
+        }
+        commitText(text);
+    }
+
+    private void showVoicePopup(String text) {
+        hideVoicePopup();
+        if (keyboard == null) {
+            return;
+        }
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        view.setTextColor(theme.panelText);
+        view.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelBackground);
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), theme.panelKeyPressed);
+        view.setBackground(bg);
+        int width = Math.min(dp(320), keyboard.getWidth() == 0 ? dp(320) : keyboard.getWidth());
+        view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        voicePopup = new PopupWindow(view, width, Math.max(view.getMeasuredHeight(), dp(46)));
+        voicePopup.setClippingEnabled(false);
+        // 和候选菜单一样不抢焦点：一抢输入法窗口就失焦，键盘会收起来
+        voicePopup.setFocusable(false);
+        voicePopup.setTouchable(false);
+        voicePopup.setBackgroundDrawable(null);
+        // 停在键盘正上方，别盖住键盘 —— 用户还要看着键盘确认自己在按哪里
+        voicePopup.showAtLocation(keyboard, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL,
+                0, keyboard.getHeight() + dp(6));
+    }
+
+    private void hideVoicePopup() {
+        if (voicePopup != null) {
+            try {
+                voicePopup.dismiss();
+            } catch (RuntimeException ignored) {
+                // 窗口已经没了
+            }
+            voicePopup = null;
+        }
     }
 
     @Override

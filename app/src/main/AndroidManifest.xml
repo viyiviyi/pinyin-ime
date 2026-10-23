@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- 语音输入要麦克风。运行时申请，首次长按空格时才要，不是一装就要。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 首次下载语音模型要联网。模型落到私有目录之后，日常使用完全不需要网络。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:name=".PinyinImeApplication"
         android:allowBackup="true"
@@ -8,6 +13,7 @@
         android:supportsRtl="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
+        android:largeHeap="true"
         android:theme="@android:style/Theme.DeviceDefault.Light">
 
         <!-- 输入法本体：系统只允许持有 BIND_INPUT_METHOD 的进程绑定它 -->
@@ -43,6 +49,19 @@
             android:exported="false"
             android:label="@string/app_name"
             android:windowSoftInputMode="stateAlwaysVisible|adjustResize" />
+
+        <!-- 申请录音权限的空壳界面：输入法服务不是 Activity，没地方弹系统那个框 -->
+        <activity
+            android:name=".VoicePermissionActivity"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- 首次使用语音时下载 239MB 模型。要联网，下完就再也不需要了 -->
+        <activity
+            android:name=".VoiceSetupActivity"
+            android:exported="false"
+            android:label="@string/app_name" />
     </application>
 
 </manifest>
