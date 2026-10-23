@@ -41,15 +41,11 @@ final class VoiceRecognizer {
     /**
      * 加载模型。
      *
-     * @param assets    AssetManager。模型在私有目录里、不在 assets 里，但 sherpa-onnx
-     *                  的加载器是"先试 assets、读不到再按文件路径 fopen"，所以照官方
-     *                  示例传 getAssets() 最稳 —— 传 null 走的是它没怎么被用过的那条
-     *                  native 分支。
      * @param modelPath  onnx 的绝对路径
      * @param tokensPath tokens.txt 的绝对路径
      * @throws RuntimeException native 层加载失败时抛出（文件损坏、架构不对等）
      */
-    void load(AssetManager assets, String modelPath, String tokensPath) {
+    void load(String modelPath, String tokensPath) {
         release();
         OfflineSenseVoiceModelConfig senseVoice = new OfflineSenseVoiceModelConfig();
         senseVoice.setModel(modelPath);
@@ -72,9 +68,15 @@ final class VoiceRecognizer {
         config.setFeatConfig(new FeatureConfig(SAMPLE_RATE, FEATURE_DIM, 0f));
         config.setModelConfig(model);
 
-        // 官方示例也是传 getAssets()：加载器会先试 assets，读不到再按绝对路径 fopen。
-        // 模型在应用私有目录里，走的是后一条路。
-        recognizer = new OfflineRecognizer(assets, config);
+        // **assetManager 必须传 null**：模型在应用私有目录里、用的是绝对路径。
+        //
+        // 这里最初照官方示例传了 getAssets()，理由是"加载器先试 assets、读不到再按
+        // 绝对路径 fopen"。实测恰恰相反：带着非 null 的 assetManager 去读绝对路径，
+        // sherpa-onnx 只打两条警告（"You are using an absolute path ... but
+        // assetManager is NOT set to null"）然后 `Read binary file: Load ... failed`
+        // 在 native 层直接 abort —— Java 这边连异常都接不到，整个输入法进程被
+        // SIGABRT 杀掉，用户看到的就是按住空格说完话、键盘没了。
+        recognizer = new OfflineRecognizer(null, config);
     }
 
     /**

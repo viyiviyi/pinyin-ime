@@ -986,6 +986,71 @@ public class PinyinImeAndroidTest {
         assertEquals("voice-end:false", events.get(1));
     }
 
+    /**
+     * 语音提示不许挂额外的窗口。
+     *
+     * <p>这是**结构断言**，不是行为断言。在 Android 12 模拟器上实测过：把提示做成
+     * `PopupWindow` 挂在输入法窗口上，长按空格开始录音时系统会在渲染线程或窗口
+     * 管理线程里撞上"已销毁的 mutex"，整个输入法进程被 SIGABRT 杀掉，用户看到的是
+     * 键盘直接消失。Robolectric 不跑真实的渲染线程，复现不了这件事 —— 所以这里
+     * 只能钉住"语音相关字段里不许出现 PopupWindow"。
+     */
+    @Test
+    public void 语音提示不挂在额外窗口上() {
+        for (java.lang.reflect.Field field : PinyinInputMethod.class.getDeclaredFields()) {
+            if (!field.getName().toLowerCase().contains("voice")) {
+                continue;
+            }
+            assertFalse("语音相关的字段不能是 PopupWindow：" + field.getName(),
+                    android.widget.PopupWindow.class.isAssignableFrom(field.getType()));
+        }
+    }
+
+    /**
+     * 语音提示画在键盘顶部、收起后画面完全恢复原样。
+     *
+     * <p>真的把键盘画成位图再数像素：只断言"调过 setVoiceHint"证明不了它画出来了，
+     * 也证明不了收起之后没有留下残影。
+     */
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void 语音提示画在键盘顶部() {
+        KeyboardView view = newKeyboard();
+        Bitmap before = Bitmap.createBitmap(view.getWidth(), view.getHeight(),
+                Bitmap.Config.ARGB_8888);
+        view.draw(new Canvas(before));
+
+        view.setVoiceHint("正在听…  松手上屏 · 上滑取消");
+        Bitmap after = Bitmap.createBitmap(view.getWidth(), view.getHeight(),
+                Bitmap.Config.ARGB_8888);
+        view.draw(new Canvas(after));
+
+        int topChanged = countDifferentPixels(before, after, 0, view.getHeight() / 4);
+        int bottomChanged = countDifferentPixels(before, after,
+                view.getHeight() * 3 / 4, view.getHeight());
+        assertTrue("键盘顶部该画出提示条，实际变化的像素是 " + topChanged, topChanged > 0);
+        assertEquals("提示条不该动到键盘下半部分", 0, bottomChanged);
+
+        view.setVoiceHint(null);
+        Bitmap cleared = Bitmap.createBitmap(view.getWidth(), view.getHeight(),
+                Bitmap.Config.ARGB_8888);
+        view.draw(new Canvas(cleared));
+        assertEquals("收起提示后应该和原来一模一样", 0,
+                countDifferentPixels(before, cleared, 0, view.getHeight()));
+    }
+
+    private static int countDifferentPixels(Bitmap a, Bitmap b, int fromY, int toY) {
+        int count = 0;
+        for (int y = fromY; y < toY; y++) {
+            for (int x = 0; x < a.getWidth(); x++) {
+                if (a.getPixel(x, y) != b.getPixel(x, y)) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
     @Test
     public void 语音时上滑出去再松手是取消() {
         KeyboardView view = newKeyboard();

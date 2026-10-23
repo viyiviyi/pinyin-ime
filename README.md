@@ -2266,7 +2266,7 @@ batch 64。语料**按文档**切成训练集与验证集（不能按句切：�
 
 **判断模型"齐了没有"要连大小一起比**，不能只看文件在不在：239MB 下到一半断网会留下一个半截文件，那个文件**在**，加载它却在 native 层崩，Java 这边连个像样的异常都拿不到。
 
-**解码库是 sherpa-onnx**，放在 `app/libs/sherpa-onnx-android.aar`（12.9MB）。官方没有 Maven 坐标，这个 AAR 是从 hf-mirror 上 `csukuangfj/sherpa-onnx-libs` 拿的 1.12.21 版，**删掉了 x86/x86_64 两个架构**（那 40MB 是给模拟器的，输入法最终装在手机上）。`jni` 下面的 so 是静态链接了 onnxruntime 的版本，所以不用再额外带一份 onnxruntime。
+**解码库是 sherpa-onnx**，放在 `app/libs/sherpa-onnx-android.aar`（20.2MB）。官方没有 Maven 坐标，这个 AAR 是从 hf-mirror 上 `csukuangfj/sherpa-onnx-libs` 拿的 1.12.21 版，**删掉了 x86 架构**。AAR 里保留 arm64-v8a、armeabi-v7a、x86_64 三个：x86_64 只为调试包准备（这台机器上唯一能连的设备是 x86_64 模拟器），release 包的 `abiFilters` 只放 ARM 两个，所以手机上的 APK 体积不受它影响。`jni` 下面的 so 是静态链接了 onnxruntime 的版本，所以不用再额外带一份 onnxruntime。
 
 实测（PC 上，Python 的 sherpa-onnx 1.13.8 跑同一份模型文件，5.59 秒中文音频）：
 
@@ -2277,7 +2277,14 @@ batch 64。语料**按文档**切成训练集与验证集（不能按句切：�
 
 手机上的耗时大约是这里的 2 到 5 倍，具体数字要真机才有。
 
-**内存。** 239MB 的 int8 模型加载之后常驻，加上输入法本身那几十 MB，进程会明显变重。所以 `AndroidManifest.xml` 开了 `largeHeap`，并且模型实例在 `onDestroy` 里显式 `release()` —— 不做的话，进程看起来退了，native 那边还攥着几百 MB。
+**内存。** 239MB 的 int8 模型加载之后，进程 TOTAL PSS 实测到 **598MB**（含 onnxruntime 的 native 内存）。输入法是常驻服务，一直挂着这个数会被系统直接清掉，而且清掉的是整个键盘、不只是语音。所以模型**空闲 30 秒就还回去**（识别完起一个定时器，期间又开始录音就撤掉）：实测同一个进程里，识别结束时 614,468 KB，空闲 40 秒后降到 133,196 KB。连续用语音时不必重复加载，闲下来就把内存交还。另外 `AndroidManifest.xml` 开了 `largeHeap`，`onDestroy` 里也显式 `release()`。
+
+**实测的一次识别**（Genymotion x86_64 模拟器，4 秒的按压）：模型加载 **3780ms**、识别 **190ms**（音频 2125ms）。加载只在第一次，之后同一进程内复用。
+
+**语音提示画在键盘自己身上，不弹浮层。** 这里踩过一个必现的崩溃：最初把提示做成 `PopupWindow` 挂在输入法窗口上，长按空格一切换到录音就整个进程被 SIGABRT 杀掉 —— 两次崩溃线程还不一样，一次是渲染线程（`hwuiTask0`）、一次是窗口管理线程（`Binder`），报的都是 `FORTIFY: pthread_mutex_lock called on a destroyed mutex`。对照实验把提示关掉就不再崩，确认是它。现在改为 `KeyboardView.setVoiceHint()` 在 `onDraw` 里画一条圆角提示条，不碰窗口管理。`PinyinImeAndroidTest` 里有一条**结构断言**盯着"语音相关字段不许是 PopupWindow"（Robolectric 跑不出这个真机差异，只能钉住结构）。
+
+**加载模型时 `assetManager` 必须传 null。** 模型在应用私有目录里、用绝对路径。最初照官方示例传了 `getAssets()`，理由是"加载器先试 assets、读不到再按路径 fopen"，实测恰恰相反：它只会打两条警告（`You are using an absolute path ... but assetManager is NOT set to null`），然后 `Read binary file: Load ... failed` 在 native 层直接 abort，Java 这边接不到任何异常。
+
 
 **语音结果上屏前会先把挂着的拼音收掉**：屏幕上留着一段没上屏的字母、紧接着蹦出来一句话，是那种"看起来像出了 bug"的界面状态。
 

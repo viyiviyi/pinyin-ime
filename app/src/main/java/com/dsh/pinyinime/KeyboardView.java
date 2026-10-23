@@ -1436,6 +1436,27 @@ public class KeyboardView extends View {
 
     // --------------------------------------------------------- 绘制 ----
 
+    /**
+     * 语音录音时压在键盘顶部的提示；null 表示不显示。
+     *
+     * <p>为什么画在键盘自己身上、而不是弹一个浮层：实测在输入法窗口上
+     * `PopupWindow.showAtLocation` 会让系统在渲染线程或窗口管理线程里
+     * 撞上 `pthread_mutex_lock called on a destroyed mutex` 然后整个进程
+     * 被 SIGABRT 杀掉（Android 12 模拟器上必现，两次崩溃线程还不一样）。
+     * 键盘自己的 onDraw 不碰窗口管理，几条绘制指令就画完了。
+     */
+    private String voiceHint;
+
+    /** 设置这条提示（null 或空串表示收起）。 */
+    public void setVoiceHint(String hint) {
+        String next = (hint == null || hint.isEmpty()) ? null : hint;
+        if (next == null ? voiceHint == null : next.equals(voiceHint)) {
+            return;
+        }
+        voiceHint = next;
+        invalidate();
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
@@ -1461,6 +1482,32 @@ public class KeyboardView extends View {
         for (Key key : keys) {
             drawKey(canvas, key, radius, baseTextSize, false);
         }
+        if (voiceHint != null) {
+            drawVoiceHint(canvas);
+        }
+    }
+
+    /**
+     * 把语音提示画成一个压在键盘顶部的圆角条。
+     *
+     * 盖住最上面一排的一部分是可接受的：录音只有几秒，而这正是用户此刻
+     * 唯一需要看的一行字。放在键盘外面就得开窗口，那正是崩溃的来源。
+     */
+    private void drawVoiceHint(Canvas canvas) {
+        float pad = keyGap * 1.6f;
+        float height = Math.min(rowHeight * 0.92f, getHeight() * 0.24f);
+        if (height <= 0f) {
+            return;
+        }
+        RectF box = new RectF(pad, pad, getWidth() - pad, pad + height);
+        keyPaint.setColor(theme.keyPressed);
+        canvas.drawRoundRect(box, height / 2f, height / 2f, keyPaint);
+        textPaint.setColor(theme.panelText);
+        textPaint.setTextSize(height * 0.42f);
+        Paint.FontMetrics metrics = textPaint.getFontMetrics();
+        float baseline = box.centerY() - (metrics.ascent + metrics.descent) / 2f;
+        canvas.drawText(voiceHint, box.centerX(), baseline, textPaint);
+        textPaint.setColor(theme.keyText);
     }
 
     /**

@@ -16,8 +16,8 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.94**（`versionCode 95`） |
-| 测试 | **438 个**（engine 193 + Android 层 245），全绿 |
+| 当前版本 | **1.0.98**（`versionCode 99`） |
+| 测试 | **611 个**（engine 195 + Android 层 416），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
@@ -157,8 +157,20 @@ adb install -r X:\apks\pinyin-ime-1.0.83-release.apk
   `release()`；`onWindowHidden` 里连录音一起丢。
 - **隐私一节必须改**：原来写着"不申请网络权限"，现在要下载模型，那句话就不成立了。
   改成"拼音不联网；只有下载模型要联网一次；录音不上传"。
-- **真机没验**：没有设备，AAR 的 so 能不能在手机上加载、239MB 模型在真实内存
-  压力下会不会被回收、气声实际认得怎么样，这三条都只能等用户装上反馈。
+- **踩过的两个必现崩溃**（细节见 README 的语音一节）：
+  1. 提示做成 `PopupWindow` 挂在输入法窗口上，长按空格一进录音就整个进程 SIGABRT，
+     报 `FORTIFY: pthread_mutex_lock called on a destroyed mutex`；两次崩溃线程还不
+     一样（一次 `hwuiTask0`、一次 `Binder`）。关掉提示的对照实验不再崩，确认是它。
+     改成 `KeyboardView.setVoiceHint()` 在 `onDraw` 里自绘。
+  2. 加载模型时给 `assetManager` 传了 `getAssets()`，而模型用的是绝对路径，native
+     层直接 `Read binary file: Load ... failed` 然后 abort，Java 接不到异常。必须传
+     `null`（sherpa-onnx 自己打的警告写得很清楚）。
+- **已在 Genymotion x86_64 模拟器上跑通的**（同一份代码，只是架构不同）：长按 4 秒
+  → 松手 → 模型加载 **3780ms** → 识别 **190ms** → 上屏「我」；上滑后松手不上屏；
+  短按空格仍然是空格；识别结束时进程 TOTAL PSS **614,468 KB**，空闲 40 秒后降到
+  **133,196 KB**（空闲 30 秒归还模型的定时器）。
+- **仍然没验的**：AAR 的 so 在真 ARM 手机上能不能加载、239MB 模型在真实内存压力下
+  会不会被回收、气声实际认得怎么样 —— 这三条只能等用户装上反馈。
 
 ---
 

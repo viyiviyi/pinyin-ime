@@ -3957,13 +3957,39 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private VoiceRecognizer voiceRecognizer;
     /** 正在录音或正在识别。识别期间再长按不会重复触发。 */
     private boolean voiceBusy;
-    private PopupWindow voicePopup;
+
+    /**
+     * 语音空闲多久把模型还回去。
+     *
+     * <p>239MB 的 int8 模型加载之后，进程的 TOTAL PSS 实测到 **598MB**（含
+     * onnxruntime 的 native 内存）。输入法是常驻服务，一直挂着这个数会被系统
+     * 直接清掉，而且清掉的是整个键盘，不只是语音。所以用完一段时间就还回去：
+     * 连续用语音时不必重复加载，闲下来就把内存交还。
+     */
+    private static final long VOICE_IDLE_RELEASE_MS = 30_000L;
+
+    private final Runnable releaseVoiceModel = new Runnable() {
+        @Override
+        public void run() {
+            if (voiceBusy) {
+                // 又开始了，等这一轮结束再说
+                handler.postDelayed(this, VOICE_IDLE_RELEASE_MS);
+                return;
+            }
+            if (voiceRecognizer != null) {
+                voiceRecognizer.release();
+                voiceRecognizer = null;
+            }
+        }
+    };
 
     @Override
     public void onVoiceStart() {
         if (voiceBusy) {
             return;
         }
+        // 要开始用了，别让归还定时器在半路把模型撤走
+        handler.removeCallbacks(releaseVoiceModel);
         if (!VoicePermissionActivity.hasPermission(this)) {
             // 第一次用：去要权限。授权之后用户得再按住一次空格 —— 权限框弹出来的
             // 这段时间里手指早就抬起来了，这是系统流程本身的节奏，不是我把它做复杂了
@@ -4003,21 +4029,30 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         voiceBusy = true;
+        // 这一轮要用模型，把归还定时器撤掉
+        handler.removeCallbacks(releaseVoiceModel);
         showVoicePopup("正在识别…");
         new Thread(new Runnable() {
             @Override
             public void run() {
                 String text = null;
                 String failure = null;
+                long startedAt = System.currentTimeMillis();
+                long loadedAt = startedAt;
                 try {
                     if (voiceRecognizer == null || !voiceRecognizer.isReady()) {
                         VoiceRecognizer fresh = new VoiceRecognizer();
-                        fresh.load(getAssets(),
+                        fresh.load(
                                 VoiceModelStore.modelFile(PinyinInputMethod.this).getAbsolutePath(),
                                 VoiceModelStore.tokensFile(PinyinInputMethod.this).getAbsolutePath());
                         voiceRecognizer = fresh;
                     }
+                    loadedAt = System.currentTimeMillis();
                     text = voiceRecognizer.recognize(pcm);
+                    // 这两个数在真机上是要盯的：加载 239MB 是秒级，识别是几百毫秒级
+                    Log.i(TAG, "语音：加载 " + (loadedAt - startedAt) + "ms，识别 "
+                            + (System.currentTimeMillis() - loadedAt) + "ms，音频 "
+                            + pcm.length / (VoiceRecorder.SAMPLE_RATE / 1000) + "ms");
                 } catch (Throwable t) {
                     failure = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
                     // 加载失败时把半成品扔掉，下次重新加载，别让一个坏实例一直挡着
@@ -4033,6 +4068,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     public void run() {
                         voiceBusy = false;
                         hideVoicePopup();
+                        // 这一轮完了，过一会儿把模型还回去（连续用语音时会撤回）
+                        handler.removeCallbacks(releaseVoiceModel);
+                        handler.postDelayed(releaseVoiceModel, VOICE_IDLE_RELEASE_MS);
                         if (broken != null) {
                             Toast.makeText(PinyinInputMethod.this,
                                     "语音识别不可用：" + broken, Toast.LENGTH_LONG).show();
@@ -4060,42 +4098,17 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     private void showVoicePopup(String text) {
-        hideVoicePopup();
-        if (keyboard == null) {
-            return;
+        // 提示交给键盘自己画，不再弹 PopupWindow。原因见 KeyboardView.voiceHint：
+        // 在输入法窗口上弹浮层会让系统在渲染线程或窗口管理线程里撞上已销毁的
+        // mutex，整个进程被 SIGABRT 杀掉，Android 12 模拟器上两次都必现。
+        if (keyboard != null) {
+            keyboard.setVoiceHint(text);
         }
-        TextView view = new TextView(this);
-        view.setText(text);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        view.setTextColor(theme.panelText);
-        view.setGravity(Gravity.CENTER);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.panelBackground);
-        bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), theme.panelKeyPressed);
-        view.setBackground(bg);
-        int width = Math.min(dp(320), keyboard.getWidth() == 0 ? dp(320) : keyboard.getWidth());
-        view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        voicePopup = new PopupWindow(view, width, Math.max(view.getMeasuredHeight(), dp(46)));
-        voicePopup.setClippingEnabled(false);
-        // 和候选菜单一样不抢焦点：一抢输入法窗口就失焦，键盘会收起来
-        voicePopup.setFocusable(false);
-        voicePopup.setTouchable(false);
-        voicePopup.setBackgroundDrawable(null);
-        // 停在键盘正上方，别盖住键盘 —— 用户还要看着键盘确认自己在按哪里
-        voicePopup.showAtLocation(keyboard, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL,
-                0, keyboard.getHeight() + dp(6));
     }
 
     private void hideVoicePopup() {
-        if (voicePopup != null) {
-            try {
-                voicePopup.dismiss();
-            } catch (RuntimeException ignored) {
-                // 窗口已经没了
-            }
-            voicePopup = null;
+        if (keyboard != null) {
+            keyboard.setVoiceHint(null);
         }
     }
 
