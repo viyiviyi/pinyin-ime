@@ -172,6 +172,34 @@ adb install -r X:\apks\pinyin-ime-1.0.83-release.apk
 - **仍然没验的**：AAR 的 so 在真 ARM 手机上能不能加载、239MB 模型在真实内存压力下
   会不会被回收、气声实际认得怎么样 —— 这三条只能等用户装上反馈。
 
+### 1.0.99：语音模型改成按下空格就并行加载
+
+用户原话：「推理时是 fp32？不能直接用 int8 吗，感觉现在有点慢。」
+
+- **先答技术问题**：权重是 uint8（562 个张量、2.33 亿个元素、222MB），矩阵乘走
+  `MatMulInteger`（281 处），激活是 `DynamicQuantizeLinear` 在**运行时**量化（281 处），
+  算完再反量化回 fp32。只有 3.42MB 的 fp32 张量，是 scale / zero point 那一类。
+  所以不是"推理用 fp32"，而是**整数矩阵乘 + 其余算子 fp32**；int8 已经在用了，
+  没有更低一档的余量可省。证据是用 `tools-cache/asr/inspect_onnx.py` 直接解模型
+  文件按 protobuf 字段统计出来的（没有 onnx 库也能读）。
+- **慢的位置根本不在推理**：`VoiceRecognizer.load()` 是在**松手之后**的识别线程里
+  才第一次调用的（`recognizeAndCommit` 里），于是每说一句话都要在说完之后再等
+  3.78 秒读 239MB 模型，而识别本身只要 0.19 秒。用户感觉到的是 3.97 秒，其中
+  95% 是串行的加载。
+- **改法**：`onVoiceStart()` 里调 `warmUpVoiceModel()` 起一条 `ime-voice-load` 线程
+  预加载，和录音并行，说话那两三秒正好把模型读完；`recognizeAndCommit()` 只等
+  `VOICE_LOAD_WAIT_MS`（20 秒上限，正常一秒都不转），没就绪才兜底重读。空闲归还
+  从 30 秒改成 90 秒（连续用语音时不必重复加载）。`voiceRecognizer` 与 `voiceLoading`
+  都改成 `volatile`，加载线程只有一条（这个标志就是抢锁，两个线程同时读同一个
+  onnx 会出问题）。
+- **没验到的**：改完想实测"松手后等加载",模拟器在重启后系统界面卡死（Settings
+  ANR、所有应用起不来、焦点一直停在设置首页），这一条没有实测数字。代码里留了
+  日志 `语音：松手后等加载 Xms，识别 Yms，音频 Zms`，装到真机上看 logcat 就能确认。
+- **顺带踩到的**：release 包只打 ARM（`abiFilters 'arm64-v8a', 'armeabi-v7a'`），
+  x86_64 的模拟器装不上，报 `INSTALL_FAILED_NO_MATCHING_ABIS`。要在模拟器上验
+  必须用 debug 变体（它的 `abiFilters` 多一个 x86_64），而且它是独立包名
+  `com.dsh.pinyinime.debug`，得单独 `ime set`。
+
 ---
 
 ## 三、注意事项
