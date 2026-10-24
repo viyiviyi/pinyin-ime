@@ -3954,7 +3954,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     private final VoiceRecorder voiceRecorder = new VoiceRecorder();
     /** 模型只在第一次识别时加载。239MB 的 onnx，不能每次说话都重来一遍。 */
-    private VoiceRecognizer voiceRecognizer;
+    private volatile VoiceRecognizer voiceRecognizer;
+
+    /** 有没有一条加载线程正在读模型。见 {@link #warmUpVoiceModel()}。 */
+    private volatile boolean voiceLoading;
     /** 正在录音或正在识别。识别期间再长按不会重复触发。 */
     private boolean voiceBusy;
 
@@ -3966,7 +3969,17 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 直接清掉，而且清掉的是整个键盘，不只是语音。所以用完一段时间就还回去：
      * 连续用语音时不必重复加载，闲下来就把内存交还。
      */
-    private static final long VOICE_IDLE_RELEASE_MS = 30_000L;
+    private static final long VOICE_IDLE_RELEASE_MS = 90_000L;
+
+    /**
+     * 松手时最多等已经开始的加载多久。
+     *
+     * <p>正常情况下这个循环一秒都不会转：用户按下空格就开始加载，说话这两三秒
+     * 正好把 239MB 的模型读完，松手时 {@link #voiceRecognizer} 已经就绪。这个上限
+     * 只是兜底 —— 话说得太短（比如只说了一个字）时加载还没完成，这时候等一下
+     * 总比重新读一遍强。
+     */
+    private static final long VOICE_LOAD_WAIT_MS = 20_000L;
 
     private final Runnable releaseVoiceModel = new Runnable() {
         @Override
@@ -4005,7 +4018,49 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             Toast.makeText(this, "麦克风打不开", Toast.LENGTH_SHORT).show();
             return;
         }
+        // **边说边加载。** 原来模型是在松手之后的识别线程里才第一次加载的，
+        // 于是每说一句话都要在说完之后再等 3.8 秒（239MB 模型的读取和建 session），
+        // 用户感觉到的就是"语音输入很慢"。加载和录音并行之后，说话的时间正好用来
+        // 读模型，松手时通常已经就绪，只需要识别那 0.2 秒。
+        warmUpVoiceModel();
         showVoicePopup("正在听…  松手上屏 · 上滑取消");
+    }
+
+    /**
+     * 在后台把模型准备好。已经在加载、已经就绪时什么都不做。
+     *
+     * <p>加载线程只有一条：这个标志是抢锁，避免长按两次起两个线程同时读同一个
+     * onnx 文件（那不但白费内存，onnxruntime 那边也会出问题）。
+     */
+    private void warmUpVoiceModel() {
+        if (voiceRecognizer != null && voiceRecognizer.isReady()) {
+            return;
+        }
+        if (voiceLoading) {
+            return;
+        }
+        voiceLoading = true;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long startedAt = System.currentTimeMillis();
+                try {
+                    VoiceRecognizer fresh = new VoiceRecognizer();
+                    fresh.load(
+                            VoiceModelStore.modelFile(PinyinInputMethod.this).getAbsolutePath(),
+                            VoiceModelStore.tokensFile(PinyinInputMethod.this).getAbsolutePath());
+                    voiceRecognizer = fresh;
+                    Log.i(TAG, "语音：模型预加载完成 "
+                            + (System.currentTimeMillis() - startedAt) + "ms");
+                } catch (Throwable t) {
+                    // 这里不弹提示：用户还在说话，弹了他也顾不上看。真正松手时
+                    // recognizeAndCommit 会再试一次，那一次失败才值得报出来。
+                    Log.w(TAG, "语音：模型预加载失败 " + t);
+                } finally {
+                    voiceLoading = false;
+                }
+            }
+        }, "ime-voice-load").start();
     }
 
     @Override
@@ -4040,7 +4095,20 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 long startedAt = System.currentTimeMillis();
                 long loadedAt = startedAt;
                 try {
+                    // 等按下空格时就已经开始的那次加载。正常情况这里一秒都不用等：
+                    // 用户说话的两三秒里模型早读完了。
+                    long deadline = System.currentTimeMillis() + VOICE_LOAD_WAIT_MS;
+                    while (voiceLoading && System.currentTimeMillis() < deadline) {
+                        try {
+                            Thread.sleep(20);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
                     if (voiceRecognizer == null || !voiceRecognizer.isReady()) {
+                        // 预加载没成功，或者这一次根本没走到预加载（比如按住不到
+                        // 380ms 就被判成普通空格，走的不是这条路）。这里兜底再读一次。
                         VoiceRecognizer fresh = new VoiceRecognizer();
                         fresh.load(
                                 VoiceModelStore.modelFile(PinyinInputMethod.this).getAbsolutePath(),
@@ -4049,8 +4117,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     }
                     loadedAt = System.currentTimeMillis();
                     text = voiceRecognizer.recognize(pcm);
-                    // 这两个数在真机上是要盯的：加载 239MB 是秒级，识别是几百毫秒级
-                    Log.i(TAG, "语音：加载 " + (loadedAt - startedAt) + "ms，识别 "
+                    // 这两个数在真机上是要盯的：正常情况"等加载"应该接近 0（加载已经
+                    // 在说话时并行做完了），识别是几百毫秒级
+                    Log.i(TAG, "语音：松手后等加载 " + (loadedAt - startedAt) + "ms，识别 "
                             + (System.currentTimeMillis() - loadedAt) + "ms，音频 "
                             + pcm.length / (VoiceRecorder.SAMPLE_RATE / 1000) + "ms");
                 } catch (Throwable t) {
