@@ -3911,7 +3911,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 删一次：有选区就删选区，没有才删光标前面那一个字符。
+     * 删一次：有选区就删选区，没有才删光标前面那"一个字形单元"。
+     *
+     * <p>"一个字形单元"不一定是一个 char —— 表情是代理对、可能带肤色修饰、还可能
+     * 用零宽连接符串成一串（见 {@link BackspaceUnit}）。{@code deleteSurroundingText}
+     * 是按 char 计数的，所以删之前得先数清末尾那一个占几个 char。
      *
      * {@code deleteSurroundingText(1, 0)} 的字面意思是"删掉光标前面 1 个字符"，
      * 它只认光标位置，**看不见选区**。用户先选中一段文字再按退格，期望的是把选中的
@@ -3929,8 +3933,25 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             ic.commitText("", 1);
             return;
         }
-        ic.deleteSurroundingText(1, 0);
+        // 一个表情在 Java 里不是一个 char：😀 是代理对（2 个），👍🏽 带肤色修饰，
+        // 👨‍👩‍👧 用零宽连接符串了五六个码位。deleteSurroundingText 按 char 计数，
+        // 直接删 1 个只会删掉表情的一半，留下一个孤立代理位 —— 屏幕上看着像没删，
+        // 或者出现一个方块，还得再按一次。
+        //
+        // 所以先读光标前面一小段，让 BackspaceUnit 数清楚"末尾那一个字形单元"
+        // 占几个 char。读不到就按 1 处理，保持原来的行为。
+        CharSequence before = ic.getTextBeforeCursor(BACKSPACE_LOOKBACK, 0);
+        int count = BackspaceUnit.countBefore(before);
+        ic.deleteSurroundingText(count, 0);
     }
+
+    /**
+     * 退格前最多往回读几个 char。
+     *
+     * <p>16 够最长的一类组合 emoji（家庭 emoji 用 4 个 emoji 加 3 个零宽连接符，
+     * 约 11 个 char）。读多了没意义，而且某些输入框对长度敏感。
+     */
+    private static final int BACKSPACE_LOOKBACK = 16;
 
     @Override
     public void onSpace() {

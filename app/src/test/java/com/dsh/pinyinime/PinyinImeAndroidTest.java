@@ -3388,6 +3388,59 @@ public class PinyinImeAndroidTest {
     }
 
     /**
+     * 一次退格要把整个表情删掉。
+     *
+     * <p>这条是用户报的：「回退无法一次性删除表情」。根因是
+     * {@code deleteSurroundingText(1, 0)} 按 **char** 计数，而 😀 在 Java 里是两个
+     * char（代理对），删一个只删掉一半，屏幕上看到的是没反应或者一个方块。
+     *
+     * <p>用真 EditText 测：假 Connection 只会记下"删了一个 char"，
+     * 看不出屏幕上还剩半个表情。
+     */
+    @Test
+    public void 退格一次删掉一整个表情() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText editor = new EditText(app());
+        // 普通表情是代理对
+        String text = "我\uD83D\uDE00";
+        editor.setText(text);
+        editor.setSelection(text.length());
+
+        InputConnection ic = editor.onCreateInputConnection(new EditorInfo());
+        assertNotNull(ic);
+        attachInputConnection(service, ic);
+
+        service.onBackspace();
+
+        assertEquals("退格一次该把整个表情删掉，不能只删一半", "我",
+                editor.getText().toString());
+    }
+
+    /**
+     * 组合表情（一家三口）也要一次删干净。
+     *
+     * <p>👨‍👩‍👧 是三个 emoji 用两个零宽连接符串起来的，一共 8 个 char。只删末尾一个
+     * char 的话，屏幕上会剩下"👨‍👩"这种残缺的笑脸。
+     */
+    @Test
+    public void 退格一次删掉整个组合表情() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText editor = new EditText(app());
+        String family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67";
+        String text = "好" + family;
+        editor.setText(text);
+        editor.setSelection(text.length());
+
+        InputConnection ic = editor.onCreateInputConnection(new EditorInfo());
+        assertNotNull(ic);
+        attachInputConnection(service, ic);
+
+        service.onBackspace();
+
+        assertEquals("组合表情要整串一起删掉", "好", editor.getText().toString());
+    }
+
+    /**
      * 光标面板的标题也在顶栏上，面板自己不再顶一行。
      *
      * 这一页原来是唯一没有标题的（键盘区全是一眼认得出来的方向键和编辑键，
