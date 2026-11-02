@@ -1074,6 +1074,40 @@ public class ImeEngineTest {
         return words;
     }
 
+    /**
+     * 词库里没有整条命中时，解码器要能把整句短语补出来。
+     *
+     * <p>用户报的原话：「比如 zhuanguoqu，这个我需要打出转过去。但是候选里面几乎只有
+     * zhuang 这个拼音的候选字。」
+     *
+     * <p>「转过去」词库没有、也不是三个词拼出来的（转、过、去三个都是单字，被"三段以上
+     * 至少含一个真词"那条挡着），它唯一的来源就是整句解码。而旧规则"4 个字以内必须
+     * 整条在词库"把解码候选一起砍了 —— 所以用户永远看不到它。
+     */
+    @Test
+    public void 没有精确词库词时解码器能补出整句短语() throws IOException {
+        ImeEngine engine = newEngine();
+        java.util.Set<String> words = wordsOf(engine.candidates("zhuanguoqu", 40));
+        assertTrue("打 zhuanguoqu 必须能看到「转过去」", words.contains("转过去"));
+    }
+
+    /**
+     * 已经在词库里有精确命中时，不能让解码器猜的短串来抢位置。
+     *
+     * <p>这条是上一条的边界。放开解码短串之后实测 `mingtian` 会冒出「名田」「命天」——
+     * 这些输入本来就有词库里的「明天」，用户要的是那一个，一串同音的猜测只会添乱。
+     */
+    @Test
+    public void 有精确词库词时不给解码器猜的短串() throws IOException {
+        ImeEngine engine = newEngine();
+        java.util.Set<String> words = wordsOf(engine.candidates("mingtian", 60));
+        assertFalse("有「明天」的时候不该再冒出「名田」", words.contains("名田"));
+        assertFalse("也不该冒出「命天」", words.contains("命天"));
+
+        java.util.Set<String> xianzai = wordsOf(engine.candidates("xianzai", 60));
+        assertFalse("有「现在」的时候不该冒出「见在」", xianzai.contains("见在"));
+    }
+
     @Test
     public void 打a时a音的字排在容错猜测前面() throws IOException {
         ImeEngine engine = newEngine();

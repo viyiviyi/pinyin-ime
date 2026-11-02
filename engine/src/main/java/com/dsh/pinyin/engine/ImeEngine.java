@@ -683,6 +683,18 @@ public final class ImeEngine {
         // 打分时要问账本"这个词最近有多常用"，顺便让它把久不用该扣的扣掉
         long now = System.currentTimeMillis();
 
+        // 池里有没有"整条精确命中词库"的候选。解码器给的短串只在**没有**的时候
+        // 才允许出现（见下面那段准入说明）。
+        boolean anyExactForInput = false;
+        for (Match match : ordered) {
+            if (!match.composed && !match.decoded && !match.fuzzy
+                    && match.consumed == normalized.length()) {
+                anyExactForInput = true;
+                break;
+            }
+        }
+        int decodedShortUsed = 0;
+
         // 模型分先算成原始 logits，再**在候选集合内**做一次 softmax 归一化。
         //
         // 这一步很关键。模型训练时学的是"在全部 token 里下一个是谁"，可这里要在
@@ -781,11 +793,33 @@ public final class ImeEngine {
             //
             // 代价：「今天天气」这种"由两个真词拼出来的四字短句"也不再出现在候选里。
             // 这是用户明确要的取舍，不是漏掉 —— 想要它，分开打两个字就是了。
-            if ((match.composed || match.decoded) && !learntCandidate
+            if (match.composed && !match.decoded && !learntCandidate
                     && match.word.length() >= 2
                     && match.word.length() <= SHORT_MADE_MAX_LEN
                     && !isDictionaryEntryFor(match)) {
                 continue;
+            }
+            // ---- 解码器给的短串 ----
+            //
+            // 用户报的是「打 zhuanguoqu 想要转过去，候选里却几乎只有 zhuang 的字」。
+            // 「转过去」词库里没有，也不是三个词拼出来的，它只可能来自整句解码 ——
+            // 可上面那条"4 个字以内必须整条在词库"连解码候选一起砍了，用户于是
+            // 永远看不到它。
+            //
+            // 解码候选和"把单字摞起来"是两回事：它是模型按顺序逐位选出来的，
+            // 和 1.0.65 要挡的「副股阿」不是一条路。但也不能无条件放：实测放开之后
+            // `mingtian` 会冒出「名田」「命天」、`xianzai` 冒出「见在」、`zhege`
+            // 冒出「这歌」—— 这些输入本来就有精确的词库词（明天／现在／这个），
+            // 解码器那条"猜"的路根本不该来抢位置。
+            //
+            // 所以判据是：**池里没有整条精确命中词库的候选时，才让解码器说话**，
+            // 而且最多给 {@link #DECODED_SHORT_QUOTA} 条。
+            if (match.decoded && match.word.length() >= 2
+                    && match.word.length() <= SHORT_MADE_MAX_LEN) {
+                if (anyExactForInput || decodedShortUsed >= DECODED_SHORT_QUOTA) {
+                    continue;
+                }
+                decodedShortUsed++;
             }
             // 超过四个字的**拼出来的**串（按词接龙那条路）：每一段都得是词库里的词，
             // 不能拿单字摞成长串。「名提按我要去公司」这种就是这么被挡掉的。
@@ -1243,6 +1277,14 @@ public final class ImeEngine {
      * 而不是"整条在不在词库"。两段以上都切成真词的短句，本质上就是词库在组词。
      */
     private static final int SHORT_MADE_MAX_LEN = 4;
+
+    /**
+     * 没有精确词库候选时，最多让解码器给几条短串。
+     *
+     * <p>两条而不是一条：`zhuanguoqu` 实测解出的是「赚过去」在前、「转过去」在后 ——
+     * 解码器按字频选了「赚」。只留一条的话用户连「转」都看不到，留两条他能自己挑。
+     */
+    private static final int DECODED_SHORT_QUOTA = 2;
     /**
      * 拼接的罚分，按"用了几个词"扣。
      *
