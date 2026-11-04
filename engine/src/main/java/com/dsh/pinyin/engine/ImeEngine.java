@@ -255,6 +255,14 @@ public final class ImeEngine {
 
     private List<Candidate> lastCandidates = Collections.emptyList();
 
+    /**
+     * 上一次候选里第一个的校准置信度（见 {@link DecisionHead}）。
+     *
+     * <p>它和候选分数是两套东西：候选分数只用于排序，这个数是"第一个候选有多大概率
+     * 是对的"，可以拿去决定自动上屏。
+     */
+    private float lastConfidence;
+
     /** 联想的候选池：词库里词频最高的那些词，按词频降序。 */
     private final String[] allWords;
     /** 上面每个词的 log(1+词频)，构造时算好，联想时不必反复取对数。 */
@@ -848,9 +856,66 @@ public final class ImeEngine {
         if (scored.size() > limit) {
             scored = new ArrayList<>(scored.subList(0, limit));
         }
+        lastConfidence = computeConfidence(scored);
         tick(6);
         lastCandidates = scored;
         return scored;
+    }
+
+    /**
+     * 给"列表第 0 个候选"算一个校准过的概率。
+     *
+     * <p>这是借鉴 Jev 的第二件事：现有排序分不携带"我对不对"的信息（ECE 0.2030，
+     * 分差对错对的 AUC 0.5147），而 {@link DecisionHead} 把 ECE 压到 0.0356。
+     * 有这个数才能做高置信度自动上屏。
+     *
+     * <p><b>只算不改排序。</b> 候选顺序一个字不动，用户看到的第一屏完全不变。
+     */
+    private float computeConfidence(List<Candidate> candidates) {
+        if (candidates.isEmpty()) {
+            return 0f;
+        }
+        if (candidates.size() == 1) {
+            // 只有一条候选时 softmax 恒为 1，但"只有一个候选"不等于"一定对"
+            // （逐字选生僻字时经常只有一个）。按 0 报，让上层不要自动上屏。
+            return 0f;
+        }
+        int n = Math.min(candidates.size(), DecisionHead.TOP);
+        float maxScore = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < n; i++) {
+            maxScore = Math.max(maxScore, candidates.get(i).score);
+        }
+        float[] probability = new float[n];
+        int[] freqs = new int[n];
+        int[] lengths = new int[n];
+        float sum = 0f;
+        for (int i = 0; i < n; i++) {
+            Candidate candidate = candidates.get(i);
+            probability[i] = (float) Math.exp(candidate.score - maxScore);
+            sum += probability[i];
+            Integer freq = dict.wordFreq(candidate.word);
+            freqs[i] = freq == null ? -1 : freq;
+            lengths[i] = candidate.word.length();
+        }
+        if (sum <= 0f) {
+            return 0f;
+        }
+        for (int i = 0; i < n; i++) {
+            probability[i] /= sum;
+        }
+        float[] out = DecisionHead.probabilities(probability, freqs, lengths,
+                precedingText.length());
+        return out.length == 0 ? 0f : out[0];
+    }
+
+    /**
+     * 上一次 {@link #candidates} 里第一个候选的校准置信度，范围 0 到 1。
+     *
+     * <p>它回答的是"用户看到的第一个候选有多大概率是对的"，可以直接拿来决定
+     * 要不要自动上屏。
+     */
+    public float lastConfidence() {
+        return lastConfidence;
     }
 
     /**
