@@ -723,7 +723,7 @@ public final class ImeEngine {
         }
         boolean usableLogits = sumExp > 0f;
         float logSumExp = usableLogits ? maxLogit + (float) Math.log(sumExp) : 0f;
-        float effectiveModelWeight = decoder.modelWeight();
+        float effectiveModelWeight = decoder.modelWeight() * singleSyllableBoost(normalized);
 
         List<Candidate> scored = new ArrayList<>(count);
         // 旧版模型分记在这里。精排时会把它换掉，得知道原来加了多少。
@@ -860,6 +860,25 @@ public final class ImeEngine {
         tick(6);
         lastCandidates = scored;
         return scored;
+    }
+
+    /**
+     * 输入只有一个完整的音节时，把模型分放大到两倍。
+     *
+     * <p>这是 1.0.103 扫权重扫出来的结论（engine/build/model-weight-scan.txt、
+     * engine/build/char-context-report.txt）：单音节输入（`shi`、`tie`、`qu`）的
+     * 候选全是同音字，"该选哪个"几乎只能靠上文判断，模型权重从 1 加到 2 让
+     * 「第一候选就对」从 55.4% 提到 61.6%。
+     *
+     * <p>但同一个权重加到多音节输入上是有害的：词序报告里二字词第一名的比例
+     * 从 88.6% 掉到 84.8% —— 词库里的真词被模型偏爱的组合挤下去了。所以只在
+     * **单音节**上放大，多音节一个字节都不改。
+     */
+    private static float singleSyllableBoost(String input) {
+        if (input == null || input.isEmpty() || input.indexOf('\'') >= 0) {
+            return 1f;
+        }
+        return PinyinSyllables.isValid(input) ? 2f : 1f;
     }
 
     /**
