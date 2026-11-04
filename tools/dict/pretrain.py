@@ -328,6 +328,8 @@ def build_samples(doc_first_sent, max_sentences):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--steps', type=int, default=200000)
+    parser.add_argument('--corpus', default='',
+                        help='语料路径；留空就用 data/corpus-mixed.txt')
     parser.add_argument('--batch', type=int, default=128)
     parser.add_argument('--lr', type=float, default=3e-3)
     parser.add_argument('--min-lr-ratio', type=float, default=0.05)
@@ -374,10 +376,11 @@ def main():
           % (len(rows), len(tokens), cfg['CHARS']))
 
     print('== 3/6 读语料（按句滑窗）==')
-    if not os.path.exists(CORPUS_PATH):
-        raise SystemExit('缺少语料：%s\n先跑 build_corpus.py' % CORPUS_PATH)
+    corpus_path = args.corpus or CORPUS_PATH
+    if not os.path.exists(corpus_path):
+        raise SystemExit('缺少语料：%s\n先跑 build_corpus.py' % corpus_path)
     (stream, sent_start, sent_end, sent_doc, doc_first_sent,
-     unknown_hits) = load_corpus(CORPUS_PATH, ids, unknown, space_id, args.limit_docs)
+     unknown_hits) = load_corpus(corpus_path, ids, unknown, space_id, args.limit_docs)
     n_docs = len(doc_first_sent) - 1
     n_sents = len(sent_start)
     print('  文档 %d，句子 %d，token %d，其中落到未知槽位的 %d (%.2f%%)'

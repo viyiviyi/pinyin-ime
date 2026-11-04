@@ -1,0 +1,110 @@
+"""把对话语料按比例混进原语料，生成训练用的合并语料。
+
+为什么要按比例而不是全量：对话语料有 2.49 亿字，原语料只有 3242 万字。全量混进去
+对话会占 88%，模型学到的是"微博怎么说话"，新闻和法律那种完整长句反而丢了。
+目标是把对话补到**三成到四成**，让模型既见过口语，也见过书面语。
+
+采样按来源分层：豆瓣（影评/生活帖）和微博（短评）各取一千万字上下，
+duconv/kdconv/roleplay 体量小、质量更接近"对话"，全量收。
+"""
+import collections
+import os
+import random
+
+ORIGINAL = r"C:\apps\dsh_workspace\pinyin-ime\tools\dict\data\corpus-mixed.txt"
+DIALOGUE = r"C:\apps\dsh_workspace\pinyin-ime\tools\dict\data\dialogue-corpus.txt"
+OUT = r"C:\apps\dsh_workspace\pinyin-ime\tools\dict\data\corpus-mixed-dialogue.txt"
+
+# 每个来源最多收多少字（0 表示全收）
+CAPS = {
+    "douban": 10_000_000,
+    "weibo": 10_000_000,
+    "duconv": 0,
+    "kdconv": 0,
+    "roleplay-anime": 0,
+}
+
+SEED = 20261104
+
+
+def source_of(line):
+    name, _, _ = line.partition('\t')
+    # 文档标识形如 douban023864，取掉末尾数字
+    return ''.join(ch for ch in name if not ch.isdigit())
+
+
+def main():
+    rng = random.Random(SEED)
+
+    original = []
+    with open(ORIGINAL, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line:
+                original.append(line)
+    original_chars = sum(len(line.split('\t')[-1]) for line in original)
+    print("原语料 %d 句，%d 字" % (len(original), original_chars))
+
+    buckets = collections.defaultdict(list)
+    with open(DIALOGUE, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            buckets[source_of(line)].append(line)
+    for name, lines in buckets.items():
+        chars = sum(len(line.split('\t')[-1]) for line in lines)
+        print("  对话语料 %-16s %8d 句，%9d 字" % (name, len(lines), chars))
+
+    picked = []
+    picked_chars = 0
+    for name, lines in buckets.items():
+        cap = CAPS.get(name, 0)
+        if cap <= 0:
+            chosen = lines
+        else:
+            rng.shuffle(lines)
+            chosen = []
+            total = 0
+            for line in lines:
+                chosen.append(line)
+                total += len(line.split('\t')[-1])
+                if total >= cap:
+                    break
+        chars = sum(len(line.split('\t')[-1]) for line in chosen)
+        picked.extend(chosen)
+        picked_chars += chars
+        print("  收 %-16s %8d 句，%9d 字" % (name, len(chosen), chars))
+
+    mixed = original + picked
+
+    # **不能打乱句子，只能打乱文档。**
+    #
+    # 第一版直接 rng.shuffle(mixed)，结果训练时"1 到 3 句连续样本"退化成 220 万条
+    # 单句样本、2 句只剩 74 条 —— 因为滑窗靠的是"同一篇文档的句子在文件里挨着"
+    # （见 pretrain.py 的 load_corpus 和 doc_first_sent）。句子一打乱，同一文档的
+    # 句子就散到文件各处，模型再也学不到句与句之间的连贯，而这正是这次换语料
+    # 要的东西。所以按文档分组、保持组内顺序，只打乱文档之间的先后。
+    docs = {}
+    order = []
+    for line in mixed:
+        name = line.split('\t', 1)[0]
+        if name not in docs:
+            docs[name] = []
+            order.append(name)
+        docs[name].append(line)
+    rng.shuffle(order)
+
+    with open(OUT, "w", encoding="utf-8") as f:
+        for name in order:
+            for line in docs[name]:
+                f.write(line + "\n")
+
+    total = original_chars + picked_chars
+    print()
+    print("合并后 %d 句、%d 字、%d 篇文档（对话占 %.1f%%）-> %s"
+          % (len(mixed), total, len(order), 100.0 * picked_chars / total, OUT))
+
+
+if __name__ == "__main__":
+    main()
