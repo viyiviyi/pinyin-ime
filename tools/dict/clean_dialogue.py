@@ -1,18 +1,18 @@
-"""把下载来的对话语料清洗成训练用的句子文件。
+"""把下载来的对话语料清洗成训练用的句子文件（第二版，比第一版严）。
 
-输出格式和 corpus-mixed.txt 一致：`文档标识 TAB 句子序号 TAB 句子`。
+第一版的毛病，抽样之后一眼能看出来：
+  · **原语料里混着网页按钮文字**：`东南vlog接上索恩省`、`与接壤logout的市镇`、
+    `无法photo形成多数票`、`京广logo线上的铁路车站`、`位于print法国`。这是抓网页时
+    把广告/登录/分享按钮的字混进正文了，模型会学到"接上vlog"这种不存在的搭配。
+  · **微博 25.3% 的句子完全重复、36.8% 带连续重复标点**（"。。"）。重复句在训练里
+    等于加权，模型会记住那几句。
+  · **duconv/kdconv 拼接时产生了双句号**：上一轮本来以"？"结尾，我又加了个"。"。
 
-为什么要清洗对话语料：
-  · duconv 是**分词**过的（"知道 外国 有 个 明星"），中文之间的空格必须去掉，
-    否则模型学的是"字之间有空格"这种不存在的写法。
-  · 微博、豆瓣里混着 URL、表情符号、HTML 实体、重复标点。
-  · 对话的每一轮通常只有几个字，而分句规则要求一句至少 15 字（见
-    SentenceRules.MIN_LEN），所以**把连续几轮拼成一句**，而不是丢掉短句。
+这一版做四件事：去重复句、合并连续标点、过滤含拉丁字母的句子、拼接时不重复加标点。
 """
 import json
 import os
 import re
-import sys
 
 SRC = r"C:\apps\dsh_workspace\tools-cache\dialogue"
 OUT = r"C:\apps\dsh_workspace\pinyin-ime\tools\dict\data\dialogue-corpus.txt"
@@ -20,13 +20,20 @@ OUT = r"C:\apps\dsh_workspace\pinyin-ime\tools\dict\data\dialogue-corpus.txt"
 MIN_LEN = 15
 MAX_LEN = 50
 
-# 中文之间夹的空格：只在两边都是中文时才删，英文词之间的空格要留着
 CJK_GAP = re.compile(r"(?<=[\u4e00-\u9fa5]) +(?=[\u4e00-\u9fa5])")
 URL = re.compile(r"https?://\S+|www\.\S+")
 HTML = re.compile(r"<[^>]{1,40}>|&[a-zA-Z]+;|&#\d+;")
+# 连续两个及以上的拉丁字母：中文语料里出现这个，基本都是抓网页带进来的按钮/广告字
+LATIN_RUN = re.compile(r"[A-Za-z]{2,}")
+# 连续重复的标点（"。。"、"！！"）
+DOUBLE_PUNCT = re.compile(r"([。！？，；：、])\1+")
+# 相邻的**不同**标点（"？。"、"！。"）：微博和对话里很常见，模型学到的是不存在的写法
+PUNCT_RUN = re.compile(r"([。！？，；：、])[。！？，；：、]+")
 # 只保留中文、英文、数字和这些标点
 KEEP = re.compile(r"[^\u4e00-\u9fa5A-Za-z0-9，。！？、；：“”‘’（）《》…—\-.%]")
 SPACES = re.compile(r"\s+")
+# 句末标点
+SENTENCE_END = "。！？…"
 
 
 def clean(text):
@@ -36,6 +43,8 @@ def clean(text):
     text = HTML.sub("", text)
     text = CJK_GAP.sub("", text)
     text = KEEP.sub("", text)
+    text = DOUBLE_PUNCT.sub(r"\1", text)
+    text = PUNCT_RUN.sub(r"\1", text)
     text = SPACES.sub(" ", text).strip()
     return text
 
@@ -43,8 +52,8 @@ def clean(text):
 def split_into_sentences(turns):
     """把若干轮对话拼成 15 到 50 字的句子。
 
-    轮与轮之间用句号隔开（它们本来就是不同人说的话，不该连成一个词），
-    然后按累计长度收句：够 MIN_LEN 就收，超过 MAX_LEN 就硬切。
+    拼接时**不重复加标点**：上一轮已经以"？""。""！"结尾就直接接，不补句号。
+    第一版无条件加"。"，于是"这位明星是一位美女？"变成了"美女？。"。
     """
     buffer = ""
     out = []
@@ -53,10 +62,10 @@ def split_into_sentences(turns):
         if not piece:
             continue
         if buffer:
-            buffer += "。" + piece
+            separator = "" if buffer[-1] in SENTENCE_END else "。"
+            buffer += separator + piece
         else:
             buffer = piece
-        # 收句：够长了就收
         while len(buffer) >= MIN_LEN:
             if len(buffer) <= MAX_LEN:
                 out.append(buffer)
@@ -64,7 +73,6 @@ def split_into_sentences(turns):
                 break
             out.append(buffer[:MAX_LEN])
             buffer = buffer[MAX_LEN:]
-    # 尾巴不够 MIN_LEN 的和上一句合并（如果合起来不超上限）
     if buffer:
         if out and len(out[-1]) + len(buffer) + 1 <= MAX_LEN:
             out[-1] = out[-1] + "。" + buffer
@@ -74,7 +82,6 @@ def split_into_sentences(turns):
 
 
 def read_jsonl_array(path):
-    """每行一个 JSON 数组，数组里是若干轮对话。"""
     with open(path, encoding="utf-8", errors="ignore") as f:
         for line in f:
             line = line.strip()
@@ -95,7 +102,6 @@ def read_jsonl_array(path):
 
 
 def read_alpaca(path):
-    """[{instruction, input, output, ...}]：取 input 里的对话和 output 的回应。"""
     with open(path, encoding="utf-8", errors="ignore") as f:
         try:
             data = json.load(f)
@@ -108,7 +114,6 @@ def read_alpaca(path):
             continue
         turns = []
         text = item.get("input") or ""
-        # "当前对话：xxx" 之后是这一轮对方说的话
         for line in text.split("\n"):
             line = line.strip()
             if line.startswith("当前对话：") or line.startswith("当前对话:"):
@@ -134,6 +139,7 @@ def main():
         ("roleplay-anime", os.path.join(SRC, "roleplay_anime.json"), read_alpaca),
     ]
 
+    seen = set()
     lines = []
     stats = {}
     for name, path, reader in files:
@@ -141,7 +147,10 @@ def main():
             print("跳过（没有文件）:", name)
             continue
         dialogues = 0
-        sentences = 0
+        kept = 0
+        dropped_latin = 0
+        dropped_dup = 0
+        dropped_len = 0
         chars = 0
         for turns in reader(path):
             dialogues += 1
@@ -150,21 +159,33 @@ def main():
             if not cleaned:
                 continue
             for index, sentence in enumerate(split_into_sentences(cleaned)):
+                # 拼接之后再合一次标点：某一轮本身就是"。"时，会拼出"！。"这种。
+                # 首尾也要去掉孤立标点 —— 某一轮本身是"，"时，会拼出"。啊，那..."。
+                sentence = PUNCT_RUN.sub(r"\1", sentence).strip().strip("。！？，；：、 ")
                 if len(sentence) < MIN_LEN or len(sentence) > MAX_LEN:
+                    dropped_len += 1
                     continue
+                if LATIN_RUN.search(sentence):
+                    dropped_latin += 1
+                    continue
+                if sentence in seen:
+                    dropped_dup += 1
+                    continue
+                seen.add(sentence)
                 lines.append("%s%06d\t%d\t%s" % (name, dialogues, index, sentence))
-                sentences += 1
+                kept += 1
                 chars += len(sentence)
-        stats[name] = (dialogues, sentences, chars)
-        print("%-16s 对话 %7d 条   句子 %7d 条   字 %9d" % (name, dialogues, sentences, chars))
+        stats[name] = (dialogues, kept, chars, dropped_latin, dropped_dup, dropped_len)
+        print("%-16s 对话 %7d   保留 %7d 句 %9d 字   丢：英文 %6d 重复 %6d 长度 %6d"
+              % (name, dialogues, kept, chars, dropped_latin, dropped_dup, dropped_len))
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
-    total_chars = sum(s[2] for s in stats.values())
+    total = sum(s[2] for s in stats.values())
     print()
-    print("总计 %d 句、%d 字 -> %s" % (len(lines), total_chars, OUT))
+    print("总计 %d 句、%d 字 -> %s" % (len(lines), total, OUT))
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -262,6 +263,15 @@ public final class ImeEngine {
      * 是对的"，可以拿去决定自动上屏。
      */
     private float lastConfidence;
+
+    /**
+     * 用户长按删过的词。
+     *
+     * <p>兜底位（{@link #FALLBACK_SLOT}）是从被过滤的候选里捡回来的，绕过了准入
+     * 规则 —— 不排除这些词的话，删掉的自造词下一轮又从第 6 位冒出来。只在内存里
+     * 记着：重启之后那条词本来就已经不在词库里了，兜底也捡不回它。
+     */
+    private final Set<String> forgottenWords = new HashSet<>();
 
     /** 联想的候选池：词库里词频最高的那些词，按词频降序。 */
     private final String[] allWords;
@@ -726,7 +736,13 @@ public final class ImeEngine {
         float effectiveModelWeight = decoder.modelWeight() * singleSyllableBoost(normalized);
 
         List<Candidate> scored = new ArrayList<>(count);
-        // 旧版模型分记在这里。精排时会把它换掉，得知道原来加了多少。
+        // 模型最可能、但被准入规则挡掉的那个解码候选。
+        //
+        // 用户的要求：「把 AI 输出的最可能的那个、但不在可能出现的候选里面的那个字
+        // 放到大概第 6 个候选」。留一个兜底位置，是为了不让"过滤规则"把模型最想
+        // 给的那个答案彻底吞掉 —— 它可能不对，但至少让用户看得到。
+        Match fallbackMatch = null;
+        float fallbackTotal = Float.NEGATIVE_INFINITY;        // 旧版模型分记在这里。精排时会把它换掉，得知道原来加了多少。
         Map<String, Float> oldModelScores = new HashMap<>(count * 2);
         for (int i = 0; i < count; i++) {
             Match match = ordered.get(i);
@@ -825,6 +841,11 @@ public final class ImeEngine {
             if (match.decoded && match.word.length() >= 2
                     && match.word.length() <= SHORT_MADE_MAX_LEN) {
                 if (anyExactForInput || decodedShortUsed >= DECODED_SHORT_QUOTA) {
+                    // 被挡掉的里面，分数最高的那个留作兜底（见 fallbackMatch）
+                    if (total > fallbackTotal) {
+                        fallbackMatch = match;
+                        fallbackTotal = total;
+                    }
                     continue;
                 }
                 decodedShortUsed++;
@@ -853,6 +874,35 @@ public final class ImeEngine {
         if (isShortSpelledOut(paths)) {
             scored = putMadeBehind(scored, normalized, hasExactCandidate(scored));
         }
+        // 兜底位置：模型最可能但被准入规则挡掉的那个解码候选，放到第 6 位。
+        //
+        // 只放一个，而且只在它确实不在候选里时放。位置固定在第 6 位（下标 5）：
+        // 太前会抢掉真正对的候选，太后用户又翻不到。候选不够长时就追加到末尾。
+        if (fallbackMatch != null) {
+            boolean present = false;
+            for (Candidate existing : scored) {
+                if (existing.word.equals(fallbackMatch.word)) {
+                    present = true;
+                    break;
+                }
+            }
+            // 兜底候选绕过了所有准入规则，所以这里必须自己把两道关：
+            //
+            //   1. 读音要对得上。解码候选的 pinyin 字段存的是"用户敲的那一串"，
+            //      拿它和输入比永远相等 —— 曾因此把「报单」放进了 baoshan 的候选
+            //      （报单读 bao'dan）。按字反推拼音再比才拦得住。
+            //   2. 不能是用户自己造的词条。用户长按移除过它，兜底不该又把它放回来。
+            if (!present && readingMatchesInput(fallbackMatch.word, normalized)
+                    && !userDict.contains(fallbackMatch.pinyin, fallbackMatch.word)
+                    && !forgottenWords.contains(fallbackMatch.word)) {
+                Candidate fallback = new Candidate(fallbackMatch.word, fallbackMatch.pinyin,
+                        fallbackTotal, false, false, fallbackMatch.complete, fallbackMatch.fuzzy,
+                        fallbackMatch.consumed, fallbackMatch.composed, fallbackMatch.decoded,
+                        false, fallbackMatch.modelAverage);
+                int fallbackSlot = Math.min(FALLBACK_SLOT, scored.size());
+                scored.add(fallbackSlot, fallback);
+            }
+        }
         if (scored.size() > limit) {
             scored = new ArrayList<>(scored.subList(0, limit));
         }
@@ -879,6 +929,31 @@ public final class ImeEngine {
             return 1f;
         }
         return PinyinSyllables.isValid(input) ? 2f : 1f;
+    }
+
+    /**
+     * 这一串汉字，按字反推出来的拼音能不能对上下面的输入。
+     *
+     * <p>兜底候选是从候选池里被过滤掉的那些捡回来的，它们身上的 pinyin 字段存的是
+     * "用户敲的那一串"（解码候选就是这样），拿它和输入比永远相等。所以要按字反推：
+     * 「报单」反推是 bao'dan，打 baoshan 时就对不上，不该兜底。
+     *
+     * <p>多音字会误判（charPinyin 只给最常用的那个读音），这是故意保守的 ——
+     * 兜底本来就是个可有可无的位置，宁可少放一个，不能放一个读音都不对的。
+     */
+    private boolean readingMatchesInput(String word, String input) {
+        if (word == null || word.isEmpty()) {
+            return false;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < word.length(); i++) {
+            String pinyin = dict.charPinyin(String.valueOf(word.charAt(i)));
+            if (pinyin == null) {
+                return false;
+            }
+            sb.append(pinyin);
+        }
+        return sb.toString().equals(input.replace("'", ""));
     }
 
     /**
@@ -1369,6 +1444,13 @@ public final class ImeEngine {
      * 解码器按字频选了「赚」。只留一条的话用户连「转」都看不到，留两条他能自己挑。
      */
     private static final int DECODED_SHORT_QUOTA = 2;
+
+    /**
+     * 兜底候选放在第几个位置（0 起）。
+     *
+     * <p>用户的要求是「大概第 6 个」：太前会抢掉本来对的候选，太后用户翻不到。
+     */
+    private static final int FALLBACK_SLOT = 5;
     /**
      * 拼接的罚分，按"用了几个词"扣。
      *
@@ -2811,6 +2893,10 @@ public final class ImeEngine {
         }
         boolean removedUserWord = userDict.forget(word);
         learning.forget(word);
+        // 记一笔"用户删过它"。兜底位（见 FALLBACK_SLOT）是从被过滤的候选里捡回来的，
+        // 它绕过了准入规则 —— 不记这一笔的话，用户长按删掉的自造词下一轮又从第 6 位
+        // 冒出来，用户会觉得"删了怎么还在"。
+        forgottenWords.add(word);
         if (removedUserWord) {
             // 用户词条也是 trie 里的一批枝，删完得重建（rebuildTrie 会把词库和
             // 剩下的用户词条一起重新插进去，所以顺带就把它清掉了）

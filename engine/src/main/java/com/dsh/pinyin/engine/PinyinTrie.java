@@ -129,6 +129,16 @@ public final class PinyinTrie {
      */
     private static final int MIN_SUBSTITUTION_LEN = 3;
 
+    /**
+     * 同一个音节内最多容错几次。
+     *
+     * <p>容错预算现在按**音节**给（见 {@code match} 里的 budget 计算），
+     * 这一条是真正的约束：一个音节只允许打错一个地方，但整串可以有多个音节
+     * 各错一个。于是 `zhungoqu`（zhuan 少个 a、guo 多个 o）这种长输入也能救，
+     * 而不会因为放宽到"整串允许两个错"就把不相关的音节也收进来。
+     */
+    private static final int MAX_ERRORS_PER_SYLLABLE = 1;
+
     /** 词尾挂的词。 */
     private static final class Payload {
         final String word;
@@ -253,7 +263,11 @@ public final class PinyinTrie {
         }
         // 容错出来的结果只是候选的一部分，可信度比精确匹配低 —— 这个判断交给
         // 上层去做（ImeEngine 会把它们排在精确候选后面），这里照样收。
-        int budget = maxErrors > 0 ? maxErrors : 0;
+        // 容错预算按**音节**算：每个音节允许 maxErrors 个错，而不是整串共用。
+        // 字母数的一半当音节数上限（最短的常用音节是两个字母）。
+        int budget = maxErrors > 0
+                ? maxErrors * Math.max(1, cleaned.length() / 2)
+                : 0;
         Set<Long> visited = budget > 0 ? new HashSet<>() : null;
         int[] visitBudget = {VISIT_BUDGET};
 
@@ -268,7 +282,7 @@ public final class PinyinTrie {
         // 半截候选按"吃掉几个字母"分层记账，每层各有各的额度 —— 详见
         // PARTIAL_PER_DEPTH 的说明。数组下标就是吃掉的长度。
         int[] depthCount = new int[cleaned.length() + 1];
-        walk(root, cleaned, 0, 0, 0, 0, budget, visited, visitBudget,
+        walk(root, cleaned, 0, 0, 0, 0, budget, 0, visited, visitBudget,
                 complete, partial, limit, depthCount);
 
         complete.sort(BY_QUALITY_THEN_FREQ);
@@ -285,7 +299,7 @@ public final class PinyinTrie {
      * @param errors    已经用掉的容错次数
      */
     private void walk(Node node, String input, int pos, int syllables, int abbrev, int errors,
-                      int maxErrors, Set<Long> visited, int[] visitBudget,
+                      int maxErrors, int lastBoundaryErrors, Set<Long> visited, int[] visitBudget,
                       List<Match> complete, List<Match> partial,
                       int completeLimit, int[] depthCount) {
         if (--visitBudget[0] <= 0) {
@@ -350,18 +364,23 @@ public final class PinyinTrie {
             // 整音节：消费整个音节
             if (input.startsWith(syllable, pos)) {
                 walk(child, input, pos + len, syllables + 1, abbrev, errors,
-                        maxErrors, visited, visitBudget, complete, partial,
+                        maxErrors, errors, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);
             }
             // 首字母：只消费一个字符。单字母音节走上面那条就够了，再走这条会重复
             if (len > 1 && syllable.charAt(0) == c) {
                 walk(child, input, pos + 1, syllables + 1, abbrev + 1, errors,
-                        maxErrors, visited, visitBudget, complete, partial,
+                        maxErrors, errors, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);
             }
         }
 
         if (errors >= maxErrors) {
+            return;
+        }
+        // 当前音节已经错过一次了，不在这个音节上再容错。整串预算放大到
+        // "每个音节一个"之后，这一条才是真正的约束。
+        if (errors - lastBoundaryErrors >= MAX_ERRORS_PER_SYLLABLE) {
             return;
         }
 
@@ -376,14 +395,14 @@ public final class PinyinTrie {
             // 认任意一个字母等于把所有同长度的音节都收进来。
             if (len >= MIN_SUBSTITUTION_LEN && plausibleTypoApart(syllable, input, pos)) {
                 walk(child, input, pos + len, syllables + 1, abbrev, errors + 1,
-                        maxErrors, visited, visitBudget, complete, partial,
+                        maxErrors, errors + 1, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);
             }
             // 少打了一个字母：音节比输入片段长一位（konge 里的 e 其实是 ge）
             if (len > 1 && pos + len - 1 <= remaining
                     && syllableOneDeletionFrom(syllable, input, pos, len - 1)) {
                 walk(child, input, pos + len - 1, syllables + 1, abbrev, errors + 1,
-                        maxErrors, visited, visitBudget, complete, partial,
+                        maxErrors, errors + 1, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);
             }
             // 多打了一个字母：输入片段比音节长一位，**而且多出来的那个是重复敲的
@@ -391,7 +410,7 @@ public final class PinyinTrie {
             if (len >= MIN_SUBSTITUTION_LEN && pos + len + 1 <= remaining
                     && doubledLetterApart(input, pos, len + 1, syllable)) {
                 walk(child, input, pos + len + 1, syllables + 1, abbrev, errors + 1,
-                        maxErrors, visited, visitBudget, complete, partial,
+                        maxErrors, errors + 1, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);
             }
         }

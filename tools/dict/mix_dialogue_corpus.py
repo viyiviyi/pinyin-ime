@@ -1,14 +1,15 @@
-"""把对话语料按比例混进原语料，生成训练用的合并语料。
+"""把对话语料按比例混进原语料，生成训练用的合并语料（第二版）。
 
-为什么要按比例而不是全量：对话语料有 2.49 亿字，原语料只有 3242 万字。全量混进去
-对话会占 88%，模型学到的是"微博怎么说话"，新闻和法律那种完整长句反而丢了。
-目标是把对话补到**三成到四成**，让模型既见过口语，也见过书面语。
+第一版的两个问题：
+  1. 对话占 43.7%，把原语料那种完整长句的连贯性稀释了。
+  2. 原语料自己混着网页按钮文字（`vlog`、`logout`、`photo`、`logo`、`print`），
+     这些和对话无关，但重训时一样喂进模型 —— 这次一起过滤掉。
 
-采样按来源分层：豆瓣（影评/生活帖）和微博（短评）各取一千万字上下，
-duconv/kdconv/roleplay 体量小、质量更接近"对话"，全量收。
+比例目标：对话占三成左右，既补上口语，又不让模型变成"只会说微博"。
 """
 import collections
 import os
+import re
 import random
 
 ORIGINAL = r"C:\apps\dsh_workspace\pinyin-ime\tools\dict\data\corpus-mixed.txt"
@@ -17,19 +18,21 @@ OUT = r"C:\apps\dsh_workspace\pinyin-ime\tools\dict\data\corpus-mixed-dialogue.t
 
 # 每个来源最多收多少字（0 表示全收）
 CAPS = {
-    "douban": 10_000_000,
-    "weibo": 10_000_000,
+    "douban": 4_000_000,
+    "weibo": 2_000_000,
     "duconv": 0,
     "kdconv": 0,
     "roleplay-anime": 0,
 }
 
-SEED = 20261104
+# 连续两个以上拉丁字母：中文语料里出现这个，基本都是抓网页带进来的按钮/广告字
+LATIN_RUN = re.compile(r"[A-Za-z]{2,}")
+
+SEED = 20261105
 
 
 def source_of(line):
-    name, _, _ = line.partition('\t')
-    # 文档标识形如 douban023864，取掉末尾数字
+    name = line.split('\t', 1)[0]
     return ''.join(ch for ch in name if not ch.isdigit())
 
 
@@ -37,13 +40,28 @@ def main():
     rng = random.Random(SEED)
 
     original = []
+    dropped_latin = 0
+    dropped_dup = 0
+    seen = set()
     with open(ORIGINAL, encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\n")
-            if line:
-                original.append(line)
+            if not line:
+                continue
+            text = line.split('\t')[-1]
+            if LATIN_RUN.search(text):
+                dropped_latin += 1
+                continue
+            # 原语料里有 14.8% 的句子整句重复（同一个句子的不同副本），
+            # 重复在训练里等于加权，模型会把那几句记得特别死
+            if text in seen:
+                dropped_dup += 1
+                continue
+            seen.add(text)
+            original.append(line)
     original_chars = sum(len(line.split('\t')[-1]) for line in original)
-    print("原语料 %d 句，%d 字" % (len(original), original_chars))
+    print("原语料 %d 句，%d 字（丢掉含拉丁字母的 %d 句、重复的 %d 句）"
+          % (len(original), original_chars, dropped_latin, dropped_dup))
 
     buckets = collections.defaultdict(list)
     with open(DIALOGUE, encoding="utf-8") as f:
