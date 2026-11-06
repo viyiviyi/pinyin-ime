@@ -1002,10 +1002,24 @@ public final class ImeEngine {
         return false;
     }
 
-    /** 这个字母段在不在内置英文词表里。没有英文词表时一律当成"不是词"。 */
+    /**
+     * 这个字母段在不在内置英文词表里，且足够长到可信。
+     *
+     * <p>**长度必须至少 3 个字母。** 真机实测：打 `zhoongguoo`，候选第 2 位是
+     * 「重on个股oo」—— 里面的 `on` 在英文词表里，于是被当成了正常的英文词放过去。
+     * 可它其实是"oong"里解不出字的碎片。两三个字母的英文词（on / in / an / a）
+     * 在逐字母解码的碎片里到处都是，拿词表判断反而放行了最典型的垃圾。
+     *
+     * <p>`python`、`dsh` 这种三个字母以上的是真英文词，保留。
+     */
     private boolean isKnownEnglishWord(String letters) {
-        return english != null && english.contains(letters.toLowerCase(Locale.ROOT));
+        return letters.length() >= MIN_ENGLISH_WORD_LEN
+                && english != null
+                && english.contains(letters.toLowerCase(Locale.ROOT));
     }
+
+    /** 夹在汉字中间的字母段，至少这么长才当成英文词（见 isKnownEnglishWord）。 */
+    private static final int MIN_ENGLISH_WORD_LEN = 3;
 
     /**
      * 给"列表第 0 个候选"算一个校准过的概率。
