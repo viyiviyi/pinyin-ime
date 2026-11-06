@@ -823,6 +823,21 @@ public final class ImeEngine {
                     && !isDictionaryEntryFor(match)) {
                 continue;
             }
+            // ---- 汉字-字母-汉字交替的候选 ----
+            //
+            // 逐字母解码在长输入上会产出「之后oong股oo」这种串：几个字母解得出字、
+            // 中间几个解不出，就原样留在汉字中间。它不是词，用户看到的是一行乱码。
+            // 真机实测：打 zhoongguoo，候选栏第 2、3 位就是「之后oong股oo」「最后oong股oo」。
+            //
+            // 只砍"字母夹在**两个汉字之间**"这一种形态：「你好dsh」这种字母在末尾的
+            // 中英混排要留着（1.0.95 起就有这条通路），纯英文候选也不受影响。
+            if (match.decoded && hasLettersBetweenHanzi(match.word)) {
+                if (total > fallbackTotal) {
+                    fallbackMatch = match;
+                    fallbackTotal = total;
+                }
+                continue;
+            }
             // ---- 解码器给的短串 ----
             //
             // 用户报的是「打 zhuanguoqu 想要转过去，候选里却几乎只有 zhuang 的字」。
@@ -954,6 +969,42 @@ public final class ImeEngine {
             sb.append(pinyin);
         }
         return sb.toString().equals(input.replace("'", ""));
+    }
+
+    /**
+     * 这一串里有没有"汉字 → **不是英文词**的字母段 → 汉字"的交替。
+     *
+     * <p>逐字母解码的产物就是这样：「之后oong股oo」里的 oong、oo 是解不出字的拼音
+     * 碎片。而「我用python写程序」里的 python 是完整的英文词，那是正常的中英混排，
+     * 必须留着 —— 第一次把规则写成"出现汉字-字母-汉字就砍"，当场把
+     * 「中英混排的长句能解出整句」这条测试砍红了。
+     *
+     * <p>字母在末尾（「你好dsh」）或者开头（「dsh你好」）都不算，那是正常形态。
+     */
+    private boolean hasLettersBetweenHanzi(String word) {
+        StringBuilder letters = new StringBuilder();
+        boolean sawHanzi = false;
+        for (int i = 0; i < word.length(); i++) {
+            char c = word.charAt(i);
+            if (c >= '\u4e00' && c <= '\u9fa5') {
+                if (letters.length() > 0) {
+                    // 字母段结束了，判断它是不是一个真正的英文词
+                    if (!isKnownEnglishWord(letters.toString())) {
+                        return true;
+                    }
+                    letters.setLength(0);
+                }
+                sawHanzi = true;
+            } else if (sawHanzi && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+                letters.append(c);
+            }
+        }
+        return false;
+    }
+
+    /** 这个字母段在不在内置英文词表里。没有英文词表时一律当成"不是词"。 */
+    private boolean isKnownEnglishWord(String letters) {
+        return english != null && english.contains(letters.toLowerCase(Locale.ROOT));
     }
 
     /**
