@@ -757,6 +757,45 @@ public class PinyinImeAndroidTest {
         assertNotNull("应该渲染出内容", activity.findViewById(android.R.id.content));
     }
 
+    /**
+     * 设置页不该把学到的词摊出来。
+     *
+     * <p>用户的原话：「不用显示出用户创建了哪些词上屏了哪些词。那是隐私数据。」
+     * 原来这里列"你自己造出来的词"前 12 条、以及每个应用里最常打出去的 5 个词，
+     * 拿起手机的人一眼就能看到上一个用户输过什么。
+     */
+    @Test
+    public void 设置页不显示学到的词() {
+        SettingsActivity activity = Robolectric.buildActivity(SettingsActivity.class).create().get();
+        String all = collectText(activity.findViewById(android.R.id.content));
+        assertFalse("设置页不该列出造出来的词：" + all, all.contains("你自己造出来的词"));
+        assertFalse("也不该列出各应用里常打的内容：" + all, all.contains("最常打出去的词"));
+        assertTrue("计数还是要给的", all.contains("累计上屏"));
+    }
+
+    /** 把界面里所有 TextView 的文字拼起来，用来断言"某段话不该出现"。 */
+    private static String collectText(View root) {
+        StringBuilder sb = new StringBuilder();
+        java.util.ArrayDeque<View> stack = new java.util.ArrayDeque<>();
+        stack.push(root);
+        while (!stack.isEmpty()) {
+            View view = stack.pop();
+            if (view instanceof TextView) {
+                CharSequence text = ((TextView) view).getText();
+                if (text != null) {
+                    sb.append(text).append('\n');
+                }
+            }
+            if (view instanceof android.view.ViewGroup) {
+                android.view.ViewGroup group = (android.view.ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    stack.push(group.getChildAt(i));
+                }
+            }
+        }
+        return sb.toString();
+    }
+
     // -------------------------------------------------------- 端到端链路 ----
 
     @Test

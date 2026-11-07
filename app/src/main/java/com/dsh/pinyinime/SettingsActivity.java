@@ -26,10 +26,12 @@ import java.io.InputStreamReader;
 import java.util.List;
 
 /**
- * 设置页：怎么启用、模糊音开关、看清到底学到了什么、以及一键清空。
+ * 设置页：怎么启用、模糊音开关、学习数据的**计数**与一键清空。
  *
- * "学到了什么"这块是特意做的 —— 一个会自己学习的输入法，如果用户看不见
- * 它学了什么、也没法清掉，用起来是会发毛的。
+ * <p>早期这里还列了"你造过哪些词""在哪个应用里最常打什么"，本意是让用户看得见
+ * 输入法学了什么。用户后来指出那是隐私数据（"不用显示出用户创建了哪些词上屏了
+ * 哪些词"）—— 拿起手机的人不该看到上一个用户的输入内容。所以现在只显示**几条规定几**，
+ * 具体是哪些词一律不显示，清理入口保留。
  */
 public class SettingsActivity extends Activity {
 
@@ -204,31 +206,14 @@ public class SettingsActivity extends Activity {
                 + "自动建立的词条：" + userDict.size() + " 条\n"
                 + "模型：" + describeModel());
 
-        StringBuilder sb = new StringBuilder();
-        List<UserDictionary.Entry> learned = userDict.entries();
-        if (learned.isEmpty()) {
-            sb.append("还没有你自己造出来的词。连着打同一串 2 到 10 个字，满 ")
-                    .append(UserDictionary.MIN_COUNT).append(" 次才会记进来。\n");
-        } else {
-            sb.append("你自己造出来的词（连着打满 ")
-                    .append(UserDictionary.MIN_COUNT).append(" 次才记）：");
-            for (int i = 0; i < Math.min(learned.size(), 12); i++) {
-                if (i > 0) {
-                    sb.append('、');
-                }
-                sb.append(learned.get(i).word);
-            }
-            sb.append('\n');
-        }
-        for (String pkg : learnedPackages(file)) {
-            List<String> top = store.topWords(pkg, 5);
-            // 这是**统计**，不是词条：记的是在这个应用里最常打出去的内容，单字当然
-            // 也在里面。和上面那份"自己造出来的词"混在一起显示过，用户看成了
-            // "自造词里怎么会有单个字"，所以标题里把"最常打出去的"说明白。
-            sb.append("在 ").append(pkg).append(" 里最常打出去的词：")
-                    .append(String.join("、", top)).append('\n');
-        }
-        appsView.setText(sb.toString().trim());
+        // **不在界面上列出学到的词。**
+        //
+        // 用户明确说过：「不用显示出用户创建了哪些词上屏了哪些词。那是隐私数据。」
+        // 原来这里把"你自己造出来的词"前 12 条、以及每个应用里最常打出去的 5 个词
+        // 都摊在设置页上 —— 等于把用户的输入内容直接展示在任何一个拿起手机的人面前。
+        // 现在只留计数（几条规定几，不含内容），具体是什么一律不显示。
+        appsView.setText("学过的词和在各应用里常打的内容属于你的隐私，不在界面上显示。"
+                + "想清掉的话点下面的按钮。");
 
         int crashes = CrashLog.count(this);
         crashCountView.setText(crashes == 0
@@ -269,34 +254,6 @@ public class SettingsActivity extends Activity {
             }
         }
         return userDict;
-    }
-
-    /** learning.txt 里以 "A" 开头的行，第二列就是包名（URL 编码过）。 */
-    private java.util.List<String> learnedPackages(File file) {
-        java.util.List<String> packages = new java.util.ArrayList<>();
-        if (!file.exists()) {
-            return packages;
-        }
-        try (java.io.BufferedReader reader = new java.io.BufferedReader(
-                new InputStreamReader(new FileInputStream(file), "UTF-8"))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (!line.startsWith("A\t")) {
-                    continue;
-                }
-                String[] parts = line.split("\t", -1);
-                if (parts.length < 3) {
-                    continue;
-                }
-                String pkg = java.net.URLDecoder.decode(parts[1], "UTF-8");
-                if (!pkg.isEmpty() && !packages.contains(pkg)) {
-                    packages.add(pkg);
-                }
-            }
-        } catch (IOException e) {
-            // 同上，读不到就返回已经拿到的部分
-        }
-        return packages;
     }
 
     /**
