@@ -855,6 +855,19 @@ public final class ImeEngine {
             // 而且最多给 {@link #DECODED_SHORT_QUOTA} 条。
             if (match.decoded && match.word.length() >= 2
                     && match.word.length() <= SHORT_MADE_MAX_LEN) {
+                // **词库能拼出来的短串不给解码器兜底。**
+                // 「今天天气」= 今天 + 天气，两段都是词库真词，它本该走组合那条路；
+                // 而组合在四字以内必须整条在词库（上面那条铁律），所以它本来就不该
+                // 成为候选，解码器也不该给它开后门。这条是剪枝修好之后暴露出来的：
+                // 长输入开始稳定解出完整解，「今天天气」「今天天启」就跟着涌进来。
+                //
+                // 「转过去」不会受影响：转、过、去 三个都是单字，isAllDictionaryWords
+                // 要求每一段至少两个字，它切不动 —— 而那正是用户点名要的那条候选。
+                // 不进兜底位：兜底是留给"模型最想给、被别的规则误伤"的候选，
+                // 而「今天天气」是用户明确点名要挡的一类（四字以内整条不在词库）。
+                if (isAllDictionaryWords(match.word)) {
+                    continue;
+                }
                 if (anyExactForInput || decodedShortUsed >= DECODED_SHORT_QUOTA) {
                     // 被挡掉的里面，分数最高的那个留作兜底（见 fallbackMatch）
                     if (total > fallbackTotal) {
@@ -888,6 +901,8 @@ public final class ImeEngine {
                 effectiveModelWeight, oldModelScores);
         if (isShortSpelledOut(paths)) {
             scored = putMadeBehind(scored, normalized, hasExactCandidate(scored));
+        } else {
+            scored = putLongDecodedBehind(scored);
         }
         // 兜底位置：模型最可能但被准入规则挡掉的那个解码候选，放到第 6 位。
         //
@@ -1195,6 +1210,54 @@ public final class ImeEngine {
             }
             // 第一屏排满了，把攒下的补回去 —— 从第 SCREEN_SLOTS + 1 位开始，
             // 一切回到原来的顺序。
+            if (kept.size() >= SCREEN_SLOTS && !deferred.isEmpty()) {
+                kept.addAll(deferred);
+                deferred.clear();
+            }
+        }
+        kept.addAll(deferred);
+        return kept;
+    }
+
+    /**
+     * 第一屏里最多留几条**长整句**解码候选。
+     *
+     * <p>剪枝修好之后（见 SentenceDecoder.shrink），长输入一次能解出几十条完整解：
+     * 实测 {@code mingtianwoyaoqugongsi} 有 16 条解码候选进池，第一屏 12 个位置
+     * 被「鸣天我要去公司」「溟田我要去公司」「铭天我要去公司」这类**只差第一个字**
+     * 的变体占满，词库里的词和逐字选要用的单字全被推到十几位之后。
+     *
+     * <p>这些变体对用户没有区分价值：他要的是那一句，不是同音字的排列组合。
+     * 留 3 条（正确的一条大概率就在其中），其余顺延到第一屏之外 —— 一条都不丢，
+     * 只是不占着最前面的位置。
+     */
+    private static final int LONG_SENTENCE_QUOTA = 3;
+
+    /**
+     * 把第一屏里多出来的长整句候选顺延到 {@link #SCREEN_SLOTS} 之后。
+     *
+     * <p>只挪"解码出来的整句"（{@code decoded} 且四个字以上）。短解码候选、
+     * 词库词、单字都留在原地：前者是打 zhuanguoqu 想要的「转过去」，后两者
+     * 是逐字选和正常词输入的本体。
+     */
+    private static List<Candidate> putLongDecodedBehind(List<Candidate> scored) {
+        if (scored.size() <= SCREEN_SLOTS) {
+            return scored;
+        }
+        List<Candidate> kept = new ArrayList<>(scored.size());
+        List<Candidate> deferred = new ArrayList<>();
+        int sentences = 0;
+        for (Candidate candidate : scored) {
+            boolean inScreen = kept.size() < SCREEN_SLOTS;
+            if (inScreen && candidate.decoded && candidate.word.length() >= 4
+                    && sentences >= LONG_SENTENCE_QUOTA) {
+                deferred.add(candidate);
+                continue;
+            }
+            kept.add(candidate);
+            if (candidate.decoded && candidate.word.length() >= 4) {
+                sentences++;
+            }
             if (kept.size() >= SCREEN_SLOTS && !deferred.isEmpty()) {
                 kept.addAll(deferred);
                 deferred.clear();
@@ -2197,7 +2260,14 @@ public final class ImeEngine {
         // 所以这类输入**不按模型分筛，按总分筛**：解出来的整句如果连自己算出来的
         // 总分都是负的，说明既没词库支撑、模型也不看好，那就别摆出来恶心人 ——
         // 这种输入正确的用法本来就是逐字选（单字候选全是正分，排在后面等着）。
-        boolean splittable = PinyinSyllables.canSplitIntoFullSyllables(plainOf(input));
+        //
+        // **但"正打到最后一个音节"不算这类**（见 isTypedToTheLastSyllable）：
+        // 打 mingtianw 的 `w` 是 wang/wo/wei 的头，前面 mingtian 已经完整，
+        // 用户的意图清楚得不能再清楚。整串解的分是负的因为长句的对数概率本来就
+        // 一路累加，跟"模型不看好"是两回事 —— 按分数一律丢掉，用户就永远看不到
+        // "边打边猜"的整句，只剩「名」「敏感」这类半截字。
+        boolean splittable = PinyinSyllables.canSplitIntoFullSyllables(plainOf(input))
+                || isTypedToTheLastSyllable(plainOf(input));
         for (SentenceDecoder.Candidate item : decoder.decode(input, seed, DECODE_LIMIT)) {
             // 只收**完整解**。部分解（吃到一半的）对候选没有价值 —— 那个位置上的
             // 单字，词级路径已经用"只吃一个字母"的方式给出来了，而且给出的
@@ -2245,6 +2315,35 @@ public final class ImeEngine {
             pool.put(item.text, match);
             added++;
         }
+    }
+
+    /**
+     * 这一串是不是"整句全拼，只有最后一个音节还没打完"。
+     *
+     * <p>打 {@code mingtianw} 时，前面的 {@code mingtian} 是完整音节，末尾的
+     * {@code w} 是 wang / wo / wei 这些音节的共同开头。用户明摆着在打一句全拼，
+     * 只是最后一个字还没打完 —— 这时解码器给出的「明天我」就是他要的，不该因为
+     * 长句对数概率累加成负数而被丢掉。
+     *
+     * <p>判据要求末尾那一段**必须是音节前缀、且不是完整音节**，前面一段必须
+     * 能切成完整音节。所以 {@code nhxddx} 这种首字母串仍然不满足：它的
+     * {@code nhxdd} 切不开，正确的用法是逐字选。
+     */
+    private static boolean isTypedToTheLastSyllable(String flat) {
+        if (flat.length() < 2) {
+            return false;
+        }
+        for (int cut = flat.length() - 1; cut >= 1; cut--) {
+            String tail = flat.substring(cut);
+            if (!PinyinSyllables.isSyllablePrefix(tail)
+                    || PinyinSyllables.isValid(tail)) {
+                continue;
+            }
+            if (PinyinSyllables.canSplitIntoFullSyllables(flat.substring(0, cut))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 这段文本里有没有 ASCII 字母（中英混排的解码候选靠它认出来）。 */
@@ -2376,14 +2475,16 @@ public final class ImeEngine {
     // ------------------------------------------------------------ 联想 ----
 
     /**
-     * 联想：照着上一个上屏的词，猜接下来要打什么。
+     * 联想：照着上文，猜接下来要打什么。
      *
-     * **这一路是纯算法的，不走模型。** 模型管的是"有拼音输入时逐位选字"，联想
-     * 是"没有任何输入时猜下一个词"，两者的输入根本不同 —— 把模型硬套过来，
-     * 等于拿一把按"上一个字是谁"刻的尺子去量"下一个词是谁"。
+     * <p><b>模型参与，但只参与一半：</b>先用词频、应用内词频、词对条件概率选出
+     * 候选池，再用模型按"下一个词从哪个字起头"重排一遍（见
+     * {@link #refineSuggestionsWithModel}）。模型不参与筛池子，因为它的输出是
+     * 字表上的分数，不是词表 —— 反过来"只让模型选、不管词频"，冷启动时会退化成
+     * 一个随机词表。两层合起来才是完整的一路。
      *
-     * 分数由三部分合成：词频、应用内词频、词对条件概率。真正让它变准的是
-     * 最后一项：用户自己打过一次「今天 → 天气」，这件事就该被记住且立刻生效。
+     * <p>词频那一层：用户自己打过一次「今天 → 天气」，词对加成让这件事立刻生效，
+     * 不必等模型泛化。这一层是"用得越多越准"的保证。
      */
     public List<Suggestion> suggestions(int limit) {
         String previous = lastCommittedWord;

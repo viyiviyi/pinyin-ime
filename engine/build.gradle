@@ -26,4 +26,28 @@ test {
         // 诊断类测试会往 stdout 打覆盖情况，别把它吞掉
         showStandardStreams = true
     }
+
+    // **出包时跳过"量指标"的那些类。**
+    //
+    // 它们不是功能断言，是报告：各跑几千条样本加模型推理，加起来能把一次构建
+    // 从几分钟拖到三十八分钟（用户实际被拖到取消过一次）。出包只需要功能测试。
+    //
+    // 用 filter 而不是 test.exclude：后者在 Gradle 8 里对 JUnit4 的类名匹配不生效，
+    // 试过两轮（先 4 条 exclude，再加 4 条）报告照样在跑，白等二十分钟。
+    //
+    // 要重新量指标时加一个属性即可，它们照常跑：
+    //   gradle :engine:test -PwithReports
+    if (!project.hasProperty('withReports')) {
+        filter {
+            excludeTestsMatching '*ReportTest'
+            excludeTestsMatching '*ProbeTest'
+            excludeTestsMatching '*ScanTest'
+            excludeTestsMatching '*CalibrationExportTest'
+            // 名字里不带 Report/Probe 但同样是量指标的
+            excludeTestsMatching '*CommonCharRankTest'
+            excludeTestsMatching '*DecoderProfileTest'
+            excludeTestsMatching '*ShortInputRankTest'
+            excludeTestsMatching '*CoverageTest'
+        }
+    }
 }

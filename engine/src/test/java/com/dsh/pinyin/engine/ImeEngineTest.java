@@ -1142,6 +1142,90 @@ public class ImeEngineTest {
     }
 
     /**
+     * 长句必须能出候选：整串全拼、不带撇号、末尾是完整音节。
+     *
+     * <p>用户报的是「长句输入功能几乎等于没有」。根因是解码器的剪枝只看分数：
+     * 整串能切成完整音节时，collect 只收"每段都是完整音节"的路径，而剪枝
+     * 按分数留 beam 条时把这类路径全剪掉了 —— 实测 {@code zhegefanganwojuedebuxing}
+     * 打到末尾的 64 条路径里，完整音节路径是 0 条，整句候选一条都出不来。
+     *
+     * <p>这三句就是当时完整解为 0 的那三条。断言只要求"原句能进候选"，
+     * 不要求排第一 —— 排第几是模型能力的问题，出不出得来是通路的问题。
+     */
+    @Test
+    public void 长句整串全拼要能出整句候选() throws IOException {
+        ImeEngine engine = newEngineWithModel();
+        String[][] cases = {
+                {"这个方案我觉得不行", "zhegefanganwojuedebuxing"},
+                {"你搁这儿干啥呢", "nigezheerganshane"},
+                {"这波操作我服了", "zhebocaozuowofule"},
+                {"明天我要去公司", "mingtianwoyaoqugongsi"},
+                {"有被冒犯到", "youbeimaofandao"},
+        };
+        for (String[] item : cases) {
+            java.util.List<ImeEngine.Candidate> list = engine.candidates(item[1], 60);
+            // 通路：必须有一条四个字以上的解码候选。
+            ImeEngine.Candidate firstDecoded = null;
+            for (ImeEngine.Candidate candidate : list) {
+                if (candidate.decoded && candidate.word.length() >= 4) {
+                    firstDecoded = candidate;
+                    break;
+                }
+            }
+            assertNotNull("打 " + item[1] + " 必须至少解出一条整句候选，实际：" + wordsOf(list),
+                    firstDecoded);
+        }
+        // 准确度：这几句模型能解对，守一下别退化。
+        String[][] exact = {
+                {"这个方案我觉得不行", "zhegefanganwojuedebuxing"},
+                {"明天我要去公司", "mingtianwoyaoqugongsi"},
+        };
+        for (String[] item : exact) {
+            java.util.Set<String> words = wordsOf(engine.candidates(item[1], 60));
+            assertTrue("打 " + item[1] + " 必须能看到「" + item[0] + "」",
+                    words.contains(item[0]));
+        }
+    }
+
+    /**
+     * 打到最后一个音节还没打完时，也要给出整句预测。
+     *
+     * <p>这是用户要的"边打边猜"：{@code mingtianw} 的 {@code w} 是 wang / wo / wei
+     * 的头，前面 {@code mingtian} 已经完整，用户明摆着在打「明天我……」。
+     * 这一步原来一条解码候选都不给，因为它切不成完整音节、整句分又是负的，
+     * 被整条丢掉，用户看到的只有「名」「敏感」这类半截字。
+     */
+    @Test
+    public void 末尾半截音节也要给出整句预测() throws IOException {
+        ImeEngine engine = newEngineWithModel();
+        java.util.Set<String> words = wordsOf(engine.candidates("mingtianw", 60));
+        assertTrue("打 mingtianw 应该给出「明天我」这类的整句预测，实际：" + words,
+                words.contains("明天我"));
+    }
+
+    /**
+     * 长整句不该占满第一屏：词库词和逐字选要用的单字必须还看得见。
+     *
+     * <p>剪枝修好之后一次能解出几十条完整解，全摆出来会把第一屏撑满
+     * （「鸣天我要去公司」「溟田我要去公司」这类只差第一个字的变体），
+     * 用户连「明」这个单字都翻不到。
+     */
+    @Test
+    public void 长整句不占满第一屏() throws IOException {
+        ImeEngine engine = newEngineWithModel();
+        java.util.List<ImeEngine.Candidate> list = engine.candidates("mingtianwoyaoqugongsi", 60);
+        int sentences = 0;
+        for (int i = 0; i < Math.min(12, list.size()); i++) {
+            if (list.get(i).decoded && list.get(i).word.length() >= 4) {
+                sentences++;
+            }
+        }
+        assertTrue("第一屏最多留 3 条长整句，实际 " + sentences, sentences <= 3);
+        java.util.Set<String> first = wordsOf(list.subList(0, Math.min(12, list.size())));
+        assertTrue("第一屏应该有逐字选要用的单字「明」，实际：" + first, first.contains("明"));
+    }
+
+    /**
      * 已经在词库里有精确命中时，不能让解码器猜的短串来抢位置。
      *
      * <p>这条是上一条的边界。放开解码短串之后实测 `mingtian` 会冒出「名田」「命天」——

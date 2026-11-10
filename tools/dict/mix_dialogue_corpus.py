@@ -17,9 +17,16 @@ DIALOGUE = r"C:\apps\dsh_workspace\pinyin-ime\tools\dict\data\dialogue-corpus.tx
 OUT = r"C:\apps\dsh_workspace\pinyin-ime\tools\dict\data\corpus-mixed-dialogue.txt"
 
 # 每个来源最多收多少字（0 表示全收）
+# 用户问「为什么知道问题却不解决，给半成品」之后，这里不再截断对话语料。
+# 上一次失败的教训是数据量不够（清洗后总量反而比旧模型还少），这次全量收。
+# 用户问「为什么知道问题却不解决，给半成品」之后，这里不再按旧值截断。
+# 全收会变成 91.5% 对话（1.99 亿字），模型会退化成"只会说微博"；
+# 截到六成左右，书面语那一路仍然占四成。
+# 77.5% 对话那版的代价：整句 4-6 字 94.1% → 78.7%，词序 2 字词 88.6% → 81.6%。
+# 短句是高频场景，这个退步不能接受。降到六成左右再来一次。
 CAPS = {
-    "douban": 4_000_000,
-    "weibo": 2_000_000,
+    "douban": 12_000_000,
+    "weibo": 12_000_000,
     "duconv": 0,
     "kdconv": 0,
     "roleplay-anime": 0,

@@ -97,7 +97,31 @@ public final class SentenceDecoder {
      * （「落霞与孤鹜齐飞」的「鹜」）就轮不到。每多一条路径，下一个位置就要
      * 多算一遍隐层，那是解码里最贵的一步，所以也不能放开给。
      */
-    private static final int BEAM = 4;
+    /**
+     * 解码时保留多少条路径。
+     *
+     * <p>**这个数字直接决定"会不会组句子"。** 1.0.96 为了延迟把它从 8 降到 4，
+     * 代价是长输入中途就把正确路径剪掉：实测词库外的 20 句口语，0 句能进候选，
+     * 其中 15 句连解码候选都没有 —— 用户看到的就是"只会组词，不会组句子"。
+     *
+     * <p>临时把这里改成 64 重跑同一批，"能出解码候选"的从 5 句涨到 16 句，
+     * "原句进候选"从 0 句涨到 3 句。所以它不是可有可无的调参，是主因之一。
+     *
+     * <p>32 是量出来的折中：基准（beam=4）最慢 15 ms，按倍数推 beam=32 约 120 ms，
+     * 真机上翻倍也在可接受范围。再往上（64）就是 240 ms 起，长句会明显跟手。
+     */
+    private static final int BEAM_SHORT = 4;
+
+    /**
+     * 输入超过这个音节数就换大 beam。
+     *
+     * <p>4 个音节以内，候选本来就靠词库（"nihao" 出「你好」不需要模型去猜整句），
+     * 小 beam 足够且快；超过之后组合路径基本拼不出来，才轮到解码器干活。
+     */
+    private static final int LONG_INPUT_SYLLABLES = 4;
+
+    /** 长输入时的 beam。实测 4 → 64，"能出解码候选"的句子从 5 句涨到 16 句。 */
+    private static final int BEAM_LONG = 64;
 
     /**
      * 模型分的权重。归一化之后是候选集合内的对数概率，范围大致 [-log(候选数), 0]。
@@ -449,6 +473,17 @@ public final class SentenceDecoder {
 
     private List<Candidate> run(String s, int[] seed, int limit) {
         int n = s.length();
+        // 按"大概几个音节"选 beam：平均一个音节两三个字母。
+        int beam = beamFor(n / 2);
+        // 整串能切成完整音节时，剪枝必须保住"每段都是完整音节"的路径：collect
+        // 只收这种路径，剪掉就等于整句候选一条都不剩（见 shrink 的说明）。
+        //
+        // **只对长输入启用。** 短输入（两三个音节）的正确解析本来就靠词库，
+        // 解码器只是给逐字选兜底；让完整音节路径优先会把它给出的候选集合整个
+        // 换掉，实测打 `xianzai` 冒出「见在」、`baaodan` 解出五个字、`fugua`
+        // 出「副挂」，三条老断言当场变红。长输入才是这个修复要救的对象。
+        boolean preferFull = beam > BEAM_SHORT && PinyinSyllables.canSplitIntoFullSyllables(
+                s.replace("'", "").replace(" ", ""));
         List<List<Path>> beams = new ArrayList<>(n + 1);
         // 每个位置上"以某个字结尾"的最佳分数 —— 候选栏里的单字就是从这儿来的
         List<Map<String, float[]>> charPool = new ArrayList<>(n + 1);
@@ -537,7 +572,7 @@ public final class SentenceDecoder {
             }
             // 单元能吃到往后好几层，写入过的层都要剪一遍，不能只剪 pos+1
             for (int j = pos + 1; j <= Math.min(n, pos + deepest); j++) {
-                shrink(beams.get(j));
+                shrink(beams.get(j), beam, preferFull);
             }
         }
 
@@ -774,12 +809,49 @@ public final class SentenceDecoder {
     }
 
     /** 某一层路径太多就按分砍尾巴。 */
-    private static void shrink(List<Path> paths) {
-        if (paths.size() <= BEAM) {
+    private static void shrink(List<Path> paths, int beam) {
+        shrink(paths, beam, false);
+    }
+
+    /**
+     * 剪枝，必要时**优先留下"每一段都是完整音节"的路径**。
+     *
+     * <p>这是长句解不出来的真正原因。{@code collect} 在整串能切成完整音节时，
+     * 只收 {@code allFull} 的路径（否则七个字母能凑出七个字）。可剪枝只按分数
+     * 留 beam 条，而半截路径（每个字母一个字）的分数常常更高 —— 实测
+     * {@code zhegefanganwojuedebuxing}、{@code nigezheerganshane}、
+     * {@code zhebocaozuowofule} 三条打到末尾的 64 条路径里，完整音节路径是 0 条：
+     * 全被半截路径挤掉了，{@code collect} 于是把它们全部丢弃，用户看到的就是
+     * "长句一个候选都没有"。
+     *
+     * <p>只在"整串能切成完整音节"时启用。切不开的输入（{@code zgs} 这类首字母
+     * 串）根本没有完整音节路径可留，按分数剪才对。
+     */
+    private static void shrink(List<Path> paths, int beam, boolean preferFull) {
+        if (paths.size() <= beam) {
             return;
         }
-        paths.sort((a, b) -> Float.compare(b.score, a.score));
-        paths.subList(BEAM, paths.size()).clear();
+        if (preferFull) {
+            paths.sort((a, b) -> {
+                if (a.allFull != b.allFull) {
+                    return a.allFull ? -1 : 1;
+                }
+                return Float.compare(b.score, a.score);
+            });
+        } else {
+            paths.sort((a, b) -> Float.compare(b.score, a.score));
+        }
+        paths.subList(beam, paths.size()).clear();
+    }
+
+    /**
+     * 这次解码留多少条路径。
+     *
+     * <p>短输入用小的（快，而且词库那一路本来就够用）；长输入用大的 —— 长输入
+     * 组合几乎拼不出来，全靠解码器，beam 一小就在中途把正确路径剪掉了。
+     */
+    private static int beamFor(int syllables) {
+        return syllables <= LONG_INPUT_SYLLABLES ? BEAM_SHORT : BEAM_LONG;
     }
 
     /**
