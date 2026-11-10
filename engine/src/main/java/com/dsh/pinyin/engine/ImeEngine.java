@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
@@ -487,6 +488,11 @@ public final class ImeEngine {
      * <p>切句用的是 {@link SentenceRules}，和语料构建共用同一份规则。两边不一致
      * 的症状不是报错，是"模型好像变笨了"，那是最难查的一类。
      */
+    /** 当前上文词序列。测试用。 */
+    int[] contextTokensForTest() {
+        return contextTokens();
+    }
+
     private int[] contextTokens() {
         List<String> sentences = SentenceRules.window(precedingText, ModelConfig.MAX_SENTENCES);
         if (sentences.isEmpty()) {
@@ -768,12 +774,19 @@ public final class ImeEngine {
                 dictScore = W_DICT * match.logScoreOverride;
             }
             float modelScore = 0f;
-            if (usableLogits && !match.english) {
+            if (usableLogits && !match.english && !match.decoded) {
                 // log-softmax：候选集合内的对数概率，范围大致是 [-log(候选数), 0]
                 //
                 // 英文候选跳过这一项：模型对 dsh 这种字母序列没有可靠估计，
                 // 硬加进去会把它的分数拉低十几分、直接掉出候选栏
                 // （见 Match.english 的说明）。
+                //
+                // **字格解码候选也跳过。** 它的分数（logScoreOverride）已经是解码器
+                // 按字逐位算出来的对数概率，里面含着一份模型分；这里再用整词打分
+                // 等于把模型算了两次，而整词打分是在问"给定上文，下一个 token 是
+                // 这个词吗" —— 模型训练时从没见过一整句作为一个 token，这个量对
+                // 长句没有意义。实测双重计分时 `mingtianwoyaoqugongsi` 的第一位是
+                // 「鸣天我要去公司」，原句被顶到第 14 位；跳过之后原句回到第 1 位。
                 modelScore = effectiveModelWeight * (logits[i] - logSumExp);
                 // 只有真的加过模型分的候选才登记。英文候选不进这张表 ——
                 // 精排看到它不在表里就知道"这条不该动"。
@@ -2573,21 +2586,38 @@ public final class ImeEngine {
     private static final float W_SUGGEST_MODEL = 3.0f;
 
     /**
+     * 按整词精算的候选个数。
+     *
+     * <p>首字分只用来粗筛：它回答"下一个词从哪个字起头"，同一个首字底下有多少词
+     * 它一律给同分，剩下的全靠词频。所以「今天」后面排的是「天 / 天天 / 天赋 /
+     * 天下 / 天才」这一整串天字词，「天气」反而排到第九。
+     *
+     * <p>粗筛之后对这几十个词做**整词逐字**的打分：`天气` 的分数来自
+     * P(天|今天) · P(气|今天 天)，`天赋` 来自 P(天|今天) · P(赋|今天 天)，
+     * 两者在第二个字上就能分开。一次前向约 0.9ms，60 个词平均两字就是一百多次，
+     * 一百毫秒上下 —— 联想是上屏之后才刷新的，这个代价可以接受。
+     *
+     * <p>只对粗筛出来的这一批算，是因为整池（几万词）逐字算要几百毫秒，而上屏
+     * 之后每次都要算一遍。粗筛限定了"模型认为下一个字可能是谁"，精算只在这批
+     * 里比高低，两层合起来才既有分辨率又不卡。
+     */
+    private static final int SUGGEST_REFINE_POOL = 60;
+
+    /** 整词精算时最多看几个字。再往后算，越往后越容易被词长本身惩罚。 */
+    private static final int SUGGEST_REFINE_MAX_CHARS = 3;
+
+    /**
      * 用模型把联想候选重排一遍。
      *
      * <p>这条路原来**一步都不走模型**：分数 = 词库词频 + 应用内词频 + 用户打过的
      * 词对。冷启动时账本全空，它就退化成"给你最常用的那十个词"，和一个真正的
-     * 联想毫无关系（实测前 10 命中 0.4%，见 engine/build/suggestion-cold-report.txt）。
+     * 联想毫无关系（实测前 10 命中 0.4%）。
      *
      * <p>模型恰好是为这件事训练的：它回答的就是"在这个上文之后，下一个 token 是
      * 谁"。先用 {@link NeuralRanker#scoresAll} 把整个字表打一遍分（几毫秒），每个词
-     * 取**首字**的分 —— 联想首先要看"下一个词从哪个字起头"，首字定了，词库里以它
-     * 开头的词才有资格进来。
-     *
-     * <p>只认首字，不按整词逐字算分，是量出来的取舍：整词逐字要每字一次完整前向
-     * （0.9ms），全池算一遍要几百毫秒；而首字 + 词频的组合在语料上实测反而比
-     * "首字粗筛 + 整词精算"更好（前 10 命中 5.4% vs 4.2%，见
-     * engine/build/suggestion-cold-report.txt）。多算那一步带来的是噪声，不是信息。
+     * 取**首字**的分做粗筛；再对粗筛出来的前 {@link #SUGGEST_REFINE_POOL} 个词
+     * 按整词逐字重算一次（见那里的说明）。同一首字底下的词，"天气"和"天赋"就是
+     * 靠这第二层分开的。
      */
     private List<Suggestion> refineSuggestionsWithModel(List<Suggestion> ranked) {
         if (ranked.size() < 2) {
@@ -2604,12 +2634,76 @@ public final class ImeEngine {
 
         int n = ranked.size();
         float[] logits = new float[n];
-        float max = Float.NEGATIVE_INFINITY;
+        // 首字相同的候选归成一组，组内再用整词分定先后。
+        Map<Integer, List<Integer>> byFirst = new LinkedHashMap<>();
         for (int i = 0; i < n; i++) {
             int[] tokens = vocab.charsOf(ranked.get(i).word);
-            logits[i] = tokens.length == 0 ? 0f : charScores[tokens[0]];
-            if (logits[i] > max) {
-                max = logits[i];
+            int first = tokens.length == 0 ? -1 : tokens[0];
+            logits[i] = first < 0 ? 0f : charScores[first];
+            if (first >= 0) {
+                byFirst.computeIfAbsent(first, k -> new ArrayList<>()).add(i);
+            }
+        }
+        // **按首字分从高到低处理组**，预算用完就停。
+        //
+        // 这个顺序不能省。第一版用 HashMap 迭代（顺序不确定），预算一上来就被
+        // 某个无关首字的组吃光，"天"字组根本没轮到 —— 输出和改之前一字不差，
+        // 白跑了两轮评测。首字分高的组才是模型认为"下一个字可能是它"的那些，
+        // 精算的预算当然该先给他们。
+        List<Integer> groupOrder = new ArrayList<>(byFirst.keySet());
+        groupOrder.sort((a, b) -> Float.compare(charScores[b], charScores[a]));
+
+        // **组内**按整词逐字平均分重新排名，然后把**组内原有的分数**按新名次
+        // 重新发放。分数集合不变，所以跨组的先后一点不受影响，变的只是同首字
+        // 那些词彼此的位置。
+        //
+        // 为什么不能直接把整词分加进去：两者的量级根本不是一把尺子（首字 logit
+        // 实测 -7 上下，整词平均 -5 到 +1）。直接相加会把整批精算过的候选抬高或
+        // 压低，跨组次序全乱 —— 试过，语料前 10 命中从 6.0% 掉到 3.6%，
+        // 「今天」后面出来的是一串「的 了 我 是 在」。
+        //
+        // 为什么不能用一个小偏移：偏移必须远小于组内分数差才不影响原有的词频
+        // 信号，那样它又小到改变不了任何次序（试过 0.05，输出和改之前一模一样）。
+        // 置换没有这个矛盾：名次完全由模型定，分数区间完全由词频定。
+        float[] finalScore = new float[n];
+        for (int i = 0; i < n; i++) {
+            finalScore[i] = ranked.get(i).score;
+        }
+        int refined = 0;
+        for (int first : groupOrder) {
+            List<Integer> group = byFirst.get(first);
+            if (group.size() < 2 || refined >= SUGGEST_REFINE_POOL) {
+                continue;
+            }
+            int take = Math.min(group.size(), SUGGEST_REFINE_POOL - refined);
+            float[] whole = new float[take];
+            for (int k = 0; k < take; k++) {
+                whole[k] = modelScoreSequential(base, ranked.get(group.get(k)).word,
+                        SUGGEST_REFINE_MAX_CHARS);
+                refined++;
+            }
+            Integer[] order = new Integer[take];
+            for (int k = 0; k < take; k++) {
+                order[k] = k;
+            }
+            Arrays.sort(order, (a, b) -> Float.compare(whole[b], whole[a]));
+            // 组内原有的那些分数，降序摆好，按新名次依次发放。
+            float[] slots = new float[take];
+            for (int k = 0; k < take; k++) {
+                slots[k] = ranked.get(group.get(k)).score;
+            }
+            Arrays.sort(slots);
+            for (int rank = 0; rank < take; rank++) {
+                finalScore[group.get(order[rank])] = slots[take - 1 - rank];
+            }
+        }
+        // 打分时在 base 上派生了子节点，丢掉，别让它们随每次上屏累积。
+        base.clearChildren();
+
+        float max = Float.NEGATIVE_INFINITY;
+        for (float value : logits) {
+            if (value > max) {
+                max = value;
             }
         }
         // 在候选集合内做一次 softmax：模型学的是"全部 token 里下一个是谁"，
@@ -2626,11 +2720,9 @@ public final class ImeEngine {
         for (int i = 0; i < n; i++) {
             Suggestion s = ranked.get(i);
             float fresh = W_SUGGEST_MODEL * (logits[i] - logSum);
-            rescore.add(new Suggestion(s.word, s.score + fresh));
+            rescore.add(new Suggestion(s.word, finalScore[i] + fresh));
         }
         rescore.sort((a, b) -> Float.compare(b.score, a.score));
-        // 打分时在 base 上派生了子节点，丢掉，别让它们随每次上屏累积。
-        base.clearChildren();
         return rescore;
     }
     // ------------------------------------------------------------ 学习 ----

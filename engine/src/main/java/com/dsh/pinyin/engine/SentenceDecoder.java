@@ -124,6 +124,21 @@ public final class SentenceDecoder {
     private static final int BEAM_LONG = 64;
 
     /**
+     * 长输入（超过 {@link #LONG_INPUT_SYLLABLES} 个音节）解码时模型分打的折扣。
+     *
+     * <p>1.0 是给短输入定的（见 {@link #DEFAULT_MODEL_WEIGHT} 的扫描）。长句的
+     * 对数概率要累加十几个位置，模型每位的微小偏差会一路放大，实测权重 1.0 时
+     * 15 句常见长句里原句只有 1 句排在第一位，其余第一位全是同音字变体
+     * （「鸣天我要去公司」「金天晚上吃什么」「鲵咋这么能吃喝」）。
+     *
+     * <p>打到 0.5 之后：第一候选 5 句、前 3 9 句、不在候选 5 句，都比 1.0 好
+     * （见 engine/build/long-sentence-probe.txt 的权重扫描一节）。长句的对错
+     * 主要看"每个位置的字常不常见、能不能连成词"，模型给的整句相对偏好在这个
+     * 长度上不如字频可靠。
+     */
+    private static final float LONG_INPUT_MODEL_SCALE = 0.5f;
+
+    /**
      * 模型分的权重。归一化之后是候选集合内的对数概率，范围大致 [-log(候选数), 0]。
      *
      * 做成可调的，是为了评估排序质量时能把它调成 0 —— 那就是"没有模型、纯词频"
@@ -484,6 +499,16 @@ public final class SentenceDecoder {
         // 出「副挂」，三条老断言当场变红。长输入才是这个修复要救的对象。
         boolean preferFull = beam > BEAM_SHORT && PinyinSyllables.canSplitIntoFullSyllables(
                 s.replace("'", "").replace(" ", ""));
+        // 长输入的模型分打折。实测权重 1.0 时，长句的第一候选常是同音字变体
+        // （mingtianwoyaoqugongsi 出「鸣天我要去公司」），原句掉到第 2、3 位；
+        // 打到 0.5 之后第一候选从 1 句涨到 5 句、前 3 从 8 句涨到 9 句
+        // （见 engine/build/long-sentence-probe.txt 的权重扫描）。
+        //
+        // 长句对不对，更多取决于"每个位置的字常不常见、能不能成词"，而不是
+        // 模型对整句的相对偏好 —— 长句的对数概率累加到十几项之后，模型的
+        // 微小偏差会被放大成整句排序的翻转。短输入不吃这个折扣。
+        float pathWeight = beam > BEAM_SHORT
+                ? modelWeight * LONG_INPUT_MODEL_SCALE : modelWeight;
         List<List<Path>> beams = new ArrayList<>(n + 1);
         // 每个位置上"以某个字结尾"的最佳分数 —— 候选栏里的单字就是从这儿来的
         List<Map<String, float[]>> charPool = new ArrayList<>(n + 1);
@@ -558,7 +583,7 @@ public final class SentenceDecoder {
                 }
                 Path base = path;
                 for (Unit unit : units) {
-                    float modelPart = modelWeight * unit.meanLogProb(logProb);
+                    float modelPart = pathWeight * unit.meanLogProb(logProb);
                     float add = modelPart + unit.baseScore;
                     Path next = base.append(ranker, unit.text, unit.tokens, add, modelPart, unit.full);
                     beams.get(pos + unit.chars).add(next);

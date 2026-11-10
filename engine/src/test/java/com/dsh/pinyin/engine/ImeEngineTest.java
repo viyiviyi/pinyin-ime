@@ -1204,6 +1204,47 @@ public class ImeEngineTest {
     }
 
     /**
+     * 长句的第一候选就应该是那句原话，而不是同音字变体。
+     *
+     * <p>通路修好之后（见上一条）还剩一个排序问题：解码器一次解出十几条
+     * 只差第一个字的变体，「鸣天我要去公司」「溟田我要去公司」全排在原句前面。
+     * 两个原因，都实测过：
+     *
+     * <ul>
+     *   <li>解码器内部的模型分按 1.0 走，长句的位置一多，模型的微小偏差被
+     *       累加成整句翻转。打到 0.5 之后第一候选从 1 句涨到 5 句。</li>
+     *   <li>整句候选又按整词算了一次模型分 —— 模型训练时从没见过一整句作为
+     *       一个 token，这个量对长句没有意义，等于把模型算了两次。跳过之后
+     *       第一候选从 5 句涨到 9 句（见 engine/build/long-sentence-probe.txt）。</li>
+     * </ul>
+     *
+     * <p>这九句是上面两条改动之后第一候选就对的那批。它们守的是"模型权重和
+     * 计分口径别被改回去"，不是"模型能不能把口语解对"（剩下那些属后者）。
+     */
+    @Test
+    public void 长句的第一候选就是原话() throws IOException {
+        ImeEngine engine = newEngineWithModel();
+        String[][] cases = {
+                {"明天我要去公司", "mingtianwoyaoqugongsi"},
+                {"今天晚上吃什么", "jintianwanshangchishenme"},
+                {"我们明天见面吧", "womenmingtianjianmianba"},
+                {"这个方案我觉得不行", "zhegefanganwojuedebuxing"},
+                {"这也太离谱了吧", "zheyetailipuleba"},
+                {"咱俩谁跟谁啊", "zanliasheigensheia"},
+                {"这波操作我服了", "zhebocaozuowofule"},
+                {"吃完饭再说吧", "chiwanfanzaishuoba"},
+                {"明天见吧老铁", "mingtianjianbalaotie"},
+        };
+        for (String[] item : cases) {
+            java.util.List<ImeEngine.Candidate> list = engine.candidates(item[1], 60);
+            assertFalse("打 " + item[1] + " 不该一个候选都没有", list.isEmpty());
+            assertEquals("打 " + item[1] + " 的第一候选应该是「" + item[0]
+                            + "」，实际：" + wordsOf(list),
+                    item[0], list.get(0).word);
+        }
+    }
+
+    /**
      * 长整句不该占满第一屏：词库词和逐字选要用的单字必须还看得见。
      *
      * <p>剪枝修好之后一次能解出几十条完整解，全摆出来会把第一屏撑满
@@ -1445,6 +1486,32 @@ public class ImeEngineTest {
         assertTrue("连着打过的词对，联想该记住（第 " + before + " 名 → 第 " + after + " 名）",
                 after >= 0 && (before < 0 || after < before));
         assertEquals("刚打过一次的词对，该直接排到第一个", 0, after);
+    }
+
+    /**
+     * 同一个首字底下的词，按整词分排先后，不是按词频。
+     *
+     * <p>用户报的是"联想候选是不是没有用模型来推测"。查下来是：模型确实参与了，
+     * 但只给候选词的**首字**打分 —— 于是「今天」后面排出来的是
+     * 「天 / 天天 / 天赋 / 天下 / 天才 / 天然 / 天生 / 天涯 / 天气 / 天津」，
+     * 名词「天气」排在第九；而第二字是"气"还是"赋"，模型是要看第二个字才说得
+     * 出来的。
+     *
+     * <p>这条钉的是"天气要排在天涯前面"：两者词频接近（8751 vs 一个几千的
+     * 词），差别只能来自模型对第二个字的判断。
+     */
+    @Test
+    public void 同一首字的联想词按整词分排先后() throws IOException {
+        ImeEngine engine = newEngineWithModel();
+        engine.commit("", "今天");
+        List<String> words = suggestionWords(engine.suggestions(15));
+        int weather = words.indexOf("天气");
+        int tianya = words.indexOf("天涯");
+        assertTrue("「天气」该出现在联想里：" + words, weather >= 0);
+        assertTrue("「天涯」该出现在联想里：" + words, tianya >= 0);
+        assertTrue("「今天」之后「天气」该排在「天涯」前面（实际：天气第 "
+                        + (weather + 1) + "、天涯第 " + (tianya + 1) + "）",
+                weather < tianya);
     }
 
     @Test
