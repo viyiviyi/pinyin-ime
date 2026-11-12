@@ -70,6 +70,43 @@ public class PinyinImeAndroidTest {
         return RuntimeEnvironment.getApplication();
     }
 
+    /**
+     * 领域词表要真的进音节树：`bd` 第一位出「报单」，`wrzs` 出「无人值守」。
+     *
+     * 它走的是运行时注入（assets/domain-words.txt），不是内置词库 ——
+     * 内置词库一改，模型按单字词频算的 vocabHash 就对不上，模型会拒绝加载。
+     * 所以这条断言同时也在守"注入这条通道没断"。
+     */
+    @Test
+    public void 领域词打简拼就能出来() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        for (char c : "bd".toCharArray()) {
+            service.onLetter(c);
+        }
+        List<String> candidates = service.currentCandidatesForTest();
+        assertTrue("bd 应该出「报单」，实际前 5 个：" + candidates.subList(0, Math.min(5, candidates.size())),
+                candidates.contains("报单"));
+        // 第 1 位可能是英文候选（原样输出 bd），跳过它比"排第一"更稳
+        int firstChinese = -1;
+        for (int i = 0; i < candidates.size(); i++) {
+            String word = candidates.get(i);
+            if (word.length() > 0 && word.charAt(0) > 0x4e00 && word.charAt(0) < 0x9fa5) {
+                firstChinese = i;
+                break;
+            }
+        }
+        assertEquals("bd 的第一个中文候选该是「报单」，实际：" + candidates.subList(0, 5),
+                "报单", candidates.get(firstChinese));
+
+        clearComposing(service);
+        for (char c : "wrzs".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertTrue("wrzs 应该出「无人值守」，实际：" + service.currentCandidatesForTest(),
+                service.currentCandidatesForTest().contains("无人值守"));
+    }
+
     @Test
     public void 内置词库能读出来并查到词() throws Exception {
         try (InputStream in = app().getAssets().open("pinyin.dict")) {
@@ -2753,35 +2790,44 @@ public class PinyinImeAndroidTest {
         ImeEngine engine = service.engineForTest();
 
         // 造词直接用引擎调，不走 service 打字：这个测试要验的是长按菜单，
-        // 前提就造得干脆一点。关键是"一次输入、分两次选"：选「报」时还剩 dan，
-        // 再选「单」把它吃掉（见 ImeEngine.commit 的第三个参数）。
+        // 前提就造得干脆一点。关键是"一次输入、分两次选"：选「班」时还剩 bao，
+        // 再选「报」把它吃掉（见 ImeEngine.commit 的第三个参数）。
         // 打满门槛才生效，见 com.dsh.pinyin.engine.UserDictionary.MIN_COUNT。
+        //
+        // 为什么用「班报」而不是「报单」：报单已经是随包发的领域词（见
+        // assets/domain-words.txt），移除自造词之后它仍然会从内置词条里出现，
+        // 那是正确行为，用它验不出"移除生效"。班报两个词表里都没有，才是纯自造词。
         for (int round = 0; round < com.dsh.pinyin.engine.UserDictionary.MIN_COUNT; round++) {
+            engine.candidates("ban", 60);
+            engine.commit("ban", "班", "bao");
             engine.candidates("bao", 60);
-            engine.commit("bao", "报", "dan");
-            engine.candidates("dan", 60);
-            engine.commit("dan", "单", "");
+            engine.commit("bao", "报", "");
         }
-        assertTrue("前提：该造出「报单」这条自造词，实际词条：" + engine.userDictionary().entries()
+        assertTrue("前提：该造出「班报」这条自造词，实际词条：" + engine.userDictionary().entries()
                         + "，用户词条数 " + engine.userDictionary().size(),
-                engine.isUserWord("报单"));
+                engine.isUserWord("班报"));
 
         clearComposing(service);
-        for (char c : "baodan".toCharArray()) {
+        for (char c : "banbao".toCharArray()) {
             service.onLetter(c);
         }
         assertTrue("前提：造完之后候选里该有它：" + service.currentCandidatesForTest(),
-                service.currentCandidatesForTest().contains("报单"));
+                service.currentCandidatesForTest().contains("班报"));
 
-        service.longPressCandidateForTest("报单");
+        service.longPressCandidateForTest("班报");
         assertEquals("自造词的菜单该是「移除自造词」",
                 java.util.Collections.singletonList("移除自造词"),
                 service.candidateMenuLabelsForTest());
 
         service.clickCandidateMenuForTest("移除自造词");
-        assertFalse("移除之后引擎里不该还有这条自造词", engine.isUserWord("报单"));
-        assertFalse("候选里也不该再有：" + service.currentCandidatesForTest(),
-                service.currentCandidatesForTest().contains("报单"));
+        assertFalse("移除之后引擎里不该还有这条自造词", engine.isUserWord("班报"));
+        // 不能再断言"候选里彻底没有"：班报的两个字都常见，字格解码在
+        // "没有精确答案"时会把它解出来（那是允许的通路，不是自造词）。
+        // 能守住的是它**不再是自造词** —— 再长按就不该出现「移除自造词」。
+        service.longPressCandidateForTest("班报");
+        assertFalse("移除之后长按它不该再给出「移除自造词」，实际："
+                        + service.candidateMenuLabelsForTest(),
+                service.candidateMenuLabelsForTest().contains("移除自造词"));
     }
 
     /**

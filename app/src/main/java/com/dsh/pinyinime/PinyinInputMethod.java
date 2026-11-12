@@ -876,6 +876,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     // 学习数据读不回来不该拖累打字，干净从头开始就是了
                     Log.w(TAG, "恢复学习数据失败，忽略", e);
                 }
+                try {
+                    loadDomainWords(created);
+                } catch (Exception e) {
+                    // 领域词表读不出来也只是少了几个专业词，不影响正常打字
+                    Log.w(TAG, "领域词表加载失败，忽略", e);
+                }
             }
 
             final ImeEngine ready = created;
@@ -944,6 +950,20 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     private SharedPreferences prefs() {
         return getSharedPreferences(PREFS, MODE_PRIVATE);
+    }
+
+    /**
+     * 把随包发的领域词表注入音节树。
+     *
+     * <p>它不进 pinyin.dict：那个文件一改，模型按单字词频算的 vocabHash 就对不上，
+     * 模型会拒绝加载。领域词全是多字词条，走运行时注入既能被简拼命中，也不用重训。
+     */
+    private void loadDomainWords(ImeEngine target) throws IOException {
+        try (Reader reader = new InputStreamReader(
+                getAssets().open("domain-words.txt"), "UTF-8")) {
+            int count = target.importDomainWords(reader);
+            Log.i(TAG, "领域词表已注入 " + count + " 条");
+        }
     }
 
     private void restoreLearning(ImeEngine target) {

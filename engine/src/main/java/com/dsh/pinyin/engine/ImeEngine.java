@@ -1,5 +1,6 @@
 package com.dsh.pinyin.engine;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
@@ -240,6 +241,13 @@ public final class ImeEngine {
     private final PinyinSegmenter segmenter;
     /** 用户自己长出来的词条。 */
     private final UserDictionary userDict = new UserDictionary();
+    /**
+     * 运行时注入的领域词条，每项是 {拼音, 词, 词频}。
+     *
+     * <p>见 {@link #importDomainWords}：它们不进内置词库（那会让 vocabHash
+     * 对不上、模型拒绝加载），只插进音节树。
+     */
+    private final List<String[]> domainWords = new ArrayList<>();
 
     private final EditTracker editTracker = new EditTracker();
 
@@ -377,6 +385,10 @@ public final class ImeEngine {
         }
         for (UserDictionary.Entry entry : userDict.entries()) {
             trie.insert(entry.pinyin, entry.word, entry.freq());
+        }
+        // 领域词最后插，同词条时它的词频更高，覆盖内置词条的那一份。
+        for (String[] row : domainWords) {
+            trie.insert(row[0], row[1], Integer.parseInt(row[2]));
         }
     }
 
@@ -530,6 +542,63 @@ public final class ImeEngine {
         userDict.load(reader);
         rebuildTrie();
         decoder.invalidate();
+    }
+
+    /**
+     * 注入一份领域词表（每行 `拼音<TAB>词<TAB>词频`）。
+     *
+     * <p>为什么不直接并进 {@code pinyin.dict}：模型的 {@code vocabHash} 是按
+     * **单字**词频算的，而重建词库会重新截断六万条，单字表跟着变，模型当场拒绝
+     * 加载（实测报错 "模型权重和当前 token 表对不上"）。领域词全是多字词条，
+     * 不该碰单字表，所以走这条运行时通道：词进了音节树，简拼和全拼都能查到，
+     * 模型一个权重都不用重训。
+     *
+     * <p>词条插进音节树之后，{@code dict.exact} 查不到它们，但候选池是靠
+     * 音节树命中收进来的（见 {@code addToPool}），所以照常参与排序。
+     * 词频由调用方给，必须高于通用词的常见量级，否则两个字母的简拼底下
+     * 有几百个词，它排不进去。
+     *
+     * @param reader 词表，每行 `拼音<TAB>词<TAB>词频`；行首 # 是注释
+     * @return 实际插进去多少条
+     */
+    public int importDomainWords(Reader reader) throws IOException {
+        List<String[]> rows = new ArrayList<>();
+        BufferedReader in = new BufferedReader(reader);
+        String line;
+        while ((line = in.readLine()) != null) {
+            if (line.isEmpty() || line.charAt(0) == '#') {
+                continue;
+            }
+            String[] parts = line.split("\t", -1);
+            if (parts.length < 3) {
+                continue;
+            }
+            String pinyin = parts[0].trim();
+            String word = parts[1].trim();
+            if (pinyin.isEmpty() || word.isEmpty()) {
+                continue;
+            }
+            int freq;
+            try {
+                freq = Integer.parseInt(parts[2].trim());
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            if (freq <= 0) {
+                continue;
+            }
+            rows.add(new String[]{pinyin, word, String.valueOf(freq)});
+        }
+        domainWords.clear();
+        domainWords.addAll(rows);
+        rebuildTrie();
+        decoder.invalidate();
+        return rows.size();
+    }
+
+    /** 注入过的领域词条数（测试和诊断用）。 */
+    public int domainWordCount() {
+        return domainWords.size();
     }
 
     /** 音节树，给测试和诊断用。 */

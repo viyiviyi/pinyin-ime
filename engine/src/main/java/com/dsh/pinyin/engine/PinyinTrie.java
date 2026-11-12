@@ -407,7 +407,12 @@ public final class PinyinTrie {
             }
             // 多打了一个字母：输入片段比音节长一位，**而且多出来的那个是重复敲的
             // 同一个字母**（konggge 里的 gg）。见 doubledLetterApart 的说明。
-            if (len >= MIN_SUBSTITUTION_LEN && pos + len + 1 <= remaining
+            //
+            // 这条**不受 MIN_SUBSTITUTION_LEN 限制**：那个门槛是给"替换成任意键"
+            // 定的（两个字母的音节换一个就面目全非），而重复字母有独立的强证据
+            // （多出来的字母和相邻字母完全相同），短音节照样成立。
+            // 实测 `keeyi`（可以）就是 ke + e + yi，卡在门槛外就永远出不来。
+            if (pos + len + 1 <= remaining
                     && doubledLetterApart(input, pos, len + 1, syllable)) {
                 walk(child, input, pos + len + 1, syllables + 1, abbrev, errors + 1,
                         maxErrors, errors + 1, visited, visitBudget, complete, partial,
@@ -481,7 +486,16 @@ public final class PinyinTrie {
         int end = pos + inputLen;
         for (int k = pos; k < end; k++) {
             char extra = input.charAt(k);
+            // "重复"的判据要**跨音节边界**看：拇指连击多按一下时，多出来的那个
+            // 字母紧挨着的是上一个音节的末字母，不在这一段的片段里。
+            //
+            // 实测被打回来的三个：woomen（wo|o|men）、niimen（ni|i|men）、
+            // keeyi（ke|e|yi）。多出来的 o/i/e 各自和上一个音节的末字母相同，
+            // 只看片段内部就一个都认不出来，于是「我们」「你们」「可以」全不在
+            // 候选里。加上 pos-1 这一个字符的检查就全中，而 `yidou` 那种
+            // 真打错（i 前面是 y，不相同）依然挡得住。
             boolean repeated = (k > pos && input.charAt(k - 1) == extra)
+                    || (k == pos && pos > 0 && input.charAt(pos - 1) == extra)
                     || (k + 1 < end && input.charAt(k + 1) == extra);
             if (!repeated) {
                 continue;

@@ -316,17 +316,20 @@ public class PinyinTrieTest {
     }
 
     @Test
-    public void 两个字母的音节不参与多打一个字母的容错() {
+    public void 两个字母的音节照样认重复字母() {
         PinyinTrie trie = trieWith("kong'ge", "空格", 500);
-        // 「ge」只有两个字母，多一个少一个就面目全非 —— 那不叫打错，叫瞎猜。
-        // 所以"多打一个字母"只在音节本身够长时才启用（MIN_SUBSTITUTION_LEN）。
+        // 「ge」只有两个字母，**替换**成任意键确实面目全非（那是 MIN_SUBSTITUTION_LEN
+        // 管的事）。但"多出来的是重复敲的同一个字母"有独立证据，短音节也成立：
+        // konggee 就是 kong + ge + 多敲的 e。实测 `keeyi`（可以）正卡在这条上。
         PinyinTrie.Match fuzzyHit = find(trie.match("konggee", 20, 1), "空格");
-        if (fuzzyHit != null) {
-            // 它可能靠"kong 那段漏了个字母"从别的路绕进来，但那样输入没被吃完，
-            // 只能算半截候选，不能算把「空格」打出来了
-            assertFalse("konggee 不该把「空格」算成完整命中", fuzzyHit.complete);
+        assertNotNull("konggee 多敲了一个 e，该认出「空格」", fuzzyHit);
+        assertTrue("而且要把整串吃完才算打出来", fuzzyHit.complete);
+        // 多出来的**不是**重复字母，短音节上不该瞎猜
+        PinyinTrie.Match wrong = find(trie.match("kongxge", 20, 1), "空格");
+        if (wrong != null) {
+            assertFalse("kongxge 里的 x 不是重复字母，不能算完整命中", wrong.complete);
         }
-        // 但漏打一个字母仍然认
+        // 漏打一个字母仍然认
         assertTrue("konge 少了个 g，该认", contains(trie.match("konge", 10, 1), "空格"));
     }
 
@@ -334,6 +337,24 @@ public class PinyinTrieTest {
     public void 多打一个字母能命中() {
         PinyinTrie trie = trieWith("kong'ge", "空格", 500);
         assertTrue("konggge 多打了一个 g", contains(trie.match("konggge", 10, 1), "空格"));
+    }
+
+    /**
+     * 重复的判定要跨音节边界看。
+     *
+     * 用户报的是"打 woomen 出不来我们"。多出来的那个 o 紧挨着的不是本音节
+     * （men）的字母，而是**上一个音节末尾**那个 o —— 只看片段内部的话，
+     * woomen、niimen、keeyi 一个都认不出来。
+     */
+    @Test
+    public void 多打的重复字母跨音节边界也认() {
+        PinyinTrie trie = trieWith("wo'men", "我们", 500);
+        assertTrue("woomen：第二个 o 是上一段那个 o 的连击",
+                containsComplete(trie.match("woomen", 10, 1), "我们"));
+        assertTrue("nimen 打对了更要认",
+                containsComplete(trieWith("ni'men", "你们", 500).match("niimen", 10, 1), "你们"));
+        assertFalse("yidou 里那个 i 前面是 y，不是连击，不该算多敲",
+                containsComplete(trieWith("ye'dou", "也都", 500).match("yidou", 10, 1), "也都"));
     }
 
     @Test
