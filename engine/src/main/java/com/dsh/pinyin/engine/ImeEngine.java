@@ -244,11 +244,17 @@ public final class ImeEngine {
     private final EditTracker editTracker = new EditTracker();
 
     /** 最近上屏的词（连同规范拼音），用来拼出新词条。 */
-    /** 这次输入里已经选掉的内容与它们的拼音；拼音被选完时合成一条自造词。 */
+    /** 连着上屏的字与它们的拼音；凑成多字词条时合成一条自造词。 */
     private final List<String> compositionWords = new ArrayList<>();
     private final List<String> compositionPinyins = new ArrayList<>();
-    /** 这次输入还剩多少拼音没被选掉（去掉分隔符）；null = 当前没有进行中的输入。 */
-    private String compositionRest = null;
+    /** 上一次上屏的时间。累积的边界是它和"拼音被删光"。 */
+    private long compositionLastTime;
+    /** 上一次上屏的字。同一个字连着上屏说明是在重复打同一个词，累积要从头算。 */
+    private String compositionLastWord;
+    /** 刚刚上屏过。紧接其后的空拼音是"选完了"，不是"删光了"。 */
+    private boolean compositionJustCommitted;
+    /** 上一次上屏把整串拼音吃完了（rest 为空）。 */
+    private boolean compositionComplete;
     private long lastCommitTime;
 
     private String packageName = "";
@@ -2736,19 +2742,29 @@ public final class ImeEngine {
     /**
      * Android 层同步过来的"当前还剩多少拼音"。
      *
-     * 只有一件事要用它：**拼音被清空**说明这一次输入结束了 —— 要么已经选完
-     * （那时 {@link #finishComposition} 已经收过尾），要么是用户把拼音删了、
-     * 这次不打算再选。后一种情况下攒到一半的内容必须作废：不然用户把剩下的
-     * 拼音删掉、重新打一遍，新选的字会和上一次的「啥」拼成一个他没打过的词。
+     * <p>自造词的累积**不看"这一串拼音有没有被选完"**（见
+     * {@link #rememberComposition}），但要用它来分辨两件不同的事：
      *
-     * @param composing 当前的拼音串；空串表示一次输入结束了
+     *   · 上屏一个词之后 Android 层报上来的空拼音 —— 那是"这一次输入选完了"，
+     *     攒下的字要留着（用户选「机」之后还要选「班」）；
+     *   · 用户把拼音删光了 —— 那是一次输入放弃，攒下的作废，否则重打一遍会和
+     *     上一次的字拼成一个他没打过的词。
+     *
+     * 两者靠 {@link #compositionJustCommitted} 区分。
+     *
+     * @param composing 当前的拼音串；空串表示这一次输入告一段落
      */
     public void onComposing(String composing) {
-        if (composing == null || composing.isEmpty()) {
-            compositionWords.clear();
-            compositionPinyins.clear();
-            compositionRest = null;
+        if (composing != null && !composing.isEmpty()) {
+            return;
         }
+        if (compositionJustCommitted) {
+            compositionJustCommitted = false;
+            return;
+        }
+        compositionWords.clear();
+        compositionPinyins.clear();
+        compositionLastWord = null;
     }
 
     /**
@@ -2808,6 +2824,10 @@ public final class ImeEngine {
         // 在线学习要在"把这个词接到上文后面"**之前**做：学的那一刻，上文里
         // 不能已经有它自己，否则模型是在抄答案。
         learnFromCommit(word);
+        // 这次上屏把整串拼音吃完了，Android 层会立刻报一个空 composing。那表示
+        // "这一次输入选完了"，不是"用户把拼音删光了" —— 攒下的字要留着，等下一个字。
+        // 反之，如果还有剩下的拼音（rest 非空），之后来的空串就是真删光，要作废。
+        compositionJustCommitted = rest == null || rest.isEmpty();
         rememberComposition(input, rest, word, phoneticPinyin(word, selectedPinyinOf(word)));
         rememberPreceding(word);
         lastCommittedWord = word;
@@ -2885,33 +2905,95 @@ public final class ImeEngine {
      */
     private void rememberComposition(String input, String rest, String word, String pinyin) {
         if (pinyin == null || pinyin.isEmpty()) {
-            // 有字查不到读音，这就没法建词条了。整个攒下的作废 —— 把"查不到读音的
-            // 那个字"跳过去、让前后的字接在一起，会拼出一个用户没打过的假词。
-            compositionWords.clear();
-            compositionPinyins.clear();
-            compositionRest = null;
+            // 这个字查不到读音，建不了带读音的词条。只跳过这一次上屏，前面攒下的不动。
             return;
         }
-        String flatInput = flatPinyin(input);
-        if (compositionRest == null) {
-            // 上一次输入已经收尾了，这是一次新的
+        long now = System.currentTimeMillis();
+        // **累积的边界不看"拼音有没有被选完"。** 用户的原话是：「不要校验拼音是否
+        // 输完整！……我连着选了就是词。」他打 jiban、jb、jiba、jban、jib 之后连着
+        // 选「机」「班」，都该是同一个词；选「机」时候选还可能把整串 jiban 都吃掉，
+        // rest 当场变空，那时候丢掉「机」就永远凑不成「机班」。
+        //
+        // 边界只剩两条：停顿超过 8 秒，或者用户把拼音删光了（见 onComposing）。
+        if (now - compositionLastTime > COMPOUND_WINDOW_MS) {
+            compositionWords.clear();
+            compositionPinyins.clear();
+            compositionLastWord = null;
+        }
+        compositionLastTime = now;
+        // **新的一段从"开始拼一个新词"算起。** 上一次把拼音吃完了（rest 空），这次
+        // 又带着剩下的拼音进来（rest 非空），说明用户删掉重打、开始拼下一个词了；
+        // 上一次留下等合并的单字要扔掉，否则会攒成「单啥」这种跨输入的组合。
+        //
+        // 单字分两次打（「机」一次、「班」一次，两次 rest 都是空）不受这条影响 ——
+        // 那种情况下 rest 一直是空的，正是用户说的"连着选了就是词"。
+        if (!flatPinyin(rest).isEmpty() && compositionComplete) {
+            compositionWords.clear();
+            compositionPinyins.clear();
+            compositionLastWord = null;
+        }
+        compositionComplete = flatPinyin(rest).isEmpty();
+        // **重新开始攒的两种信号：**
+        //
+        //   1. 同一个字连着上屏（「报单」整词连打两遍）；
+        //   2. 这次选的正是攒下的第一个字（「机班」打完紧接着又选「机」）。
+        //
+        // 两种都是"用户又开始打一遍这个词"。不重置就会攒成「报单报单」
+        // 「机班机班」，而「报单」「机班」本身反而永远到不了三次门槛。
+        boolean restart = word.equals(compositionLastWord)
+                || (compositionWords.size() >= 2 && word.equals(compositionWords.get(0)));
+        if (restart) {
             compositionWords.clear();
             compositionPinyins.clear();
         }
-        // **中途改拼音不影响累积**：用户改拼音是为了修正输入，改完仍然是在完成
-        // 这一次输入（用户原话："改拼音后选的肯定算啊，要不然要这个编辑拼音干嘛"）。
-        // 所以这里**不比较**"这次吃掉的拼音接不接得上上一次剩下的" —— 一次输入的
-        // 边界只有两个：拼音被选完（rest 变空），或者拼音被清空（onComposing("")）。
         compositionWords.add(word);
         compositionPinyins.add(pinyin);
-        compositionRest = flatPinyin(rest);
-        if (!compositionRest.isEmpty()) {
-            return;                       // 拼音还没选完，接着攒
+        compositionLastWord = word;
+        if (compositionWords.size() > MAX_USER_WORD_CHARS) {
+            compositionWords.clear();
+            compositionPinyins.clear();
+            compositionLastWord = null;
+            return;
         }
-        finishComposition();
+        String combined = String.join("", compositionWords);
+        String combinedPinyin = String.join("'", compositionPinyins);
+        if (combined.length() > MAX_USER_WORD_CHARS) {
+            compositionWords.clear();
+            compositionPinyins.clear();
+            compositionLastWord = null;
+            return;   // 超过 10 个字就是整句，不记
+        }
+        if (combined.length() < MIN_PHRASE_CHARS) {
+            return;   // 只有一个字，等下一个字来合并
+        }
+        // **只在两种情况下记：这一次输入到此为止，或者这一串短到像个词。**
+        //
+        // 不设后一道闸的话，用户一个字一个字打一整句时，每多选一个字就记一条
+        // 「我的是」「我的是在」「我的是在有」…… 全是跨词边界的碎片，词库很快
+        // 被塞满（实测连打 6 轮就落下 6 条这种）。4 个字以内才是"词"的量级。
+        boolean ended = flatPinyin(rest).isEmpty();
+        if (!ended && combined.length() > MAX_PHRASE_CHARS) {
+            return;
+        }
+        if (!dict.hasExact(combinedPinyin, combined)) {
+            rememberPhrase(combinedPinyin, combined);
+        }
+        // 记完不清空：用户可能接着选「车」，「机班车」是另一条词条。清空会让
+        // 连着选的第 3 个字丢掉前半截。但**这一次输入已经结束**时清空 —— 那一段
+        // 已经完整记下来了，下一个字属于新的一个词。
+        if (ended || combined.length() >= MAX_USER_WORD_CHARS) {
+            compositionWords.clear();
+            compositionPinyins.clear();
+            compositionLastWord = null;
+        }
     }
 
-    /** 去掉拼音串里的分隔符，只留字母（记录累积用的"还剩多少拼音"）。 */
+    /**
+     * 去掉拼音串里的分隔符，只留字母（记录累积用的"还剩多少拼音"）。
+     *
+     * <p>累积已经不看"还剩多少拼音"了（见 {@link #rememberComposition}），这里留着
+     * 是因为别的调用方还要把带撇号的拼音拉平成纯字母。
+     */
     private static String flatPinyin(String pinyin) {
         if (pinyin == null || pinyin.isEmpty()) {
             return "";
@@ -2924,22 +3006,6 @@ public final class ImeEngine {
             }
         }
         return sb.toString();
-    }
-
-    /** 拼音选完了：把这次输入里选中的内容合成一条自造词。 */
-    private void finishComposition() {
-        compositionRest = null;
-        if (compositionWords.isEmpty()) {
-            return;
-        }
-        String combined = String.join("", compositionWords);
-        String combinedPinyin = String.join("'", compositionPinyins);
-        compositionWords.clear();
-        compositionPinyins.clear();
-        if (!isPhraseLength(combined) || dict.hasExact(combinedPinyin, combined)) {
-            return;
-        }
-        rememberPhrase(combinedPinyin, combined);
     }
 
     /**
@@ -3100,8 +3166,19 @@ public final class ImeEngine {
         return editTracker.hasPending();
     }
 
-    /** 自动造出来的短语最多几个汉字 —— 用户给的上限是 10 个字，再长就是整句了。 */
+    /**
+     * 一句话的长度上限（到这儿就是词条的上限了）。
+     */
     private static final int MAX_USER_WORD_CHARS = 10;
+    /**
+     * "短到像个词"的门槛：输入还没选完时，累积到这么长就不再记。
+     *
+     * <p>用户一个字一个字打一整句时，每多一个字都会形成一条更长的组合。不在这里
+     * 截住，词库会被「我的是」「我的是在」「我的是在有」这类跨词碎片塞满
+     * （实测连打 6 轮落下 6 条）。一次输入**结束**（拼音被选完）时不受这条限制，
+     * 那样「落霞与孤鹜齐飞」这种整句短语才记得下来。
+     */
+    private static final int MAX_PHRASE_CHARS = 4;
     /**
      * 自动造出来的短语最少几个汉字。
      *
@@ -3112,8 +3189,8 @@ public final class ImeEngine {
     /**
      * 两次上屏间隔超过这个时间，就不再记"上一个词 → 这个词"的联想关系。
      *
-     * 这里只管**联想账本**。自造词不按时间判，它按"一次输入"判：一次拼音从开始选到
-     * 被选完，中间选中的内容才合成一个词（见 {@link #rememberComposition}）。
+     * 这里只管**联想账本**。自造词**不按时间判**，也不按"这一串拼音有没有被选完"
+     * 判：用户连着选出来的几个字就是那个词（见 {@link #rememberComposition}）。
      * 早先这个常量还兼职管自造词的拼接，那套按"最近几次上屏"聚合的做法会把两次
      * 输入的尾巴和头拼起来造出假词，已经整个去掉了。
      */
@@ -3126,7 +3203,9 @@ public final class ImeEngine {
         editTracker.reset();
         compositionWords.clear();
         compositionPinyins.clear();
-        compositionRest = null;
+        compositionLastTime = 0L;
+        compositionLastWord = null;
+        compositionJustCommitted = false;
         lastCommittedWord = null;
         rebuildTrie();
         decoder.invalidate();
