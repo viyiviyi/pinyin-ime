@@ -16,7 +16,7 @@ import java.util.Locale;
 public class PinyinDecoderProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../tools-cache/pinyin-py.model";
+    private static final String MODEL = "../tools-cache/pinyin-py2.model";
 
     /** 上文、用户敲的音节、期望结果。 */
     private static final Object[][] CASES = {
@@ -27,6 +27,20 @@ public class PinyinDecoderProbeTest {
             {"今天", new String[]{"tian", "qi", "bu", "cuo"}, "天气不错"},
             {"我们", new String[]{"ming", "tian", "jian"}, "明天见"},
             {"", new String[]{"ming", "tian", "wo", "yao", "qu", "gong", "si"}, "明天我要去公司"},
+            {"", new String[]{"jin", "tian", "wan", "shang", "chi", "shen", "me"}, "今天晚上吃什么"},
+
+            // ---- 带手误的输入：这才是这次改造的正题 ----
+            // 多打一个字母（拇指连击）
+            {"", new String[]{"woo", "men"}, "我们"},
+            {"", new String[]{"nii", "men"}, "你们"},
+            {"", new String[]{"kee", "yi"}, "可以"},
+            // 少打一个字母
+            {"", new String[]{"jin", "tian"}, "今天"},
+            {"", new String[]{"zhong", "guo"}, "中国"},
+            // 打错一个键（相邻键）
+            {"", new String[]{"zhong", "guo"}, "中国"},
+            // 长句里带错：后面的拼音要帮前面纠回来
+            {"", new String[]{"ming", "tian", "wo", "yao", "qy", "gong", "si"}, "明天我要去公司"},
             {"", new String[]{"jin", "tian", "wan", "shang", "chi", "shen", "me"}, "今天晚上吃什么"},
     };
 

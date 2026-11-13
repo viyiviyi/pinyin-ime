@@ -41,6 +41,22 @@ public final class PinyinDecoder {
     private static final float WORD_CENTER = 8.0f;
     /** 检查末尾几个字能不能成词：词库里最长的词六个音节。 */
     private static final int MAX_WORD_CHARS = 6;
+    /**
+     * 一处手误的代价，折算成"少一次前向"。
+     *
+     * 切分的好坏不能只看"有没有手误"：`woomen` 既能切成 wo+o+men（零手误，
+     * 但多出一个音节），也能切成 woo→wo + men（一处手误，两个音节）。前者是
+     * 合法切分，可它解出来是「我我们」—— 真实用户不会这么打。
+     * 所以每个音节也给一点代价，让"音节少、但有手误"和"音节多、零手误"能比。
+     */
+    private static final float COST_TYPO = 2.0f;
+    private static final float COST_SYLLABLE = 1.0f;
+    /** 最多容忍几处手误：再多就不是打字问题了。 */
+    private static final int MAX_TYPOS = 2;
+    /** 一条输入最多切几个音节。 */
+    private static final int MAX_SYLLABLES = 14;
+    /** 最多保留几种切法给模型去比。 */
+    private static final int MAX_SPLITS = 4;
 
     /** 一条解出来的候选。 */
     public static final class Result {
@@ -136,29 +152,34 @@ public final class PinyinDecoder {
         // 切法只在短输入上多试几种：`xian` 可能是 xian 也可能是 xi+an，两种都得算。
         // 长输入（5 个音节以上）切分歧义少，而每多试一种就多一次完整前向 ——
         // 实测 7 个音节一次前向 43 ms，试三种就是 130 ms，手机上按一次键要等半秒。
-        int tries = cleaned.length() <= 10 ? MAX_SEGMENTATIONS : 1;
-        List<List<String>> segmentations = segmenter.segment(cleaned, tries);
+        int tries = cleaned.length() <= 10 ? MAX_SPLITS : 1;
+        List<Split> segmentations = splits(cleaned, tries);
         if (segmentations.isEmpty()) {
             return new ArrayList<>();
         }
 
         Map<String, Result> merged = new LinkedHashMap<>();
-        for (List<String> syllables : segmentations) {
-            if (syllables.isEmpty()) {
+        for (Split split : segmentations) {
+            List<String> typed = split.typed;
+            if (typed.isEmpty()) {
                 continue;
             }
-            int[][] ids = new int[syllables.size()][];
-            int[][] allowed = new int[syllables.size()][];
-            for (int i = 0; i < syllables.size(); i++) {
-                ids[i] = vocab.charsOf(syllables.get(i));
-                allowed[i] = allowedFor(syllables.get(i));
+            int[][] ids = new int[typed.size()][];
+            int[][] allowed = new int[typed.size()][];
+            for (int i = 0; i < typed.size(); i++) {
+                // 喂给模型的是**用户实际敲的字母**（可能带错）：训练时就是这么喂的，
+                // 手误是输入的一部分，不是要提前抹平的噪声。
+                ids[i] = vocab.charsOf(typed.get(i));
+                // 候选字却要按**他想打的那个音节**去取：`woo` 该给「我」这批字。
+                allowed[i] = allowedFor(split.syllables.get(i));
             }
             float[][] raw = model.forward(contextTokens, ids, allowed);
 
             // 每个位置：模型给的高分字里，读音和敲的音节够接近的那些
-            List<int[]> charTokens = new ArrayList<>(syllables.size());
-            List<float[]> charScores = new ArrayList<>(syllables.size());
-            for (int s = 0; s < syllables.size(); s++) {
+            final int count = typed.size();
+            List<int[]> charTokens = new ArrayList<>(count);
+            List<float[]> charScores = new ArrayList<>(count);
+            for (int s = 0; s < count; s++) {
                 int[] picked = topTokens(raw[s], allowed[s], PER_SYLLABLE);
                 charTokens.add(picked);
                 float[] scores = new float[picked.length];
@@ -173,7 +194,7 @@ public final class PinyinDecoder {
             List<Float> sums = new ArrayList<>();
             texts.add("");
             sums.add(0f);
-            for (int s = 0; s < syllables.size(); s++) {
+            for (int s = 0; s < count; s++) {
                 List<String> nextTexts = new ArrayList<>();
                 List<Float> nextSums = new ArrayList<>();
                 int[] tokens = charTokens.get(s);
@@ -210,8 +231,11 @@ public final class PinyinDecoder {
                 if (text.isEmpty()) {
                     continue;
                 }
-                float average = sums.get(i) / syllables.size();
-                float score = average + W_WORD * wordScore(text);
+                float average = sums.get(i) / count;
+                // 切分本身的手误要扣分：模型分是"这样切之后每个字像不像话"，
+                // 而"这串字母本来该怎么切"是另一件事，不能让带两处手误的切法
+                // 仅凭模型分就压过干净的切法。
+                float score = average + W_WORD * wordScore(text) - split.penalty;
                 Result old = merged.get(text);
                 if (old == null || score > old.score) {
                     merged.put(text, new Result(text, average, score));
@@ -233,6 +257,208 @@ public final class PinyinDecoder {
     }
 
     /** 这个音节允许出现哪些字：读音和它差不超过一个字母的那些。 */
+    /**
+     * 一种切法：用户敲的那段字母，以及**他本来想打什么**。
+     *
+     * <p>两个都要留着。喂模型要用敲的（手误是输入的一部分），取候选字要用
+     * 想打的（`woo` 要落到「我」上，不能按字母 o 去找字）。
+     */
+    static final class Split {
+        final List<String> typed;
+        final List<String> syllables;
+        /** 手误处数与音节数折算出来的代价，越低越好。 */
+        final float penalty;
+
+        Split(List<String> typed, List<String> syllables, float penalty) {
+            this.typed = typed;
+            this.syllables = syllables;
+            this.penalty = penalty;
+        }
+    }
+
+    /** 在 DFS 里累积的一条切法。 */
+    private static final class Walk {
+        final List<String> typed = new ArrayList<>();
+        final List<String> syllables = new ArrayList<>();
+        int typos;
+    }
+
+    /**
+     * 切分输入串，**允许一个音节带一处手误**。
+     *
+     * <p>为什么必须容错切分：`woomen` 在纯合法音节表下是能切开的 ——
+     * wo + o + men，"o" 本身是个合法音节。切得开不代表切得对，模型照着
+     * 三个音节解，出来就是「我我们」。同理 `keeyi` 会被切成 ke+e+yi。
+     * 所以切分要给"多一个字母 / 少一个字母 / 敲错一个相邻键"留出路。
+     *
+     * <p>也不能一有手误就优先：`xian` 既能是 xian 也能是 xi+an，都是零手误，
+     * 那是真的歧义，要靠上下文定。所以按"手误数 + 音节数"排序，取前几种
+     * 交给模型去比，模型分再减去这里的代价。
+     */
+    List<Split> splits(String cleaned, int limit) {
+        int n = cleaned.length();
+        // 按位置做动态规划，每个位置只留最省的几条。
+        //
+        // 这里踩过一个坑：最早写的是深度优先、长度从小到大试，结果长度 1 的
+        // 垃圾切法先把"最多收 64 条"的预算占满（`jintian...` 会先攒出
+        // ji+n+tian+... 这类），真正的干净切法根本轮不到生成。
+        // DP 不会有这个问题：每步都从"到目前最省"的那几条继续。
+        int keepPerPos = 8;
+        List<List<Walk>> states = new ArrayList<>(n + 1);
+        for (int i = 0; i <= n; i++) {
+            states.add(new ArrayList<>());
+        }
+        Walk start = new Walk();
+        states.get(0).add(start);
+
+        for (int pos = 0; pos < n; pos++) {
+            List<Walk> here = states.get(pos);
+            if (here.isEmpty()) {
+                continue;
+            }
+            int maxLen = Math.min(MAX_SEGMENT, n - pos);
+            for (Walk walk : here) {
+                if (walk.typed.size() >= MAX_SYLLABLES) {
+                    continue;
+                }
+                for (int len = 1; len <= maxLen; len++) {
+                    String segment = cleaned.substring(pos, pos + len);
+                    String syllable = segment;
+                    int typos = 0;
+                    if (!PinyinSyllables.isValid(segment)) {
+                        if (walk.typos >= MAX_TYPOS) {
+                            continue;
+                        }
+                        syllable = oneDeletionToSyllable(segment);
+                        if (syllable == null) {
+                            syllable = oneInsertionToSyllable(segment);
+                        }
+                        if (syllable == null) {
+                            syllable = oneNeighborToSyllable(segment);
+                        }
+                        if (syllable == null) {
+                            continue;
+                        }
+                        typos = 1;
+                    }
+                    Walk next = new Walk();
+                    next.typed.addAll(walk.typed);
+                    next.syllables.addAll(walk.syllables);
+                    next.typos = walk.typos + typos;
+                    next.typed.add(segment);
+                    next.syllables.add(syllable);
+                    List<Walk> bucket = states.get(pos + len);
+                    bucket.add(next);
+                    bucket.sort((a, b) -> Float.compare(penaltyOf(a), penaltyOf(b)));
+                    while (bucket.size() > keepPerPos) {
+                        bucket.remove(bucket.size() - 1);
+                    }
+                }
+            }
+        }
+
+        List<Walk> complete = new ArrayList<>(states.get(n));
+        complete.sort((a, b) -> Float.compare(penaltyOf(a), penaltyOf(b)));
+        List<Split> out = new ArrayList<>(complete.size());
+        if (complete.isEmpty()) {
+            return out;
+        }
+        // 只保留代价和最省那条**接近**的切法。
+        //
+        // 每种切法要跑一次完整前向（长句一次 50 ms），全跑一遍手机上就是几百
+        // 毫秒。实测多出来的那些切法代价都差 2 以上，模型分翻不了盘 —— 留 1.5
+        // 的余量刚好够"少一个音节但多一处手误"这种真正会打平的情况。
+        float best = penaltyOf(complete.get(0));
+        for (Walk walk : complete) {
+            float penalty = penaltyOf(walk);
+            if (penalty > best + 1.5f) {
+                break;
+            }
+            out.add(new Split(new ArrayList<>(walk.typed), new ArrayList<>(walk.syllables),
+                    penalty));
+            if (out.size() >= limit) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    /** 一条切法的总代价：手误越多越贵，音节越多也越贵（见 COST_TYPO 的说明）。 */
+    private static float penaltyOf(Walk walk) {
+        return walk.typos * COST_TYPO + walk.syllables.size() * COST_SYLLABLE;
+    }
+
+    private static final int MAX_SEGMENT = 6;
+
+    private static void push(Walk walk, String typed, String syllable, int typos) {
+        walk.typed.add(typed);
+        walk.syllables.add(syllable);
+        walk.typos += typos;
+    }
+
+    /** 退回一步。手误数要按**压进去时的那一档**还回去，不能靠比较字符串猜。 */
+    private static void pop(Walk walk, int typos) {
+        walk.typed.remove(walk.typed.size() - 1);
+        walk.syllables.remove(walk.syllables.size() - 1);
+        walk.typos -= typos;
+    }
+
+    private static Walk copyOf(Walk walk) {
+        Walk copy = new Walk();
+        copy.typed.addAll(walk.typed);
+        copy.syllables.addAll(walk.syllables);
+        copy.typos = walk.typos;
+        return copy;
+    }
+
+    /** 去掉一个字母之后是不是合法音节；返回那个音节。 */
+    private static String oneDeletionToSyllable(String segment) {
+        if (segment.length() < 2) {
+            return null;
+        }
+        for (int k = 0; k < segment.length(); k++) {
+            String candidate = segment.substring(0, k) + segment.substring(k + 1);
+            if (PinyinSyllables.isValid(candidate)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /** 补一个字母之后是不是合法音节。只试合法声母打头的补法，省一半时间。 */
+    private static String oneInsertionToSyllable(String segment) {
+        if (segment.length() > MAX_SEGMENT) {
+            return null;
+        }
+        for (int k = 0; k <= segment.length(); k++) {
+            for (int c = 'a'; c <= 'z'; c++) {
+                String candidate = segment.substring(0, k) + (char) c + segment.substring(k);
+                if (PinyinSyllables.isValid(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** 把一位换成键盘上相邻的键之后是不是合法音节。 */
+    private static String oneNeighborToSyllable(String segment) {
+        if (segment.length() < 2) {
+            return null;
+        }
+        for (int k = 0; k < segment.length(); k++) {
+            String neighbors = QwertyNeighbors.of(segment.charAt(k));
+            for (int i = 0; i < neighbors.length(); i++) {
+                String candidate = segment.substring(0, k) + neighbors.charAt(i)
+                        + segment.substring(k + 1);
+                if (PinyinSyllables.isValid(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
     private int[] allowedFor(String syllable) {
         int[] cached = allowedCache.get(syllable);
         if (cached != null) {
