@@ -34,6 +34,16 @@ public final class PinyinModel {
     private final int sylId;
 
     private final float[] embed;      // CHARS × DIM
+    /**
+     * 输出矩阵，和字嵌入**分开**。
+     *
+     * <p>v9 是权重绑定的（输出投影直接用 {@code embed}），那让在线学习没法只动
+     * 输出侧：改一个字的输出分数会连带改掉它作为上文被读进来的表示。v10 把它拆开，
+     * 导出时把 E 复制一份，数值上和解绑前完全等价。
+     */
+    private final float[] output;     // CHARS × DIM
+    /** 在线学习改过的行，收键盘时按增量落盘，见 {@link #saveDelta}。 */
+    private final java.util.Set<Integer> changedRows = new java.util.LinkedHashSet<>();
     private final float[][] wq;
     private final float[][] wk;
     private final float[][] wv;
@@ -62,6 +72,7 @@ public final class PinyinModel {
         this.sepId = sepId;
         this.sylId = sylId;
         this.embed = new float[chars * dim];
+        this.output = new float[chars * dim];
         this.wq = new float[layers][dim * dim];
         this.wk = new float[layers][dim * dim];
         this.wv = new float[layers][dim * dim];
@@ -102,8 +113,8 @@ public final class PinyinModel {
             throw new IOException("不是 PYM1 模型文件");
         }
         int version = in.readUnsignedShort();
-        if (version != 9) {
-            throw new IOException("模型版本 " + version + "，这个代码只认 9");
+        if (version != 9 && version != 10) {
+            throw new IOException("模型版本 " + version + "，这个代码只认 9 和 10");
         }
         int chars = in.readInt();
         long hash = in.readLong();
@@ -119,6 +130,12 @@ public final class PinyinModel {
         model.modelHash = hash;
         model.maxSentences = maxSentences;
         readFloats(in, model.embed);
+        if (version >= 10) {
+            readFloats(in, model.output);
+        } else {
+            // v9 是权重绑定：输出矩阵就是 E 的一份副本
+            System.arraycopy(model.embed, 0, model.output, 0, model.embed.length);
+        }
         for (int l = 0; l < layers; l++) {
             readFloats(in, model.wq[l]);
             readFloats(in, model.wk[l]);
@@ -166,6 +183,188 @@ public final class PinyinModel {
     }
 
     /**
+     * 在线学习一步：把某个字在**输出矩阵**里的那一行，往"这个上文 + 这串拼音
+     * 之后该是它"的方向推一点，然后缩回原来的模长。
+     *
+     * <p>只动 {@code output}，{@code embed} 和注意力层一个字节都不碰 —— 理由和老的
+     * 词级模型完全一样：一个字被上屏，说明"在这个上文、这串拼音之后它是对的"，
+     * 那正是输出层该学的东西；嵌入一动，这个字作为上文被读进来时的表示会跟着漂，
+     * 别处的手感被一起改掉。
+     *
+     * <p>推之前记下这一行的模长，推完缩回去。不做的话，反复上屏的字会让它那一行
+     * 一路变长，最后它给什么上文都打高分，把别的手感全压死。
+     *
+     * @param hidden  该音节结束位置那一行的隐状态（{@link #forwardHidden} 给的）
+     * @param token   上屏的那个字
+     * @param rate    步长
+     */
+    public void learn(float[] hidden, int token, float rate) {
+        if (hidden == null || token < 0 || token >= chars || rate <= 0f) {
+            return;
+        }
+        int base = token * dim;
+        double before = 0;
+        for (int i = 0; i < dim; i++) {
+            double v = output[base + i];
+            before += v * v;
+        }
+        before = Math.sqrt(before);
+        for (int i = 0; i < dim; i++) {
+            output[base + i] += rate * hidden[i];
+        }
+        double after = 0;
+        for (int i = 0; i < dim; i++) {
+            double v = output[base + i];
+            after += v * v;
+        }
+        after = Math.sqrt(after);
+        if (before > 1e-6 && after > 1e-6) {
+            float scale = (float) (before / after);
+            for (int i = 0; i < dim; i++) {
+                output[base + i] *= scale;
+            }
+        }
+        changedRows.add(token);
+    }
+
+    /**
+     * 前向，但把每个音节结束位置的隐状态交出来（给在线学习用）。
+     *
+     * <p>和 {@link #forward(int[], int[][])} 的区别只是不做投影回字表：在线学习
+     * 要的是隐状态本身，拿它去更新输出矩阵，不需要那 7000 次点积。
+     */
+    public float[][] forwardHidden(int[] contextTokens, int[][] syllableIds) {
+        int[][] built = buildIds(contextTokens, syllableIds);
+        float[][] hidden = runLayers(built[0]);
+        int[] labelAt = built[1];
+        float[][] rows = new float[labelAt.length][];
+        for (int s = 0; s < labelAt.length; s++) {
+            rows[s] = hidden[labelAt[s]];
+        }
+        return rows;
+    }
+
+    /** 拼输入序列，同时记下每个音节结束标记在序列里的位置。 */
+    private int[][] buildIds(int[] contextTokens, int[][] syllableIds) {
+        int syllables = syllableIds.length;
+        int length = contextTokens.length + 1;
+        for (int[] letters : syllableIds) {
+            length += letters.length + 1;
+        }
+        int[] ids = new int[length];
+        int[] labelAt = new int[syllables];
+        int at = 0;
+        for (int token : contextTokens) {
+            ids[at++] = token;
+        }
+        ids[at++] = sepId;
+        for (int s = 0; s < syllables; s++) {
+            for (int letter : syllableIds[s]) {
+                ids[at++] = letter;
+            }
+            ids[at++] = sylId;
+            labelAt[s] = at - 1;
+        }
+        return new int[][]{ids, labelAt};
+    }
+
+    /** 在线学习改过哪些行（字 token 下标）。 */
+    public java.util.Set<Integer> changedRows() {
+        return changedRows;
+    }
+
+    public void clearChangedRows() {
+        changedRows.clear();
+    }
+
+    public int outputRows() {
+        return chars;
+    }
+
+    /** 取一行输出矩阵；越界返回 false。 */
+    public boolean outputRow(int token, float[] into) {
+        if (token < 0 || token >= chars || into == null || into.length < dim) {
+            return false;
+        }
+        System.arraycopy(output, token * dim, into, 0, dim);
+        return true;
+    }
+
+    public void setOutputRow(int token, float[] row) {
+        if (token < 0 || token >= chars || row == null || row.length < dim) {
+            return;
+        }
+        System.arraycopy(row, 0, output, token * dim, dim);
+    }
+
+    /**
+     * 把学到的行按增量写出（格式和 {@link OnlineModelStore} 一样）。
+     *
+     * <p>只写改动过的行：一次上屏改一行 832 字节，整份模型是 17 MB，差两个数量级。
+     */
+    public int saveDelta(java.io.OutputStream rawOut) throws java.io.IOException {
+        int[] sorted = changedRows.stream().mapToInt(Integer::intValue).sorted().toArray();
+        java.io.DataOutputStream out = new java.io.DataOutputStream(
+                new java.io.BufferedOutputStream(rawOut, 1 << 13));
+        out.write(OnlineModelStore.DELTA_MAGIC);
+        out.writeShort(OnlineModelStore.DELTA_VERSION);
+        out.writeInt(sorted.length);
+        float[] row = new float[dim];
+        int written = 0;
+        for (int token : sorted) {
+            if (!outputRow(token, row)) {
+                continue;
+            }
+            out.writeInt(token);
+            for (float value : row) {
+                out.writeInt(Float.floatToIntBits(value));
+            }
+            written++;
+        }
+        out.flush();
+        return written;
+    }
+
+    /** 读回增量并覆盖。文件坏了、被截断、空的，一律当"没学过"，不让输入法起不来。 */
+    public int loadDelta(java.io.InputStream rawIn) throws java.io.IOException {
+        java.io.DataInputStream in = new java.io.DataInputStream(
+                new java.io.BufferedInputStream(rawIn, 1 << 13));
+        try {
+            return readDelta(in);
+        } catch (java.io.EOFException truncated) {
+            return 0;
+        }
+    }
+
+    private int readDelta(java.io.DataInputStream in) throws java.io.IOException {
+        for (byte b : OnlineModelStore.DELTA_MAGIC) {
+            if (in.readByte() != b) {
+                return 0;
+            }
+        }
+        if (in.readShort() != OnlineModelStore.DELTA_VERSION) {
+            return 0;
+        }
+        int count = in.readInt();
+        if (count < 0 || count > chars) {
+            return 0;
+        }
+        float[] row = new float[dim];
+        int applied = 0;
+        for (int i = 0; i < count; i++) {
+            int token = in.readInt();
+            for (int j = 0; j < dim; j++) {
+                row[j] = Float.intBitsToFloat(in.readInt());
+            }
+            if (token >= 0 && token < chars) {
+                setOutputRow(token, row);
+                applied++;
+            }
+        }
+        return applied;
+    }
+
+    /**
      * 一次前向，返回每个音节的汉字分布。
      *
      * @param contextTokens 已上屏的汉字 id（可以为空）
@@ -202,7 +401,7 @@ public final class PinyinModel {
                 int base = v * dim;
                 float sum = 0f;
                 for (int i = 0; i < dim; i++) {
-                    sum += embed[base + i] * hidden[row][i];
+                    sum += output[base + i] * hidden[row][i];
                 }
                 out[s][v] = sum;
             }
@@ -257,7 +456,7 @@ public final class PinyinModel {
                 int base = v * dim;
                 float sum = 0f;
                 for (int i = 0; i < dim; i++) {
-                    sum += embed[base + i] * h[i];
+                    sum += output[base + i] * h[i];
                 }
                 result[k] = sum;
             }

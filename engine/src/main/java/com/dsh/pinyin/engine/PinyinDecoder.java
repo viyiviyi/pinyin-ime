@@ -130,6 +130,132 @@ public final class PinyinDecoder {
         }
     }
 
+    /**
+     * 让模型学一步：喂"这次敲的那串字母"，把上屏的每个字推上去。
+     *
+     * <p>字母按**上屏字的读音长度**分段，而不是重新切分：这次输入最终被用户
+     * 认可成了这几个字，那几个字就是这串字母的正确切分，不需要再猜一遍。
+     * 长度对不上（用户是拼起来选的、或者字数比音节多）就整步跳过 —— 有一次
+     * 对齐错了，会把错的东西教给模型。
+     *
+     * <p>敲错的字母**照原样喂**。这正是要学的东西：训练时手误是输入的一部分，
+     * 不能在这里先抹平。
+     *
+     * @param typed    用户敲的原始字母串（可能带错，可能带撇号）
+     * @param tokens   上屏的每个字的 token
+     * @param context  已上屏的上文 token（不含这次的字）
+     * @param rate     步长
+     * @return 学了几步；对齐失败返回 0
+     */
+    public int learn(String typed, int[] tokens, int[] context, float rate) {
+        if (typed == null || tokens == null || tokens.length == 0) {
+            return 0;
+        }
+        String cleaned = typed.replace("'", "").toLowerCase(java.util.Locale.ROOT);
+        if (cleaned.isEmpty()) {
+            return 0;
+        }
+        // 每个字的读音
+        String[] readings = new String[tokens.length];
+        int total = 0;
+        for (int i = 0; i < tokens.length; i++) {
+            String reading = this.reading[tokens[i]];
+            if (reading == null || reading.isEmpty()) {
+                return 0;
+            }
+            readings[i] = reading;
+            total += reading.length();
+        }
+        // 长度**不必相等**：用户多敲一个字母（woomen）、少敲一个（womn）都是要学
+        // 的样本 —— 那正是"越用越会纠错"的来源。允许每个音节上下浮动一个字符。
+        int[] lengths = alignLengths(cleaned, readings);
+        if (lengths == null) {
+            return 0;
+        }
+        int[][] ids = new int[tokens.length][];
+        int at = 0;
+        for (int i = 0; i < tokens.length; i++) {
+            ids[i] = vocab.charsOf(cleaned.substring(at, at + lengths[i]));
+            at += lengths[i];
+        }
+        float[][] hidden = model.forwardHidden(context == null ? new int[0] : context, ids);
+        for (int i = 0; i < tokens.length; i++) {
+            model.learn(hidden[i], tokens[i], rate);
+        }
+        return tokens.length;
+    }
+
+    /**
+     * 把敲出来的字母串对齐到每个字的读音上，返回每段该吃几个字符。
+     *
+     * <p>允许每段比读音**多或少一个**字符（多敲、少敲、敲错一个键都是这样），
+     * 优先取"正好相等"的切法。整体长度差超过音节数就不认 —— 那已经不是手误，
+     * 是别的输入（组合候选、整句解码），硬学只会教错。
+     *
+     * @return 每段长度；对不齐返回 null
+     */
+    private static int[] alignLengths(String typed, String[] readings) {
+        int syllables = readings.length;
+        int diff = typed.length();
+        for (String reading : readings) {
+            diff -= reading.length();
+        }
+        if (Math.abs(diff) > syllables) {
+            return null;
+        }
+        int[] lengths = new int[syllables];
+        // 先按"正好相等"分，多出来的/不够的份额留给最长的那个音节 ——
+        // 手误大多落在长音节上（zhong、chuang），短的（a、e）没什么可错的。
+        for (int i = 0; i < syllables; i++) {
+            lengths[i] = readings[i].length();
+        }
+        int extra = diff;
+        while (extra > 0) {
+            int best = -1;
+            for (int i = 0; i < syllables; i++) {
+                if (lengths[i] < readings[i].length() + 1
+                        && (best < 0 || lengths[i] - readings[i].length()
+                            < lengths[best] - readings[best].length())) {
+                    best = i;
+                }
+            }
+            if (best < 0) {
+                return null;
+            }
+            lengths[best]++;
+            extra--;
+        }
+        while (extra < 0) {
+            int best = -1;
+            for (int i = 0; i < syllables; i++) {
+                if (lengths[i] > 1 && lengths[i] > readings[i].length() - 1
+                        && (best < 0 || lengths[i] - readings[i].length()
+                            > lengths[best] - readings[best].length())) {
+                    best = i;
+                }
+            }
+            if (best < 0) {
+                return null;
+            }
+            lengths[best]--;
+            extra++;
+        }
+        for (int i = 0; i < syllables; i++) {
+            if (lengths[i] <= 0) {
+                return null;
+            }
+        }
+        return lengths;
+    }
+
+    /**
+     * 在线学习用的步长。
+     *
+     * <p>比老模型的 0.05 小：这里是**字级**更新，一个字在字表里只有一行，
+     * 用同样的步长会让刚上屏的字立刻压过所有同音字，打一次就"学了就忘"。
+     */
+    public static final float LEARN_RATE = 0.02f;
+
     public PinyinModel model() {
         return model;
     }

@@ -29,8 +29,11 @@ import java.util.Set;
  */
 public final class OnlineModelStore {
 
-    private static final byte[] MAGIC = {'P', 'Y', 'D', '1'};
-    private static final int VERSION = 1;
+    static final byte[] DELTA_MAGIC = {'P', 'Y', 'D', '1'};
+    static final int DELTA_VERSION = 1;
+
+    private static final byte[] MAGIC = DELTA_MAGIC;
+    private static final int VERSION = DELTA_VERSION;
 
     /**
      * 把改动过的行写出去。

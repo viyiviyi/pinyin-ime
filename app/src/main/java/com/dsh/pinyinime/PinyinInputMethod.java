@@ -130,6 +130,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 被读（见 openModelInput），下次清数据会一起清掉。
      */
     private static final String FILE_MODEL_DELTA = "model.delta";
+    /**
+     * 拼音模型学到的增量，和上面那份分开存。
+     *
+     * <p>两者改动的是各自的输出层：老模型按词级字表分行，新模型按拼音模型字表
+     * 分行，行号含义不一样，混在一个文件里读回来会互相覆盖。
+     */
+    private static final String FILE_PINYIN_DELTA = "pinyin.delta";
     private static final String FILE_CLIPBOARD = "clipboard.txt";
     /**
      * 收藏单独一个文件。
@@ -894,6 +901,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 }
                 try {
                     attachPinyinModel(created);
+                    loadPinyinDelta(created);
                 } catch (Exception e) {
                     // 带拼音的模型读不出来不影响打字，退回原来的字格解码
                     Log.w(TAG, "拼音模型加载失败，退回字格解码", e);
@@ -1142,6 +1150,57 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * <p>写法和原来一样绕一步临时文件再改名：写到一半被杀会留下半截文件，
      * 下次启动读到它就完蛋了。改名在同一个目录里是原子的。
      */
+    /**
+     * 拼音模型的增量。学到的东西只有输出层那几行，一次上屏十几行封顶。
+     *
+     * <p>和 {@link #saveModelDelta} 同一个时机（收起键盘、切走输入框），不在打字
+     * 过程中写盘 —— 一次上屏就写一次会把闪存写成筛子。
+     */
+    private void savePinyinDelta(ImeEngine target) {
+        final File file = new File(getFilesDir(), FILE_PINYIN_DELTA);
+        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+        try {
+            int rows;
+            try (OutputStream out = new FileOutputStream(tmp)) {
+                rows = target.savePinyinDelta(out);
+            }
+            if (rows == 0) {
+                if (tmp.exists() && !tmp.delete()) {
+                    Log.w(TAG, "空拼音增量删不掉，忽略");
+                }
+                return;
+            }
+            if (!tmp.renameTo(file)) {
+                Log.w(TAG, "拼音增量改名失败，这次不存");
+            } else {
+                Log.i(TAG, "拼音模型增量已保存 " + rows + " 行");
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "拼音增量保存失败", e);
+            if (tmp.exists() && !tmp.delete()) {
+                Log.w(TAG, "临时文件删不掉，忽略");
+            }
+        }
+    }
+
+    /**
+     * 把拼音模型学到的增量覆盖回模型。
+     *
+     * <p>必须在模型挂载**之后**调用：没有模型就没有输出层可覆盖。
+     */
+    private void loadPinyinDelta(ImeEngine target) {
+        File delta = new File(getFilesDir(), FILE_PINYIN_DELTA);
+        if (!delta.isFile()) {
+            return;
+        }
+        try (InputStream in = new FileInputStream(delta)) {
+            int applied = target.loadPinyinDelta(in);
+            Log.i(TAG, "拼音模型的增量已覆盖 " + applied + " 行");
+        } catch (IOException e) {
+            Log.w(TAG, "拼音模型增量读不出来，用出厂权重", e);
+        }
+    }
+
     private void saveModelDelta() {
         final ImeEngine target = engine;
         if (target == null) {
@@ -1167,6 +1226,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 } else {
                     Log.i(TAG, "在线学习增量已保存 " + rows + " 行");
                 }
+                savePinyinDelta(target);
             } catch (IOException e) {
                 Log.w(TAG, "在线学习增量保存失败", e);
             }

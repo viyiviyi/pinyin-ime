@@ -648,6 +648,33 @@ public final class ImeEngine {
         return written;
     }
 
+    /**
+     * 新模型（带拼音的那个）的增量保存。
+     *
+     * <p>和老模型分开存：两者改动的是各自的输出层，行号含义不一样（一个按词级
+     * 字表，一个按拼音模型字表），混在一个文件里读回来会互相覆盖。
+     *
+     * @return 写了多少行；没学到东西返回 0（调用方据此决定不落盘）
+     */
+    public int savePinyinDelta(OutputStream rawOut) throws IOException {
+        if (pinyinDecoderForSave == null || pinyinDecoderForSave.changedRows().isEmpty()) {
+            return 0;
+        }
+        int written = pinyinDecoderForSave.saveDelta(rawOut);
+        pinyinDecoderForSave.clearChangedRows();
+        return written;
+    }
+
+    /** 新模型学到的增量，启动时覆盖到出厂权重上。 */
+    public int loadPinyinDelta(InputStream in) throws IOException {
+        if (pinyinDecoderForSave == null) {
+            return 0;
+        }
+        int applied = pinyinDecoderForSave.loadDelta(in);
+        pinyinDecoderForSave.clearChangedRows();
+        return applied;
+    }
+
     /** 音节树，给测试和诊断用。 */
     public PinyinTrie trie() {
         return trie;
@@ -659,6 +686,11 @@ public final class ImeEngine {
 
     public AppSlots appSlots() {
         return appSlots;
+    }
+
+    /** 带拼音的解码器，给测试和诊断用；没挂模型时是 null。 */
+    public PinyinDecoder pinyinDecoderForTest() {
+        return pinyinDecoder;
     }
 
     public Vocabulary vocabulary() {
@@ -2985,6 +3017,10 @@ public final class ImeEngine {
         // 在线学习要在"把这个词接到上文后面"**之前**做：学的那一刻，上文里
         // 不能已经有它自己，否则模型是在抄答案。
         learnFromCommit(word);
+        // 新模型也学一步：它看到的是"上文 + 刚敲的那串拼音"，学的是同一件事。
+        // 老模型学的是"这两个词连起来顺不顺"，新模型学的是"这串拼音该出什么字"，
+        // 纠错能力在后者身上，所以要分别喂。
+        learnPinyinFromCommit(input, word);
         // 这次上屏把整串拼音吃完了，Android 层会立刻报一个空 composing。那表示
         // "这一次输入选完了"，不是"用户把拼音删光了" —— 攒下的字要留着，等下一个字。
         // 反之，如果还有剩下的拼音（rest 非空），之后来的空串就是真删光，要作废。
@@ -3212,6 +3248,31 @@ public final class ImeEngine {
      * 状态。1.0.78 把在线训练整个砍掉，是因为当时嵌入和输出绑在一起、动输出
      * 等于动整张嵌入表；1.0.84 解绑之后这件事才重新变得便宜。
      */
+    /**
+     * 让带拼音的模型学一步：喂进"上文 + 这次敲的拼音"，把上屏的字推上去。
+     *
+     * <p>和 {@link #learnFromCommit} 的区别是它带拼音。用户敲错了也照样喂 ——
+     * 训练时手误就是输入的一部分，语音模型要学的正是"这串带错的字母该出什么字"。
+     *
+     * <p>没有拼音输入（从联想里点的词）就不学：那时不存在"拼音到字"的对应关系，
+     * 硬塞一个空拼音进去等于教模型"空字符串对应这个词"。
+     */
+    private void learnPinyinFromCommit(String input, String word) {
+        if (pinyinDecoderForSave == null || input == null || input.isEmpty()
+                || word == null || word.isEmpty()) {
+            return;
+        }
+        // 只学"这次上屏吃掉的"那部分拼音，和候选里显示的一致
+        String typed = input;
+        int[] tokens = vocab.charsOf(word);
+        if (tokens.length == 0) {
+            return;
+        }
+        if (pinyinDecoder != null) {
+            pinyinDecoder.learn(typed, tokens, contextTokens(), PinyinDecoder.LEARN_RATE);
+        }
+    }
+
     private void learnFromCommit(String word) {
         if (word == null || word.isEmpty()) {
             return;

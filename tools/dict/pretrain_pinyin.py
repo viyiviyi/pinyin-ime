@@ -629,28 +629,38 @@ def main():
 
 def write_model(path, state, tokens, cfg, layers, sep_id, syl_id, word_pinyin, char_pinyin):
     """
-    新格式 v9（旧的是 v8）。
+    格式 v10（旧的是 v9）。
 
-    和 v8 的区别：多了两个标记槽位的语义（分隔符 / 音节边界），并且模型是双向的。
-    布局本身沿用 v8 的权重顺序，只是版本号变了 —— 旧模型读 v9 会直接拒绝。
+    v9 → v10 只多了一样东西：**独立的输出矩阵 O**。
+
+    v9 的输出投影直接复用字嵌入 E（权重绑定），于是"在线学习"想改一个字的输出
+    分数就会连带改掉它作为上文被读进来的表示 —— 那是两件事。解绑之后手机上只动
+    O 的那几行，E 一个字节都不碰（这一套在老的词级模型上已经验证过，见
+    ModelConfig 的说明）。导出时把 E 复制一份当 O，数值上和解绑前完全等价，
+    所以这条不需要重训。
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with io.open(path, 'wb') as f:
         f.write(b'PYM1')
-        f.write(struct.pack('>H', 9))
+        f.write(struct.pack('>H', 10))
         f.write(struct.pack('>i', cfg['CHARS']))
         f.write(struct.pack('>q', tokens_hash(tokens)))
         f.write(struct.pack('>i', int(cfg['MAX_SENTENCES'])))
         f.write(struct.pack('>i', layers))
         f.write(struct.pack('>i', sep_id))
         f.write(struct.pack('>i', syl_id))
-        order = ['E']
+        order = ['E', 'O']
         for l in range(layers):
             order += ['Wq%d' % l, 'Wk%d' % l, 'Wv%d' % l, 'Wo%d' % l,
                       'Wf1%d' % l, 'Wf2%d' % l,
                       'ln1_g%d' % l, 'ln1_b%d' % l,
                       'ln2_g%d' % l, 'ln2_b%d' % l]
         order += ['lnf_g', 'lnf_b']
+        if 'O' not in state:
+            # 检查点里没有独立的输出矩阵（v9 及以前的训练）：把 E 复制一份。
+            # 数值上和绑定完全等价，所以不需要重训。
+            state = dict(state)
+            state['O'] = state['E']
         for name in order:
             f.write(state[name].detach().to(torch.float32).cpu().numpy().tobytes())
     print('  %s  (%.1f MB)' % (path, os.path.getsize(path) / 1048576.0))
