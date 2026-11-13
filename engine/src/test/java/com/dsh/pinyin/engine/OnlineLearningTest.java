@@ -124,6 +124,47 @@ public class OnlineLearningTest {
         assertTrue("上屏「天气」之后输出矩阵该被推过一次", changed);
     }
 
+
+    /**
+     * 增量保存：只写改动过的行，体积在 KB 级；读回来能覆盖上去。
+     *
+     * 这条守的是"收键盘时才保存"能不能成立 —— 整份模型 17.1 MB，一次上屏
+     * 只改一行 832 字节，整份重写是纯浪费。也守"出厂权重不被写坏"：
+     * 增量文件是单独的，删掉它就等于忘掉学到的。
+     */
+    @Test
+    public void 增量保存只写改动过的行() throws IOException {
+        ImeEngine engine = newEngine();
+        engine.commit("jintian", "今天", "");
+        engine.commit("tianqi", "天气", "");
+
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+        int rows = engine.saveOnlineDelta(buffer);
+        assertTrue("学了两句之后该有改动过的行，实际 " + rows, rows > 0);
+        byte[] delta = buffer.toByteArray();
+        assertTrue("增量该是 KB 级，实际 " + delta.length + " 字节", delta.length < 64 * 1024);
+        assertTrue("而且远小于整份模型 " + delta.length, delta.length < 17_000_000 / 10);
+
+        // 再存一次应该是 0 行：改过的行标记被清掉了，不重复写
+        java.io.ByteArrayOutputStream again = new java.io.ByteArrayOutputStream();
+        assertEquals("没有新改动就不该再写", 0, engine.saveOnlineDelta(again));
+
+        // 读回到一份新引擎上，被学过的行要真的变
+        ImeEngine fresh = newEngine();
+        float[] before = fresh.ranker().outputWeights().clone();
+        int applied = OnlineModelStore.load(fresh.ranker(),
+                new java.io.ByteArrayInputStream(delta));
+        assertEquals("读回的行数该和写出去的一致", rows, applied);
+        float[] after = fresh.ranker().outputWeights();
+        int changed = 0;
+        for (int i = 0; i < before.length; i++) {
+            if (before[i] != after[i]) {
+                changed++;
+            }
+        }
+        assertEquals("变动的浮点数该正好等于 行数 × DIM", rows * ModelConfig.DIM, changed);
+    }
+
     private static double norm(float[] weights, int token) {
         double sum = 0;
         int base = token * ModelConfig.DIM;

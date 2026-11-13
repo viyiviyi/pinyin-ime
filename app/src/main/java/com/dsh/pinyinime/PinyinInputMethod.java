@@ -556,6 +556,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 用户收起键盘之后多半会离开这个应用，甚至锁屏；只剩 3 秒的定时器
         // 很可能根本没机会跑到，学到的东西就丢了。
         saveNow();
+        saveModelDelta();
         dismissComposingPopup();
         hideReplacePopup();
         // 语音浮层和录音也要跟着收：窗口都没了，浮层会留在屏幕上无处可去
@@ -800,6 +801,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     public void onFinishInput() {
         handler.removeCallbacks(saveTask);
         saveNow();
+        // 切到别的输入法也算"这一轮结束"，学到的东西得跟着落盘
+        saveModelDelta();
         super.onFinishInput();
     }
 
@@ -1114,7 +1117,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                         new FileOutputStream(userDictFile), "UTF-8")) {
                     target.userDictionary().save(writer);
                 }
-                writeModelAtomically(target, new File(getFilesDir(), FILE_MODEL));
                 try (Writer writer = new OutputStreamWriter(
                         new FileOutputStream(clipboardFile), "UTF-8")) {
                     clipboardHistory.save(writer);
@@ -1130,36 +1132,50 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }, "ime-engine-save").start();
     }
 
+    /**
+     * 把在线学到的模型改动写盘。**只在收起键盘时调用。**
+     *
+     * <p>为什么不跟着那 3 秒防抖一起存：模型这一份是"越用越懂你的输入习惯"的
+     * 全部成果，每次上屏都会动到它，但真正变动的只有输出矩阵里的一行 832 字节。
+     * 用户给的口径是"收起键盘时才保存"—— 那时写一次，量小、不丢、也不打扰打字。
+     *
+     * <p>写法和原来一样绕一步临时文件再改名：写到一半被杀会留下半截文件，
+     * 下次启动读到它就完蛋了。改名在同一个目录里是原子的。
+     */
+    private void saveModelDelta() {
+        final ImeEngine target = engine;
+        if (target == null) {
+            return;
+        }
+        final File file = new File(getFilesDir(), FILE_MODEL_DELTA);
+        new Thread(() -> {
+            File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+            try {
+                int rows;
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    rows = target.saveOnlineDelta(out);
+                }
+                if (rows == 0) {
+                    // 没有改动就不动磁盘：删掉临时文件，别留下一个空壳
+                    if (tmp.exists() && !tmp.delete()) {
+                        Log.w(TAG, "空增量文件删不掉，忽略");
+                    }
+                    return;
+                }
+                if (!tmp.renameTo(file)) {
+                    Log.w(TAG, "增量改名失败，这次不存");
+                } else {
+                    Log.i(TAG, "在线学习增量已保存 " + rows + " 行");
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "在线学习增量保存失败", e);
+            }
+        }, "ime-online-save").start();
+    }
+
     private void scheduleSave() {
         handler.removeCallbacks(saveTask);
         handler.postDelayed(saveTask, SAVE_DELAY_MS);
-    }
-
-    /**
-     * 把在线学出来的模型权重写进私有目录，**先写临时文件再改名**。
-     *
-     * 为什么要绕这一步：直接往目标文件写的话，写到一半被杀（用户清后台、系统回收）
-     * 就会留下一个半截的模型。下次启动读它必然失败 —— 那比"没有在线学习"还糟，
-     * 用户会看到排序突然变差而且回不去。改名在同一个目录里是原子的：读到的要么是
-     * 上一版完整的文件，要么是这一版完整的文件。
-     */
-    private void writeModelAtomically(ImeEngine target, File file) {
-        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
-        try {
-            try (OutputStream out = new FileOutputStream(tmp)) {
-                ModelSerializer.save(target.ranker(), target.vocabulary(), out);
-            }
-            if (!tmp.renameTo(file)) {
-                Log.w(TAG, "模型改名失败，这次不存");
-            }
-        } catch (IOException e) {
-            Log.w(TAG, "模型存盘失败，忽略", e);
-        } finally {
-            if (tmp.isFile() && !tmp.equals(file)) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-            }
-        }
     }
 
     // ------------------------------------------------------------ 界面 ----

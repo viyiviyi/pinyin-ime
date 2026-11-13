@@ -3,6 +3,7 @@ package com.dsh.pinyin.engine;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.Reader;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -626,6 +627,25 @@ public final class ImeEngine {
     /** 注入过的领域词条数（测试和诊断用）。 */
     public int domainWordCount() {
         return domainWords.size();
+    }
+
+    /**
+     * 把在线学到的改动**增量**写出去，写完清空"改过的行"标记。
+     *
+     * <p>只写改动过的输出矩阵行：一次上屏通常只碰一行（208 个浮点 = 832 字节），
+     * 而整份模型有 17.9 MB。这是"收键盘时才存"能成立的前提 —— 量小，写一次
+     * 不心疼；量大的话只能靠防抖，又会丢数据。
+     *
+     * @return 写了多少行
+     */
+    public int saveOnlineDelta(OutputStream rawOut) throws IOException {
+        Set<Integer> rows = ranker.changedRows();
+        if (rows.isEmpty()) {
+            return 0;
+        }
+        int written = OnlineModelStore.save(ranker, rows, rawOut);
+        ranker.clearChangedRows();
+        return written;
     }
 
     /** 音节树，给测试和诊断用。 */
