@@ -242,6 +242,16 @@ public final class ImeEngine {
     /** 用户自己长出来的词条。 */
     private final UserDictionary userDict = new UserDictionary();
     /**
+     * 带拼音输入的模型；为 null 时退回原来的字格解码器。
+     *
+     * <p>它和 {@link SentenceDecoder} 的区别是**看得到拼音、而且是双向的**：
+     * 整串拼音一次前向，每个音节同时出分布，所以后面的音节能纠正前面的字。
+     * 老模型只吃已上屏的汉字、只往左看，做不到这件事。
+     */
+    private PinyinDecoder pinyinDecoder;
+    /** 保存时要用它把权重写出去。 */
+    private PinyinModel pinyinDecoderForSave;
+    /**
      * 运行时注入的领域词条，每项是 {拼音, 词, 词频}。
      *
      * <p>见 {@link #importDomainWords}：它们不进内置词库（那会让 vocabHash
@@ -329,6 +339,23 @@ public final class ImeEngine {
     public ImeEngine(PinyinDict dict, Vocabulary vocab, NeuralRanker ranker,
                      AppSlots appSlots, LearningStore learning, boolean fuzzy) {
         this(dict, vocab, ranker, appSlots, learning, null, fuzzy);
+    }
+
+    /**
+     * 挂上带拼音输入的模型。{@code null} 表示不启用（退回字格解码）。
+     *
+     * <p>单独一个方法而不是塞进构造函数：模型文件是可选资源，读不出来时
+     * 输入法照常可用，只是少了"后面的拼音纠正前面的字"这一层。
+     */
+    public void attachPinyinModel(PinyinModel model) {
+        this.pinyinDecoder = model == null ? null : new PinyinDecoder(model, dict, vocab);
+        this.pinyinDecoderForSave = model;
+        decoder.invalidate();
+    }
+
+    /** 当前挂着的带拼音模型，没挂就是 null。 */
+    public PinyinModel pinyinModel() {
+        return pinyinDecoderForSave;
     }
 
     public ImeEngine(PinyinDict dict, Vocabulary vocab, NeuralRanker ranker,
@@ -755,7 +782,11 @@ public final class ImeEngine {
         //
         // 只在输入够长时启用：一两个字母上字格和词级解释的是同一批单字，而字格
         // 在首字母串上的信噪比明显更差（见 trie 字段的说明）。
-        addDecoded(pool, normalized, seed);
+        if (pinyinDecoder != null) {
+            addPinyinDecoded(pool, normalized, input, seed);
+        } else {
+            addDecoded(pool, normalized, seed);
+        }
         tick(4);
 
         // 一条都没匹配上，说明拼音还没打完（"niha" 这种），
@@ -2432,6 +2463,47 @@ public final class ImeEngine {
             }
         }
         return false;
+    }
+
+    /**
+     * 用带拼音输入的模型出整句候选。
+     *
+     * <p>和 {@link #addDecoded} 的差别：那个是逐音节 beam + 只往左看；这里是
+     * 整串拼音一次前向，每个音节拿到分布时已经看过后面所有音节，所以
+     * 「penyou」能出「朋友」（用户敲的是 pen，正确的字读 peng）。
+     *
+     * <p>准入沿用同一条口径：只收"整串都被吃完"的解；词库里已经有这个词时
+     * 让词库那条路说了算；分数用模型自己算的，不再拿字频重算。
+     */
+    private void addPinyinDecoded(Map<String, Match> pool, String input, String rawInput,
+                                  int[] seed) {
+        if (input.length() < DECODE_MIN_LEN) {
+            return;
+        }
+        boolean splittable = PinyinSyllables.canSplitIntoFullSyllables(plainOf(input));
+        int added = 0;
+        for (PinyinDecoder.Result item : pinyinDecoder.decode(input, seed, DECODED_LIMIT)) {
+            if (item.text.isEmpty()) {
+                continue;
+            }
+            if (!splittable && item.score < 0f && !hasAsciiLetter(item.text)) {
+                continue;
+            }
+            Match existing = pool.get(item.text);
+            if (existing != null && !existing.composed) {
+                continue;
+            }
+            if (added >= DECODED_LIMIT || pool.size() >= MAX_POOL) {
+                return;
+            }
+            Match match = new Match(item.text, rawInput, 1, COMPOSE_QUALITY,
+                    true, false, input.length(), item.score);
+            match.composed = true;
+            match.decoded = true;
+            match.modelAverage = item.average;
+            pool.put(item.text, match);
+            added++;
+        }
     }
 
     /** 这段文本里有没有 ASCII 字母（中英混排的解码候选靠它认出来）。 */

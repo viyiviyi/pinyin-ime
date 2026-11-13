@@ -45,6 +45,8 @@ import android.widget.Toast;
 import com.dsh.pinyin.engine.AppSlots;
 import com.dsh.pinyin.engine.ImeEngine;
 import com.dsh.pinyin.engine.ModelSerializer;
+import com.dsh.pinyin.engine.OnlineModelStore;
+import com.dsh.pinyin.engine.PinyinModel;
 import com.dsh.pinyin.engine.PinyinSyllables;
 
 import java.io.BufferedReader;
@@ -121,6 +123,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final String FILE_USER_DICT = "userdict.txt";
     /** 在线学习之后的模型权重。出厂那份在 assets 里改不了，所以另存一份在这儿。 */
     private static final String FILE_MODEL = "model.bin";
+    /**
+     * 在线学习的增量：只存改动过的输出层行（行号 + 208 个浮点）。
+     *
+     * <p>不再用 {@link #FILE_MODEL} 那份整模型副本。旧的 model.bin 留着也不会
+     * 被读（见 openModelInput），下次清数据会一起清掉。
+     */
+    private static final String FILE_MODEL_DELTA = "model.delta";
     private static final String FILE_CLIPBOARD = "clipboard.txt";
     /**
      * 收藏单独一个文件。
@@ -543,6 +552,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      */
     @Override
     public void onWindowHidden() {
+        // 键盘收起就是"这一轮学习结束了"：**立刻落盘**，不走那 3 秒的防抖。
+        // 用户收起键盘之后多半会离开这个应用，甚至锁屏；只剩 3 秒的定时器
+        // 很可能根本没机会跑到，学到的东西就丢了。
+        saveNow();
         dismissComposingPopup();
         hideReplacePopup();
         // 语音浮层和录音也要跟着收：窗口都没了，浮层会留在屏幕上无处可去
@@ -877,11 +890,18 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     Log.w(TAG, "恢复学习数据失败，忽略", e);
                 }
                 try {
+                    attachPinyinModel(created);
+                } catch (Exception e) {
+                    // 带拼音的模型读不出来不影响打字，退回原来的字格解码
+                    Log.w(TAG, "拼音模型加载失败，退回字格解码", e);
+                }
+                try {
                     loadDomainWords(created);
                 } catch (Exception e) {
                     // 领域词表读不出来也只是少了几个专业词，不影响正常打字
                     Log.w(TAG, "领域词表加载失败，忽略", e);
                 }
+                loadModelDelta(created);
             }
 
             final ImeEngine ready = created;
@@ -901,24 +921,34 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 模型权重。**优先读应用私有目录里那份**：1.0.84 起模型会在线学习（把用户
-     * 打过的词教给输出矩阵），学到的东西写在私有目录；读不到、或者读坏了，才退回
-     * assets 里的出厂模型。
+     * 模型权重。**永远读出厂的 assets 那份**，在线学到的内容另外用一个增量文件
+     * 覆盖上来（见 {@link #loadModelDelta}）。
      *
-     * 为什么这么排：出厂模型在 assets 里是只读的、改不了，所以在线的更新必须另存
-     * 一份。而私有目录那份可能是坏的（写到一半被杀、或者换了词库导致校验不过），
-     * 所以它只是"首选"，不是唯一。
+     * <p>1.0.84 起是在线学习后整份重写私有目录里的模型，代价是每次上屏之后要写
+     * 17.1 MB，而真正改动的只有输出矩阵里的一行（832 字节）。现在改成增量：
+     * 出厂权重只读、不可能被写坏，学到的内容单独一份，用户清掉它就等于忘掉。
      */
     private InputStream openModelInput() {
-        File trained = new File(getFilesDir(), FILE_MODEL);
-        if (trained.isFile()) {
-            try {
-                return new FileInputStream(trained);
-            } catch (IOException e) {
-                Log.w(TAG, "读不出在线学出来的模型，退回出厂模型", e);
-            }
-        }
         return openFactoryModel();
+    }
+
+    /**
+     * 把在线学到的输出层行覆盖到出厂模型上。
+     *
+     * <p>文件不存在、版本不对、写到一半坏掉，都只当作"什么都没学过"——
+     * 学到的排序偏好坏了不该让输入法起不来。
+     */
+    private void loadModelDelta(ImeEngine target) {
+        File delta = new File(getFilesDir(), FILE_MODEL_DELTA);
+        if (!delta.isFile()) {
+            return;
+        }
+        try (InputStream in = new FileInputStream(delta)) {
+            int applied = OnlineModelStore.load(target.ranker(), in);
+            Log.i(TAG, "在线学习的增量已覆盖 " + applied + " 行");
+        } catch (IOException e) {
+            Log.w(TAG, "增量模型读不出来，用出厂权重", e);
+        }
     }
 
     /** assets 里那份出厂模型。没有它也能跑，引擎会退回纯词频排序。 */
@@ -958,6 +988,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * <p>它不进 pinyin.dict：那个文件一改，模型按单字词频算的 vocabHash 就对不上，
      * 模型会拒绝加载。领域词全是多字词条，走运行时注入既能被简拼命中，也不用重训。
      */
+    /**
+     * 加载带拼音输入的模型并挂到引擎上。
+     *
+     * <p>模型文件是可选资源：没有它输入法照常可用，只是少了"后面的拼音纠正前面"
+     * 这一层。所以读失败只记一条日志，不往上抛。
+     */
+    private void attachPinyinModel(ImeEngine target) throws IOException {
+        try (InputStream in = getAssets().open("pinyin-py.model")) {
+            PinyinModel model = PinyinModel.load(in);
+            target.attachPinyinModel(model);
+            Log.i(TAG, "拼音模型已挂载，字表 " + model.chars());
+        } catch (java.io.FileNotFoundException e) {
+            Log.i(TAG, "没有随包的拼音模型，用字格解码");
+        }
+    }
+
     private void loadDomainWords(ImeEngine target) throws IOException {
         try (Reader reader = new InputStreamReader(
                 getAssets().open("domain-words.txt"), "UTF-8")) {

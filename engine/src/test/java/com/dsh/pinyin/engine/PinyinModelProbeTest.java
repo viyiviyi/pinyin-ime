@@ -9,32 +9,36 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
 
-/** 验证 Java 侧的 v9 前向：给定一串拼音，每个音节选出来的字对不对。 */
+/**
+ * 新模型能不能把旧管线解不出的歧义输入解对。
+ *
+ * <p>这几条是旧管线的硬伤：`jinian`、`penyou`、`meiou` 去掉一个字母之后
+ * 本身就是另一个合法音节，语法上两种读法都成立，只能靠上文和"后面还有什么"判断。
+ * 新模型把整串拼音一起看，正该在这几条上赢。
+ */
 public class PinyinModelProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../tools-cache/pinyin-v9.model";
+    private static final String MODEL = "../tools-cache/pinyin-py.model";
 
-    /**
-     * 句子 → 逐音节拼音（空格分隔，一个元素就是一个音节）。
-     *
-     * 早先这里写成整词（"jintian" 当一个音节），喂进去的是 7 个字母拼成的
-     * 一个音节，模型当然给不出「今」。音节划分必须由外部给出 —— 解码器本来
-     * 就是干这个的。
-     */
-    private static final String[][] CASES = {
-            {"今天天气不错", "jin tian tian qi bu cuo"},
-            {"明天我要去公司", "ming tian wo yao qu gong si"},
-            {"这个方案我觉得不行", "zhe ge fang an wo jue de bu xing"},
-            {"吃完饭再说吧", "chi wan fan zai shuo ba"},
+    /** 上文、每个音节的"用户敲的"字母、期望的字。 */
+    private static final Object[][] CASES = {
+            // 旧管线要翻到第 15 位才有「今天」
+            {"我们", new String[]{"ji", "nian"}, "今天"},
+            {"他是我最好的", new String[]{"pen", "you"}, "朋友"},
+            {"你", new String[]{"mei", "ou"}, "没有"},
+            {"这个", new String[]{"ke", "yi"}, "可以"},
+            {"", new String[]{"ji", "nian"}, "今年"},
+            {"", new String[]{"pen", "you"}, "朋友"},
+            // 无错的全拼，验证没退化
+            {"今天", new String[]{"tian", "qi", "bu", "cuo"}, "天气不错"},
+            {"我们", new String[]{"ming", "tian", "jian"}, "明天见"},
     };
 
     @Test
-    public void 拼音条件模型的前向() throws Exception {
+    public void 新模型解歧义输入() throws Exception {
         Assume.assumeTrue(new File(DICT).exists());
         Assume.assumeTrue(new File(MODEL).exists());
         PinyinDict dict;
@@ -48,72 +52,77 @@ public class PinyinModelProbeTest {
         }
 
         StringBuilder report = new StringBuilder();
-        report.append("Java 侧 v9 前向：每个音节的预测\n");
-        report.append("================================\n\n");
-        report.append(String.format(Locale.US, "字表 %d，分隔符 %d，音节标记 %d%n%n",
-                model.chars(), model.sepToken(), model.syllableToken()));
+        report.append("新模型（带拼音输入）解歧义输入\n");
+        report.append("============================\n\n");
 
-        int total = 0;
-        int first = 0;
-        int top3 = 0;
-        for (String[] item : CASES) {
-            String sentence = item[0];
-            String pinyin = item[1];
-            String[] syllables = pinyin.split(" ");
-            int[][] letterIds = new int[syllables.length][];
+        for (Object[] item : CASES) {
+            String context = (String) item[0];
+            String[] syllables = (String[]) item[1];
+            String expected = (String) item[2];
+
+            int[][] ids = new int[syllables.length][];
             for (int i = 0; i < syllables.length; i++) {
-                String s = syllables[i];
-                letterIds[i] = new int[s.length()];
-                for (int j = 0; j < s.length(); j++) {
-                    letterIds[i][j] = vocab.idOf(String.valueOf(s.charAt(j)));
-                }
+                ids[i] = vocab.charsOf(syllables[i]);
             }
-            float[][] logits = model.forward(new int[0], letterIds);
-            report.append(sentence).append("  ").append(pinyin).append('\n');
-            StringBuilder line = new StringBuilder();
-            for (int i = 0; i < syllables.length; i++) {
-                List<String> top = topK(vocab, logits[i], 3);
-                String want = String.valueOf(sentence.charAt(Math.min(i, sentence.length() - 1)));
-                total++;
-                if (!top.isEmpty() && top.get(0).equals(want)) {
-                    first++;
+            float[][] logits = model.forward(vocab.charsOf(context), ids);
+
+            StringBuilder got = new StringBuilder();
+            StringBuilder detail = new StringBuilder();
+            for (int s = 0; s < syllables.length; s++) {
+                // **跨音取字**：用户敲 pen 想打的是 peng（朋友）。模型看到的
+                // 就是字面的 pen，能不能想到 peng 全靠它自己学到的音节相似性 ——
+                // 所以不能把候选限制在 pen 的同音字里（第一版就是这么错的）。
+                int[] top = topK(logits[s], vocab, 3);
+                StringBuilder alts = new StringBuilder();
+                for (int i = 0; i < top.length; i++) {
+                    if (i > 0) {
+                        alts.append('/');
+                    }
+                    alts.append(vocab.tokenOf(top[i]));
                 }
-                if (top.contains(want)) {
-                    top3++;
-                }
-                line.append(String.format(Locale.US, " %s→%s(%s)", syllables[i],
-                        top.isEmpty() ? "?" : top.get(0),
-                        String.join("/", top)));
+                String best = vocab.tokenOf(top[0]);
+                got.append(best);
+                detail.append(String.format(Locale.US, "  %-6s → %s%n", syllables[s], alts));
             }
-            report.append("  ").append(line).append("\n\n");
+            boolean ok = got.toString().equals(expected);
+            report.append(String.format(Locale.US, "上文「%s」%n", context));
+            report.append(detail);
+            report.append(String.format(Locale.US, "  期望 %s，得到 %s  %s%n%n",
+                    expected, got, ok ? "✓" : "✗"));
         }
-        report.append(String.format(Locale.US, "第一 %d / %d，前 3 %d / %d%n",
-                first, total, top3, total));
 
         Path out = Paths.get("build", "pinyin-model-probe.txt");
         Files.createDirectories(out.getParent());
         Files.write(out, report.toString().getBytes(StandardCharsets.UTF_8));
-        System.out.println("=== 见 engine/build/pinyin-model-probe.txt  第一 " + first + "/" + total);
+        System.out.println("=== 见 engine/build/pinyin-model-probe.txt");
     }
 
-    /** 取 logits 最高的 k 个字（跳过占位槽位和特殊标记）。 */
-    private static List<String> topK(Vocabulary vocab, float[] logits, int k) {
-        Integer[] order = new Integer[logits.length];
-        for (int i = 0; i < order.length; i++) {
-            order[i] = i;
-        }
-        java.util.Arrays.sort(order, (a, b) -> Float.compare(logits[b], logits[a]));
-        List<String> out = new ArrayList<>(k);
-        for (Integer id : order) {
-            String token = vocab.tokenOf(id);
-            if (token == null || token.isEmpty() || token.charAt(0) == '\uE000') {
+    private static int[] topK(float[] logits, Vocabulary vocab, int k) {
+        int n = logits.length;
+        int[] best = new int[k];
+        java.util.Arrays.fill(best, -1);
+        float[] bestScore = new float[k];
+        java.util.Arrays.fill(bestScore, Float.NEGATIVE_INFINITY);
+        for (int t = 0; t < n; t++) {
+            String token = vocab.tokenOf(t);
+            if (token == null || token.length() != 1) {
                 continue;
             }
-            out.add(token);
-            if (out.size() >= k) {
-                break;
+            char c = token.charAt(0);
+            if (c < 0x4e00 || c > 0x9fa5) {
+                continue;
+            }
+            float v = logits[t];
+            for (int i = 0; i < k; i++) {
+                if (v > bestScore[i]) {
+                    System.arraycopy(best, i, best, i + 1, k - i - 1);
+                    System.arraycopy(bestScore, i, bestScore, i + 1, k - i - 1);
+                    best[i] = t;
+                    bestScore[i] = v;
+                    break;
+                }
             }
         }
-        return out;
+        return best;
     }
 }

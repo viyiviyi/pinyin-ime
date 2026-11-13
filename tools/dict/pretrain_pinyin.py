@@ -440,7 +440,7 @@ def main():
             x2 = x[..., half:]
             return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
-        def forward(self, idx, mask):
+        def forward(self, idx, mask, sel):
             b, L = idx.shape
             h = self.E[idx]
             cos = torch.cos(torch.outer(torch.arange(L, device=idx.device).float(),
@@ -462,7 +462,10 @@ def main():
                 z = layernorm(h, getattr(self, 'ln2_g%d' % l), getattr(self, 'ln2_b%d' % l))
                 h = h + gelu(z @ getattr(self, 'Wf1%d' % l).t()) @ getattr(self, 'Wf2%d' % l).t()
             h = layernorm(h, self.lnf_g, self.lnf_b)
-            return h @ self.E.t()
+            # **只投影需要的位置。** 整条序列都投影到 7000 维字表的话，一条样本
+            # 46 个位置里有 38 个是拼音字母和分隔符，白算 84% 的矩阵乘 ——
+            # 实测这么干只有 0.8 步/秒（120k 步要 41 小时）。
+            return h[sel] @ self.E.t()
 
     model = Model().to(device)
     print('  参数量 %d（%.3f M）'
@@ -559,8 +562,8 @@ def main():
 
     def loss_of(batch):
         idx, mask, sel, tgt = batch
-        logits = model(idx, mask)
-        flat_logits = logits[sel]
+        logits = model(idx, mask, sel)
+        flat_logits = logits
         flat_tgt = tgt[sel]
         if flat_tgt.numel() == 0:
             return torch.zeros((), device=device, requires_grad=True)
