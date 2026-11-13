@@ -667,6 +667,15 @@ public final class NeuralRanker {
                 output[base + i] *= scale;
             }
         }
+        // 增量保存只认这几行：记下来，收键盘时把它们写出去就够了
+        changedRows.add(token);
+        if (negatives != null) {
+            for (int neg : negatives) {
+                if (neg >= 0 && neg < tokenCount && neg != token) {
+                    changedRows.add(neg);
+                }
+            }
+        }
     }
 
     /** 一个上下文末端作为预测点的输出。算过就留着，同一条链只算一次。 */
@@ -828,6 +837,52 @@ public final class NeuralRanker {
 
     float[] outputWeights() {
         return output;
+    }
+
+    /**
+     * 把输出矩阵里的一行整体写回去（读增量文件时用）。
+     *
+     * <p>在线学习只改这一种东西，所以"学过什么"完全可以只靠这几行表达：
+     * 出厂模型只读，增量文件里存 {行号, 208 个浮点}，启动时覆盖上来。
+     * 这样一次上屏只需要保存约 840 字节，而不是整份 17 MB。
+     */
+    void setOutputRow(int token, float[] values) {
+        if (token < 0 || token >= tokenCount || values == null
+                || values.length != ModelConfig.DIM) {
+            return;
+        }
+        System.arraycopy(values, 0, output, token * ModelConfig.DIM, ModelConfig.DIM);
+    }
+
+    /** 输出矩阵的行数（= token 表大小），做增量文件的越界检查用。 */
+    int outputRows() {
+        return tokenCount;
+    }
+
+    /** 把某一行抄到 {@code into} 里，越界返回 false。 */
+    boolean outputRow(int token, float[] into) {
+        if (token < 0 || token >= tokenCount || into == null || into.length < ModelConfig.DIM) {
+            return false;
+        }
+        System.arraycopy(output, token * ModelConfig.DIM, into, 0, ModelConfig.DIM);
+        return true;
+    }
+
+    /**
+     * 在线学习改动过的行号。增量保存就靠它 —— 只存这几行，不整份重写。
+     *
+     * <p>用同步集合：学习发生在主线程，落盘在后台线程，两边会同时碰。
+     */
+    private final java.util.Set<Integer> changedRows =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    java.util.Set<Integer> changedRows() {
+        return changedRows;
+    }
+
+    /** 落盘之后清掉标记。 */
+    void clearChangedRows() {
+        changedRows.clear();
     }
 
     float[][] queryWeights() {
