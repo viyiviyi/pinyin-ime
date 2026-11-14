@@ -216,6 +216,35 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final int MOD_SHIFT = 2;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+
+    /**
+     * 候选计算跑在这个线程上。
+     *
+     * <p>打一长串拼音时，每按一个字母都要跑一次完整前向：3 句上文 + 整串拼音
+     * 一起过 3 层注意力。桌面实测 17~66 毫秒，手机上还要再乘几倍 —— 压在主线程上
+     * 就是打字卡。挪到后台之后，按键本身立刻响应，候选算好再画。
+     *
+     * <p>单个线程就够：同一时刻只有"最新那一串拼音"有意义，中间那些输入的结果
+     * 算出来也没人要（见 {@link #scheduleCandidates}）。
+     */
+    private java.util.concurrent.ExecutorService candidateExecutor;
+    /**
+     * 候选计算的互斥锁。
+     *
+     * <p>引擎不是线程安全的（候选缓存在里面），而 {@link #flushCandidates} 会在
+     * 主线程上再算一遍。两边必须串行。
+     */
+    private final Object candidateLock = new Object();
+    /**
+     * 输入的代次。
+     *
+     * <p>每次拼音变化就加一。后台算完一对代次，发现又变了就整份丢掉 —— 否则
+     * 用户已经多打了两个字，屏幕上却刷出一批基于旧输入的候选。
+     */
+    private volatile int candidateGeneration;
+    /** 还没算完的那串拼音；{@code null} 表示没有待办。 */
+    private String pendingCandidateInput;
+    private int pendingCandidateGeneration;
     private final Runnable saveTask = this::saveNow;
 
     /** 按住方向键多久开始连发、连发间隔多少毫秒。 */
@@ -537,6 +566,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     @Override
     public void onDestroy() {
         handler.removeCallbacks(saveTask);
+        if (candidateExecutor != null) {
+            candidateExecutor.shutdownNow();
+            candidateExecutor = null;
+        }
         // 正在录音时输入法被销毁：先把麦克风松开，再把模型那 239MB 还回去。
         // 这两件事都不做的话，进程看起来退了，native 那边还攥着麦克风和几百 MB
         voiceRecorder.discard();
@@ -1510,13 +1543,97 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         buildToolButtons();
         layoutCandidateBar();
-        // 单音节输入（打 shi 找「是」这种）同音字很多，多给一些，界面横向滚动
-        List<ImeEngine.Candidate> list = engine.candidates(composing, CANDIDATES_REQUESTED);
+        // 真正的候选计算放到后台：见 scheduleCandidates 的说明。
+        scheduleCandidates(composing);
+    }
+
+    /**
+     * 把候选计算排到后台线程。
+     *
+     * <p>同一时刻只有最新那串输入的结果有用，所以每次按键只记一个待办、并且
+     * 代次加一；后台任务一开始先比对代次，被取代的直接返回（几微秒），不会
+     * 积压成一长串没用的前向。
+     */
+    private void scheduleCandidates(String input) {
+        final int generation = ++candidateGeneration;
+        pendingCandidateInput = input;
+        pendingCandidateGeneration = generation;
+        candidateExecutor().execute(() -> {
+            if (generation != candidateGeneration) {
+                return;
+            }
+            List<ImeEngine.Candidate> list;
+            synchronized (candidateLock) {
+                list = engine.candidates(input, CANDIDATES_REQUESTED);
+            }
+            if (generation != candidateGeneration) {
+                return;
+            }
+            handler.post(() -> applyCandidates(generation, list));
+        });
+    }
+
+    /** 后台算完一批候选：代次还是最新的才画上去。 */
+    private void applyCandidates(int generation, List<ImeEngine.Candidate> list) {
+        if (generation != candidateGeneration) {
+            return;
+        }
+        pendingCandidateInput = null;
         currentCandidates = list;
+        if (activePanel != PANEL_KEYBOARD) {
+            // 这段时间里用户切到面板了，候选栏让给"回键盘"，这批判不要画
+            return;
+        }
+        renderCandidateList(list);
+    }
+
+    /** 把一批候选画到候选栏上。 */
+    private void renderCandidateList(List<ImeEngine.Candidate> list) {
+        if (candidateBar == null) {
+            return;
+        }
+        candidateBar.removeAllViews();
         int shown = Math.min(list.size(), CANDIDATES_SHOWN);
         for (int i = 0; i < shown; i++) {
             candidateBar.addView(makeCandidateView(list.get(i)));
         }
+    }
+
+    /**
+     * 立刻把还没算完的那批候选算出来（在主线程上）。
+     *
+     * <p>三种情况必须用：要按第一个候选上屏、用户点了某个候选、以及测试读候选。
+     * 不这么做的话，用户打完字立刻按空格，用的还是上一个字母的那批候选 —— 会选错词。
+     */
+    private void flushCandidates() {
+        String input = pendingCandidateInput;
+        if (input == null || engine == null) {
+            return;
+        }
+        pendingCandidateInput = null;
+        // 让后台那份结果作废：它算的是同一串输入，但我们要的是"现在就拿到"
+        candidateGeneration++;
+        List<ImeEngine.Candidate> list;
+        synchronized (candidateLock) {
+            list = engine.candidates(input, CANDIDATES_REQUESTED);
+        }
+        currentCandidates = list;
+        if (activePanel == PANEL_KEYBOARD) {
+            renderCandidateList(list);
+        }
+    }
+
+    private java.util.concurrent.ExecutorService candidateExecutor() {
+        if (candidateExecutor == null) {
+            candidateExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "ime-candidates");
+                thread.setDaemon(true);
+                // 打字是交互操作，别让它排到后台任务后面去
+                thread.setPriority(Thread.NORM_PRIORITY + 1);
+                return thread;
+            });
+        }
+        return candidateExecutor;
     }
 
     /**
@@ -1578,7 +1695,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (!suggestEnabled || engine == null) {
             return;
         }
-        List<ImeEngine.Suggestion> list = engine.suggestions(SUGGESTIONS_SHOWN);
+        // 后台可能正在算候选，两边都会碰引擎里那些非线程安全的缓存
+        List<ImeEngine.Suggestion> list;
+        synchronized (candidateLock) {
+            list = engine.suggestions(SUGGESTIONS_SHOWN);
+        }
         currentSuggestions = list;
         for (ImeEngine.Suggestion suggestion : list) {
             candidateBar.addView(makeSuggestionView(suggestion));
@@ -1616,7 +1737,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 顺序和选拼音候选保持一致：先落到输入框，再告诉引擎，最后用输入框里的
         // 真实文本校正一遍上文。反过来的话，上文的这个词会被记两次。
         ic.commitText(word, 1);
-        engine.commitSuggestion(word);
+        synchronized (candidateLock) {
+            engine.commitSuggestion(word);
+        }
         refreshCandidates();
         syncPrecedingText();
         scheduleSave();
@@ -3959,7 +4082,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (Character.isUpperCase(c)) {
             if (!composing.isEmpty()) {
                 // 和标点、滑动一个道理：先把正在拼的落下去，别把它吞掉
-                commitCandidate(currentCandidates.isEmpty() ? null : currentCandidates.get(0));
+                commitCandidate(firstCandidateOrNull());
             }
             commitText(String.valueOf(c));
             // 句子到这儿断开了，别再照着已经结束的上文联想
@@ -4102,9 +4225,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             clearModifiers();
             return;
         }
-        if (!composing.isEmpty() && !currentCandidates.isEmpty()) {
-            commitCandidate(currentCandidates.get(0));
-            return;
+        if (!composing.isEmpty()) {
+            // 先 flush：打完最后一个字母马上按空格时，后台那批候选可能还没算完
+            ImeEngine.Candidate candidate = firstCandidateOrNull();
+            if (candidate != null) {
+                commitCandidate(candidate);
+                return;
+            }
         }
         commitText(" ");
     }
@@ -4386,7 +4513,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         if (!composing.isEmpty()) {
             // 标点先落下去，把当前拼音一起上屏，避免丢字
-            commitCandidate(currentCandidates.isEmpty() ? null : currentCandidates.get(0));
+            commitCandidate(firstCandidateOrNull());
         }
         commitText(text);
         // 符号落下之后就别接着联想了 —— 和按退格一个道理：句子到这儿断开了，
@@ -4411,7 +4538,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         if (!composing.isEmpty()) {
-            commitCandidate(currentCandidates.isEmpty() ? null : currentCandidates.get(0));
+            commitCandidate(firstCandidateOrNull());
         }
         commitText(text);
         // 和 onPunctuation 一模一样：符号落下之后句子就断开了，候选栏得**清空**。
@@ -4662,7 +4789,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // "还剩多少拼音"一并送过去：自造词靠它划**一次输入**的边界 —— 打 shawany
         // 先选「啥」时剩下 wany，接着选「玩意」把 wany 也吃掉，这一整串才算一个词；
         // 下一次重新打进来的拼音，rest 从头开始，绝不会和这一次的内容拼在一起。
-        engine.commit(normalized.substring(0, consumed), candidate.word, rest);
+        synchronized (candidateLock) {
+            engine.commit(normalized.substring(0, consumed), candidate.word, rest);
+        }
         composing = rest;
         // 编辑点重新落到"下一个字的首音节"后面：在 luo|xygwqf 上选掉「落」
         // （吃掉 luo）之后剩下 xygwqf，光标停在 x 后面，接着敲 ia 就补成 xia（霞）。
@@ -4763,6 +4892,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * @param dx 手指的横向位移，负数是向左滑（看后面的候选），正数是向右滑
      */
     void swipeCandidateBarForTest(float dx) {
+        // 候选现在是后台算的，读之前先把它算完（测试保持同步语义）
+        flushCandidates();
         long t = SystemClock.uptimeMillis();
         float x = 200f;
         float y = 12f;
@@ -4818,6 +4949,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 地方"正是候选栏压缩之后把文字顶破的原因。
      */
     int candidateVerticalPaddingForTest() {
+        // 候选现在是后台算的，读之前先把它算完（测试保持同步语义）
+        flushCandidates();
         if (candidateBar == null) {
             return -1;
         }
@@ -4847,7 +4980,38 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return engine;
     }
 
+    /**
+     * 候选还没算完（还挂在后台）。
+     *
+     * <p>用来证明"按键本身不再等前向"：打完字母的那一刻这里必须是 true，
+     * 否则说明又退回主线程同步算了。
+     */
+    boolean candidatePendingForTest() {
+        return pendingCandidateInput != null;
+    }
+
+    /**
+     * 候选栏里此刻摆着的词，**不 flush**。
+     *
+     * <p>给"后台算完会不会自己刷上来"那条测试用：调用方要观察的是异步链路，
+     * 一旦 flush 就等于替它把活干完了，测出来永远是通的。
+     */
+    List<String> visibleCandidatesForTestWithoutFlush() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (candidateBar == null) {
+            return out;
+        }
+        for (int i = 0; i < candidateBar.getChildCount(); i++) {
+            View child = candidateBar.getChildAt(i);
+            if (child instanceof TextView && TAG_CANDIDATE.equals(child.getTag())) {
+                out.add(((TextView) child).getText().toString());
+            }
+        }
+        return out;
+    }
+
     List<String> visibleCandidatesForTest() {
+        flushCandidates();
         java.util.List<String> out = new java.util.ArrayList<>();
         if (candidateBar == null) {
             return out;
@@ -4933,6 +5097,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 联想词区（可以横向滑的那块）。 */
     View candidateScrollForTest() {
+        // 候选现在是后台算的，读之前先把它算完（测试保持同步语义）
+        flushCandidates();
         return candidateScroll;
     }
 
@@ -4996,9 +5162,21 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 相当于用户点了候选栏里的第几个词。 */
     void selectCandidateForTest(int index) {
+        flushCandidates();
         if (index >= 0 && index < currentCandidates.size()) {
             commitCandidate(currentCandidates.get(index));
         }
+    }
+
+    /**
+     * 第一个候选，没有就是 {@code null}。
+     *
+     * <p>先 flush：用户打完最后一个字母立刻按空格时，后台那批可能还没算完，
+     * 不 flush 就会拿上一个字母的候选上屏 —— 那是选错词，不是慢一点。
+     */
+    private ImeEngine.Candidate firstCandidateOrNull() {
+        flushCandidates();
+        return currentCandidates.isEmpty() ? null : currentCandidates.get(0);
     }
 
     /** 相当于用户点了工具按钮里的某一个。面板打开时"返回键盘"在候选栏上，一起找。 */
@@ -5553,6 +5731,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 测试用：长按候选条上的某个词（找不到那个词就什么都不做，菜单不会弹出来）。 */
     void longPressCandidateForTest(String word) {
+        // 候选现在是后台算的，读之前先把它算完（测试保持同步语义）
+        flushCandidates();
         if (candidateBar == null) {
             return;
         }
@@ -5572,6 +5752,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 测试用：候选菜单开着吗；开着的话里面有哪些项（按显示顺序）。 */
     List<String> candidateMenuLabelsForTest() {
+        // 候选现在是后台算的，读之前先把它算完（测试保持同步语义）
+        flushCandidates();
         List<String> labels = new ArrayList<>();
         if (candidateMenu == null || !candidateMenu.isShowing()
                 || candidateMenu.getContentView() == null) {
@@ -5589,6 +5771,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 测试用：点候选菜单里的某一项。 */
     void clickCandidateMenuForTest(String label) {
+        // 候选现在是后台算的，读之前先把它算完（测试保持同步语义）
+        flushCandidates();
         if (candidateMenu == null || candidateMenu.getContentView() == null) {
             return;
         }
@@ -5615,6 +5799,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 没经过真实测量布局，钳一下永远是 0，测不出东西。
      */
     void scrollCandidatesForTest(int x) {
+        // 候选现在是后台算的，读之前先把它算完（测试保持同步语义）
+        flushCandidates();
         if (candidateScroll == null) {
             return;
         }
@@ -5628,11 +5814,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     int candidateScrollXForTest() {
+        // 候选现在是后台算的，读之前先把它算完（测试保持同步语义）
+        flushCandidates();
         return candidateScroll == null ? 0 : candidateScroll.getScrollX();
     }
 
     /** 候选栏里第 index 个候选的 View —— 测试用它看对齐方式和底色。 */
     View candidateViewForTest(int index) {
+        // 候选现在是后台算的，读之前先把它算完（测试保持同步语义）
+        flushCandidates();
         if (candidateBar == null || index < 0 || index >= candidateBar.getChildCount()) {
             return null;
         }
@@ -5641,6 +5831,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 当前候选词的原始文本（不带界面上的修饰符号）。 */
     List<String> currentCandidatesForTest() {
+        flushCandidates();
         java.util.List<String> out = new java.util.ArrayList<>();
         for (ImeEngine.Candidate candidate : currentCandidates) {
             out.add(candidate.word);
@@ -5650,6 +5841,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 当前候选词各自吃掉几个字母，形如「落:3」。 */
     List<String> candidateConsumedForTest() {
+        flushCandidates();
         java.util.List<String> out = new java.util.ArrayList<>();
         for (ImeEngine.Candidate candidate : currentCandidates) {
             out.add(candidate.word + ":" + candidate.consumed);

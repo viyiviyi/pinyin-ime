@@ -472,6 +472,68 @@ public class PinyinImeAndroidTest {
     }
 
     /**
+     * 按下字母的那一刻，候选计算必须还没跑 —— 它应该挂在后台。
+     *
+     * <p>这条正面守住"打字不再等前向"这件事。长拼音一次前向在手机上是几十上百
+     * 毫秒，压在主线程序上就是打字卡；改回同步算，这里立刻变红。
+     */
+    @Test
+    public void 打完字母之后候选计算还挂在后台() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        assertFalse("前提：一开始没有待办", service.candidatePendingForTest());
+        service.onLetter('n');
+        assertTrue("按下字母之后候选该排在后台，实际已经同步算完了",
+                service.candidatePendingForTest());
+        // 算完（flush）之后待办清掉，读到的是这一串的结果
+        assertFalse(service.currentCandidatesForTest().isEmpty());
+        assertFalse("flush 之后不该还有待办", service.candidatePendingForTest());
+    }
+
+    /**
+     * 候选计算改到后台之后，读到的候选必须对应**最后那串拼音**。
+     *
+     * <p>这条守的是"代次"那套逻辑：连打五个字母时后台可能已经在算中间某一串，
+     * 算完如果直接画上去，用户已经多打了两个字，屏幕上却是旧输入的候选 ——
+     * 那时按空格会选错词。flushCandidates 必须只按最后一串重算，并让旧结果作废。
+     */
+    @Test
+    public void 连打多个字母之后候选对应的是最后那串() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        // 一次 flush 把待办算完，中间那些被取代的输入不该留下任何痕迹
+        List<String> candidates = service.currentCandidatesForTest();
+        assertFalse("该拿到候选，实际空", candidates.isEmpty());
+        assertTrue("nihao 的第一批里该有「你好」，实际：" + candidates.subList(0, Math.min(8, candidates.size())),
+                candidates.contains("你好"));
+        assertEquals("候选对应的拼音该是最后那串", "nihao", service.composingForTest());
+    }
+
+    /**
+     * 后台算完要自己刷到候选栏上，不需要谁再点一下。
+     *
+     * <p>用轮询等，是因为这一步天然是异步的：算完在后台线程，画到界面上要回
+     * 主线程。测的是"这条链路真的通了"，而不是某个时间点。
+     */
+    @Test
+    public void 候选在后台算完之后自己会出现在候选栏上() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        // 不调用任何测试读到候选的钩子（那些会同步 flush），只让主线程跑回调
+        boolean appeared = waitFor(() -> {
+            shadowOf(Looper.getMainLooper()).idle();
+            return service.visibleCandidatesForTestWithoutFlush().contains("你好");
+        }, 5_000);
+        assertTrue("后台算出来的候选该自己刷到候选栏上", appeared);
+    }
+
+    /**
      * 候选词的上下留白不能比内容还占地方。
      *
      * 真机上坏过：候选栏从 46dp 压到 37dp，候选词上下各 9dp 的留白却没跟着收，
