@@ -491,6 +491,94 @@ public class PinyinImeAndroidTest {
     }
 
     /**
+     * 按键之后候选立刻就得有东西可看，不能等模型。
+     *
+     * <p>第一段只走词库和组合（实测 0.3~5 毫秒），第二段才是模型。这条守的是
+     * 第一段：不推进时间、不 flush，候选栏里就该已经有词。
+     */
+    @Test
+    public void 按下字母之后立刻就有词库候选() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        service.onLetter('n');
+        List<String> shown = service.visibleCandidatesForTestWithoutFlush();
+        assertFalse("按下第一个字母就该有候选，实际空", shown.isEmpty());
+        assertTrue("打 n 该出「你」「呢」这类词，实际：" + shown, shown.contains("你"));
+    }
+
+    /**
+     * 模型算完之后整批替换，候选栏不许变空。
+     *
+     * <p>替换那一刻如果先清空再重建，用户会看到候选闪一下；更糟的是他可能正好
+     * 在那一下按了空格。这条确认换完之后仍然有候选。
+     */
+    @Test
+    public void 模型算完替换之后候选栏仍然有词() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        List<String> quick = service.visibleCandidatesForTestWithoutFlush();
+        assertFalse("先得有词库候选", quick.isEmpty());
+
+        shadowOf(Looper.getMainLooper()).idleFor(400, java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertTrue("模型算完该替换过", service.candidateComputationsForTest() >= 1);
+        boolean filled = waitFor(() -> {
+            shadowOf(Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+            List<String> now = service.visibleCandidatesForTestWithoutFlush();
+            return !now.isEmpty() && now.contains("你好");
+        }, 5_000);
+        assertTrue("完整候选替换之后该有「你好」", filled);
+    }
+
+    /**
+     * 按键之后候选栏立刻就有词，不用等模型。
+     *
+     * <p>候选分两段出：先摆一版只走词库的（实测 0.3~5 毫秒），模型算完再替换。
+     * 这条守住"第一段真的画上去了"—— 不画的话用户打完字要干等几十毫秒。
+     */
+    @Test
+    public void 按键之后立刻就有词库候选() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        // 不推进时间、不 flush：此刻模型还没算，但屏幕上应该已经有词了
+        List<String> shown = service.visibleCandidatesForTestWithoutFlush();
+        assertFalse("按键之后候选栏就该有词，实际空", shown.isEmpty());
+        assertTrue("nihao 的词库候选里该有「你好」，实际：" + shown, shown.contains("你好"));
+    }
+
+    /**
+     * 按空格上屏的必须正是屏幕上摆着的第一个词。
+     *
+     * <p>这里曾经出过问题：上屏前又重算了一版完整候选，于是"看到的"和
+     * "上屏的"不是一个词（实测 `keeyi` 快版第一是「可以」、完整版第一是「刻意」）。
+     */
+    @Test
+    public void 按空格上屏的是屏幕上摆着的第一个词() throws Exception {
+        PinyinInputMethod service = startService();
+        final List<String> committed = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                committed.add(text.toString());
+                return true;
+            }
+        });
+        clearComposing(service);
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        String shownFirst = service.visibleCandidatesForTestWithoutFlush().get(0);
+        service.onSpace();
+        assertFalse("该上屏一个词，实际没有", committed.isEmpty());
+        assertEquals("上屏的该是屏幕上第一个", shownFirst, committed.get(0));
+    }
+
+    /**
      * 打字过程中不算候选，停手才算。
      *
      * <p>这条守住"每个字母都算一次"那个毛病：连打五个字母之后待办还挂着，

@@ -741,6 +741,27 @@ public final class ImeEngine {
 
     /** 算候选。input 是用户敲进来的原始字母串。 */
     public List<Candidate> candidates(String input, int limit) {
+        return candidates(input, limit, false);
+    }
+
+    /**
+     * 先出一版**不含模型**的候选，让界面立刻有事可显示。
+     *
+     * <p>完整候选要走拼音模型解码、旧模型打分、顺序精排，一次几十毫秒；这些
+     * 东西只影响"排得准不准"，不影响"有没有得选"。词库命中和组合拼接都是纯
+     * 查表，几毫秒就能给出第一批。所以界面先画这一版，模型算完再整批替换。
+     *
+     * <p>跳过的三块：字格解码（旧）、拼音模型整句解码（新）、以及两次模型打分。
+     * 留下的都是词库本地的路：精确、前缀、音节树（含容错）、邻键、组合。
+     *
+     * @param input 用户敲进来的原始字母串
+     * @param limit 最多给几条
+     */
+    public List<Candidate> candidatesFast(String input, int limit) {
+        return candidates(input, limit, true);
+    }
+
+    private List<Candidate> candidates(String input, int limit, boolean skipModel) {
         if (input == null || input.isEmpty() || limit <= 0) {
             lastCandidates = Collections.emptyList();
             return lastCandidates;
@@ -834,10 +855,15 @@ public final class ImeEngine {
         //
         // 只在输入够长时启用：一两个字母上字格和词级解释的是同一批单字，而字格
         // 在首字母串上的信噪比明显更差（见 trie 字段的说明）。
-        if (pinyinDecoder != null) {
-            addPinyinDecoded(pool, normalized, input, seed);
-        } else {
-            addDecoded(pool, normalized, seed);
+        // skipModel 时两路解码都不跑：旧的字格解码是 beam 搜索、新的拼音模型是
+        // 整串前向，两者都是这里最贵的部分。它们只影响"长句排得准不准"，
+        // 不影响"有没有候选"—— 那件事词库和组合已经回答了。
+        if (!skipModel) {
+            if (pinyinDecoder != null) {
+                addPinyinDecoded(pool, normalized, input, seed);
+            } else {
+                addDecoded(pool, normalized, seed);
+            }
         }
         tick(4);
 
@@ -885,17 +911,19 @@ public final class ImeEngine {
         // 候选之间的相对次序。
         float[] logits = new float[count];
         float maxLogit = Float.NEGATIVE_INFINITY;
-        for (int i = 0; i < count; i++) {
-            logits[i] = scoreWord(ctx, ordered.get(i).word);
-            if (logits[i] > maxLogit) {
-                maxLogit = logits[i];
+        if (!skipModel) {
+            for (int i = 0; i < count; i++) {
+                logits[i] = scoreWord(ctx, ordered.get(i).word);
+                if (logits[i] > maxLogit) {
+                    maxLogit = logits[i];
+                }
             }
         }
         float sumExp = 0f;
         for (float value : logits) {
             sumExp += (float) Math.exp(value - maxLogit);
         }
-        boolean usableLogits = sumExp > 0f;
+        boolean usableLogits = !skipModel && sumExp > 0f;
         float logSumExp = usableLogits ? maxLogit + (float) Math.log(sumExp) : 0f;
         float effectiveModelWeight = decoder.modelWeight() * singleSyllableBoost(normalized);
 
@@ -1068,8 +1096,10 @@ public final class ImeEngine {
 
         tick(5);
         scored.sort(candidateOrder(normalized));
-        scored = refineWithSequentialModel(ctx, scored, normalized,
-                effectiveModelWeight, oldModelScores);
+        if (!skipModel) {
+            scored = refineWithSequentialModel(ctx, scored, normalized,
+                    effectiveModelWeight, oldModelScores);
+        }
         if (isShortSpelledOut(paths)) {
             scored = putMadeBehind(scored, normalized, hasExactCandidate(scored));
         } else {

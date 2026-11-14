@@ -1560,7 +1560,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         buildToolButtons();
         layoutCandidateBar();
-        // 真正的候选计算放到后台：见 scheduleCandidates 的说明。
+        // 候选分两段出：快版立刻画、完整版停手再算。都收在 scheduleCandidates 里，
+        // 这里只负责把"输入变了"这件事交给它。
         scheduleCandidates(composing);
     }
 
@@ -1575,14 +1576,26 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         final int generation = ++candidateGeneration;
         pendingCandidateInput = input;
         pendingCandidateGeneration = generation;
-        // **等手停下来再算。**
+
+        // ---- 第一段：不含模型的候选，立刻画 ----
         //
-        // 原来每个字母都立刻排一次后台计算，虽然不卡主线程了，但一次前向几十
-        // 毫秒、连打十个字母就是十次，纯浪费 —— 而且前面那九次的结果在打下一个
-        // 字母时立刻就过期了，一次都留不下来。
+        // 词库查表 + 组合拼接，实测 0.3~5 毫秒（完整版 10~65 毫秒）。这部分
+        // 只回答"有哪些候选"，不回答"哪个排第一"，所以不等模型也能看。
+        // 打字过程中每按一个字母都刷这一版：键盘跟手，候选栏也不会空着。
+        List<ImeEngine.Candidate> quick;
+        synchronized (candidateLock) {
+            quick = engine.candidatesFast(input, CANDIDATES_REQUESTED);
+        }
+        if (generation == candidateGeneration && activePanel == PANEL_KEYBOARD) {
+            currentCandidates = quick;
+            renderCandidateList(quick);
+        }
+
+        // ---- 第二段：完整候选，等手停下来再算 ----
         //
-        // 现在按"停顿"触发：每次按键只是把计时器往后推，停手 {@link #CANDIDATE_DEBOUNCE_MS}
-        // 毫秒才真的算一次。打字过程中候选栏保持上一次的结果不动，不会闪。
+        // 完整版要走拼音模型解码、旧模型打分、顺序精排，一次几十毫秒，连着算
+        // 十次就是纯浪费 —— 中间那些结果在打下一个字母时立刻过期。所以按"停顿"
+        // 触发：每次按键只把计时器往后推，停手才真的算一次，算完整批替换。
         handler.removeCallbacks(candidateDebounceTask);
         handler.postDelayed(candidateDebounceTask, CANDIDATE_DEBOUNCE_MS);
     }
@@ -1634,10 +1647,16 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (candidateBar == null) {
             return;
         }
+        // 记住横向位置：完整候选替换快版时，用户可能已经滑到后面在看了，
+        // 这时候把位置弹回开头等于把他在找的那个词藏起来。
+        final int scrollX = candidateScroll == null ? 0 : candidateScroll.getScrollX();
         candidateBar.removeAllViews();
         int shown = Math.min(list.size(), CANDIDATES_SHOWN);
         for (int i = 0; i < shown; i++) {
             candidateBar.addView(makeCandidateView(list.get(i)));
+        }
+        if (candidateScroll != null && scrollX > 0) {
+            candidateScroll.post(() -> candidateScroll.scrollTo(scrollX, 0));
         }
     }
 
@@ -5219,11 +5238,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /**
      * 第一个候选，没有就是 {@code null}。
      *
-     * <p>先 flush：用户打完最后一个字母立刻按空格时，后台那批可能还没算完，
-     * 不 flush 就会拿上一个字母的候选上屏 —— 那是选错词，不是慢一点。
+     * <p>**不 flush**，直接取屏幕上现在摆着的那个。用户按空格上屏的应该正是
+     * 他看到的那个词；如果这里再重算一版完整候选，第一候选可能变了（实测
+     * `keeyi` 快版第一是「可以」、完整版第一是「刻意」），于是用户看到「可以」
+     * 按下空格却出来「刻意」—— 那是选错词，比慢一点严重得多。
+     *
+     * <p>候选栏里的东西一直和当前拼音对得上：每次输入变化都会同步摆上快版
+     * （见 scheduleCandidates），不会出现"还停在上一个字母"的情况。
      */
     private ImeEngine.Candidate firstCandidateOrNull() {
-        flushCandidates();
         return currentCandidates.isEmpty() ? null : currentCandidates.get(0);
     }
 
