@@ -36,7 +36,7 @@ import java.util.Set;
 public class MultiPinyinRankReportTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
     private static final String UNIHAN =
             "C:/apps/dsh_workspace/bounded-memory-lm/data/Unihan_Readings.txt";
     private static final int CANDIDATES = 400;

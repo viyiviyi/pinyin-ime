@@ -32,7 +32,7 @@ import java.util.Set;
 public class ReadingCoverageReportTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     @Test
     public void 词库收录的读音覆盖报告() throws Exception {

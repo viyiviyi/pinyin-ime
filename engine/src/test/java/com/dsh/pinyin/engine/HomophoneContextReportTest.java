@@ -44,7 +44,7 @@ import java.util.Map;
 public class HomophoneContextReportTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
     private static final String CORPUS = "../tools/dict/data/corpus-mixed.txt";
 
     private static final int CORPUS_LINES = 20000;

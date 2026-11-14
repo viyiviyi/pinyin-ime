@@ -40,7 +40,7 @@ import java.util.Set;
 public class SuggestionQualityTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
     private static final String CORPUS = "../../bounded-memory-lm/data/corpus/law.txt";
 
     private static final int CORPUS_CHARS = 1_500_000;

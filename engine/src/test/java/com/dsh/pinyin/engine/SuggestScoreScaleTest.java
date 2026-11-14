@@ -11,7 +11,7 @@ import java.util.Locale;
 public class SuggestScoreScaleTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     @Test
     public void 两种分的量级() throws Exception {

@@ -30,7 +30,7 @@ import java.util.Locale;
 public class CandidateScreenReportTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     /** 候选栏一屏大概能摆这么多 —— 报告按这个宽度展示。 */
     private static final int SCREEN = 12;

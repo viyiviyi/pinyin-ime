@@ -21,7 +21,7 @@ import java.util.Locale;
 public class StepByStepProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     /** 词 → 逐字拼音。 */
     private static final String[][] CASES = {

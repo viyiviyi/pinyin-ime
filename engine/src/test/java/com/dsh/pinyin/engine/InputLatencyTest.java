@@ -34,7 +34,7 @@ import java.util.Locale;
 public class InputLatencyTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     /** 每个输入热身多少次。 */
     private static final int WARMUP = 5;

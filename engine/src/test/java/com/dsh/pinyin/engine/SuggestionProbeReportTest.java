@@ -35,7 +35,7 @@ import java.util.Map;
 public class SuggestionProbeReportTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
     private static final String CORPUS = "../tools/dict/data/corpus-mixed.txt";
 
     private static final int MAX_LINES = 4000;

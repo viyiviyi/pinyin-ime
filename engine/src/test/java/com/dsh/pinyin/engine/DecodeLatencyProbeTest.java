@@ -26,7 +26,7 @@ import java.util.Locale;
 public class DecodeLatencyProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     /** 从短到长，覆盖真实使用的分布。 */
     private static final String[] INPUTS = {

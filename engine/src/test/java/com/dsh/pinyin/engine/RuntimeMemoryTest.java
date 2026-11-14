@@ -21,7 +21,7 @@ import java.util.List;
 public class RuntimeMemoryTest {
 
     private static final String DICT_PATH = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL_PATH = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL_PATH = "../tools-cache/pinyin-legacy.model";
     private static final String REPORT = "build/memory-report.txt";
 
     /** 保住引用，免得刚建好的东西被 GC 掉、量出来是 0。 */

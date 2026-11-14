@@ -23,7 +23,7 @@ public class PinyinOnlineLearningTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
     private static final String MODEL = "../app/src/main/assets/pinyin-py.model";
-    private static final String OLD_MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String OLD_MODEL = "../tools-cache/pinyin-legacy.model";
 
     private static ImeEngine newEngine() throws Exception {
         try (InputStream dictIn = new FileInputStream(DICT);

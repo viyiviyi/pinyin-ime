@@ -51,6 +51,8 @@ public final class PinyinDecoder {
      */
     private static final float COST_TYPO = 2.0f;
     private static final float COST_SYLLABLE = 1.0f;
+    /** 相邻音节成词能抵掉多少代价。要够大才能分辨 `fang'an` 和 `fan'gan`。 */
+    private static final float COST_WORD_HIT = 1.2f;
     /** 最多容忍几处手误：再多就不是打字问题了。 */
     private static final int MAX_TYPOS = 2;
     /** 一条输入最多切几个音节。 */
@@ -83,6 +85,8 @@ public final class PinyinDecoder {
     private final List<String> allReadings = new ArrayList<>();
     /** 音节 → 允许的字 token（读音差不超过一个字母）。 */
     private final Map<String, int[]> allowedCache = new LinkedHashMap<>();
+    /** 末尾半截音节的前缀 → 候选字。和 allowedCache 分开，键的含义不一样。 */
+    private final Map<String, int[]> prefixCache = new LinkedHashMap<>();
 
     /** 词库里每个词的最高词频，用来算成词加成。 */
     private final Map<String, Integer> wordFreq = new LinkedHashMap<>();
@@ -297,7 +301,10 @@ public final class PinyinDecoder {
                 // 手误是输入的一部分，不是要提前抹平的噪声。
                 ids[i] = vocab.charsOf(typed.get(i));
                 // 候选字却要按**他想打的那个音节**去取：`woo` 该给「我」这批字。
-                allowed[i] = allowedFor(split.syllables.get(i));
+                // 末尾那一段还没打完时，按"以它开头的所有音节"取。
+                boolean partial = split.partialTail && i == split.syllables.size() - 1;
+                allowed[i] = partial ? allowedForPrefix(split.syllables.get(i))
+                        : allowedFor(split.syllables.get(i));
             }
             float[][] raw = model.forward(contextTokens, ids, allowed);
 
@@ -394,11 +401,25 @@ public final class PinyinDecoder {
         final List<String> syllables;
         /** 手误处数与音节数折算出来的代价，越低越好。 */
         final float penalty;
+        /**
+         * 最后一个音节**没打完**（`mingtianw` 的那个 w）。
+         *
+         * <p>这种输入不该没有候选：用户打字是逐个字母来的，每敲一下都该看到
+         * "整句可能是什么"。老的字格解码器有这条路，换成拼音模型之后漏了，
+         * 实测打 `mingtianw` 只出半截单字，一个整句预测都没有。
+         */
+        final boolean partialTail;
 
         Split(List<String> typed, List<String> syllables, float penalty) {
+            this(typed, syllables, penalty, false);
+        }
+
+        Split(List<String> typed, List<String> syllables, float penalty,
+              boolean partialTail) {
             this.typed = typed;
             this.syllables = syllables;
             this.penalty = penalty;
+            this.partialTail = partialTail;
         }
     }
 
@@ -407,6 +428,7 @@ public final class PinyinDecoder {
         final List<String> typed = new ArrayList<>();
         final List<String> syllables = new ArrayList<>();
         int typos;
+        boolean partialTail;
     }
 
     /**
@@ -452,6 +474,25 @@ public final class PinyinDecoder {
                     String syllable = segment;
                     int typos = 0;
                     if (!PinyinSyllables.isValid(segment)) {
+                        // **末尾优先按"还没打完"处理。** 先试容错会被它抢先：
+                        // `mingtianw` 里的 `tianw` 会被当成"少打一个字母"修回
+                        // `tian`，于是最后那个 w 凭空消失，整句预测也就没了。
+                        // 半截音节是"正在打字"的正常状态，不是手误，所以它优先。
+                        if (pos + len == n && hasReadingPrefix(segment)) {
+                            Walk partial = new Walk();
+                            partial.typed.addAll(walk.typed);
+                            partial.syllables.addAll(walk.syllables);
+                            partial.typos = walk.typos;
+                            partial.partialTail = true;
+                            partial.typed.add(segment);
+                            partial.syllables.add(segment);
+                            List<Walk> pbucket = states.get(n);
+                            pbucket.add(partial);
+                            pbucket.sort((a, b) -> Float.compare(penaltyOf(a), penaltyOf(b)));
+                            while (pbucket.size() > keepPerPos) {
+                                pbucket.remove(pbucket.size() - 1);
+                            }
+                        }
                         if (walk.typos >= MAX_TYPOS) {
                             continue;
                         }
@@ -463,6 +504,25 @@ public final class PinyinDecoder {
                             syllable = oneNeighborToSyllable(segment);
                         }
                         if (syllable == null) {
+                            // 最后一个音节还没打完（`mingtianw` 的 w）：按"以它开头
+                            // 的所有音节"取字，给出一条整句预测。不按手误罚 ——
+                            // 它不是打错，是还没打完。
+                            if (pos + len == n && hasReadingPrefix(segment)) {
+                                syllable = segment;
+                                Walk partial = new Walk();
+                                partial.typed.addAll(walk.typed);
+                                partial.syllables.addAll(walk.syllables);
+                                partial.typos = walk.typos;
+                                partial.partialTail = true;
+                                partial.typed.add(segment);
+                                partial.syllables.add(syllable);
+                                List<Walk> pbucket = states.get(n);
+                                pbucket.add(partial);
+                                pbucket.sort((a, b) -> Float.compare(penaltyOf(a), penaltyOf(b)));
+                                while (pbucket.size() > keepPerPos) {
+                                    pbucket.remove(pbucket.size() - 1);
+                                }
+                            }
                             continue;
                         }
                         typos = 1;
@@ -471,6 +531,7 @@ public final class PinyinDecoder {
                     next.typed.addAll(walk.typed);
                     next.syllables.addAll(walk.syllables);
                     next.typos = walk.typos + typos;
+                    next.partialTail = walk.partialTail;
                     next.typed.add(segment);
                     next.syllables.add(syllable);
                     List<Walk> bucket = states.get(pos + len);
@@ -501,7 +562,7 @@ public final class PinyinDecoder {
                 break;
             }
             out.add(new Split(new ArrayList<>(walk.typed), new ArrayList<>(walk.syllables),
-                    penalty));
+                    penalty, walk.partialTail));
             if (out.size() >= limit) {
                 break;
             }
@@ -509,9 +570,52 @@ public final class PinyinDecoder {
         return out;
     }
 
-    /** 一条切法的总代价：手误越多越贵，音节越多也越贵（见 COST_TYPO 的说明）。 */
-    private static float penaltyOf(Walk walk) {
-        return walk.typos * COST_TYPO + walk.syllables.size() * COST_SYLLABLE;
+    /**
+     * 一条切法的总代价：手误越多越贵，音节越多也越贵（见 COST_TYPO 的说明），
+     * 能拼出词库里的词就便宜一点。
+     *
+     * <p>最后那一项是必需的：`fangan` 既能切 `fang+an`（方案），也能切
+     * `fan+gan`（反感），两种都是零手误、都是两个音节，纯按手误和音节数
+     * 分不出高低。实测按原来的口径，长输入只试一种切法，挑中的是 `fan+gan`，
+     * 于是「这个方案我觉得不行」永远出不来，出来的是「这个反感我觉得不行」。
+     * 用"相邻两个音节在词库里成不成词"来分：`fang'an` 命中「方案」，
+     * `fan'gan` 命中「反感」—— 两个都成词，那就再看词频（见 hitWeight）。
+     */
+    private float penaltyOf(Walk walk) {
+        float cost = walk.typos * COST_TYPO + walk.syllables.size() * COST_SYLLABLE;
+        return cost - wordHitBonus(walk.syllables) * COST_WORD_HIT;
+    }
+
+    /**
+     * 这条切法里相邻音节成词的程度：命中几个词、有多常见。
+     *
+     * <p>返回 0~1 的比例，不随长度膨胀 —— 一旦会随长度增长，"音节更多"
+     * 的切法就会占便宜，那是另一个已经踩过的坑。
+     */
+    private float wordHitBonus(List<String> syllables) {
+        if (syllables.size() < 2) {
+            return 0f;
+        }
+        int hits = 0;
+        float best = 0f;
+        for (int i = 0; i + 1 < syllables.size(); i++) {
+            String key = syllables.get(i) + "'" + syllables.get(i + 1);
+            List<PinyinDict.Entry> word = dict.exact(key);
+            if (word.isEmpty()) {
+                continue;
+            }
+            hits++;
+            // 同一串拼音下按词频降序，第一条就是最常见的那个词
+            if (word.get(0).freq > best) {
+                best = word.get(0).freq;
+            }
+        }
+        if (hits == 0) {
+            return 0f;
+        }
+        float ratio = (float) hits / (syllables.size() - 1);
+        float common = (float) (Math.log(1 + best) / Math.log(1 + 200000));
+        return ratio * (0.5f + 0.5f * Math.min(1f, common));
     }
 
     private static final int MAX_SEGMENT = 6;
@@ -583,6 +687,44 @@ public final class PinyinDecoder {
             }
         }
         return null;
+    }
+
+    /** 有没有哪个音节的拼写以 {@code prefix} 开头（判断末尾是不是"还没打完"）。 */
+    private boolean hasReadingPrefix(String prefix) {
+        if (prefix == null || prefix.isEmpty()) {
+            return false;
+        }
+        for (String reading : allReadings) {
+            if (reading.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 以这个前缀开头的所有音节底下的字。用在"末尾还没打完"那一段。 */
+    private int[] allowedForPrefix(String prefix) {
+        int[] cached = prefixCache.get(prefix);
+        if (cached != null) {
+            return cached;
+        }
+        java.util.LinkedHashSet<Integer> set = new java.util.LinkedHashSet<>();
+        for (String reading : allReadings) {
+            if (!reading.startsWith(prefix)) {
+                continue;
+            }
+            List<Integer> list = tokensByReading.get(reading);
+            if (list != null) {
+                set.addAll(list);
+            }
+        }
+        int[] out = new int[set.size()];
+        int at = 0;
+        for (int token : set) {
+            out[at++] = token;
+        }
+        prefixCache.put(prefix, out);
+        return out;
     }
 
     private int[] allowedFor(String syllable) {

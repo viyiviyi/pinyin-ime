@@ -16,7 +16,7 @@ import java.util.Locale;
 public class BlockedWordProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     private static final String[][] CASES = {
             {"机班", "jiban"},

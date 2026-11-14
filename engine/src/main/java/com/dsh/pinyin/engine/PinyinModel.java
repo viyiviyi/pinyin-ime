@@ -32,6 +32,13 @@ public final class PinyinModel {
     private final int layers;
     private final int sepId;
     private final int sylId;
+    /**
+     * "这里没有拼音，请按上文直接猜下一个字"的标记（v11 起）。
+     *
+     * <p>有了它，同一个模型既解拼音串，也做纯上文预测 —— 候选排序和联想用的
+     * 就是后者。原来那是另一个模型，多占 17 MB。
+     */
+    private final int nopinyinId;
 
     private final float[] embed;      // CHARS × DIM
     /**
@@ -41,7 +48,15 @@ public final class PinyinModel {
      * 输出侧：改一个字的输出分数会连带改掉它作为上文被读进来的表示。v10 把它拆开，
      * 导出时把 E 复制一份，数值上和解绑前完全等价。
      */
-    private final float[] output;     // CHARS × DIM
+    private final float[] output;
+    /**
+     * "纯上文猜下一个字"那一侧的独立输出头（v12 起）。
+     *
+     * <p>{@code output} 给解拼音用，这一份给候选排序和联想用。分开的理由
+     * 见训练脚本：一条解拼音样本带 8 个标签、一条纯上文样本只有 1 个，
+     * 共用一个头的话后者会被饿着（实测联想命中 5.8% → 3.9%）。
+     */
+    private final float[] output2;     // CHARS × DIM
     /** 在线学习改过的行，收键盘时按增量落盘，见 {@link #saveDelta}。 */
     private final java.util.Set<Integer> changedRows = new java.util.LinkedHashSet<>();
     private final float[][] wq;
@@ -62,7 +77,7 @@ public final class PinyinModel {
     private float[][] ropeSinTable;
 
     private PinyinModel(int chars, int dim, int heads, int headDim, int ffn, int layers,
-                        int sepId, int sylId) {
+                        int sepId, int sylId, int nopinyinId) {
         this.chars = chars;
         this.dim = dim;
         this.heads = heads;
@@ -71,8 +86,10 @@ public final class PinyinModel {
         this.layers = layers;
         this.sepId = sepId;
         this.sylId = sylId;
+        this.nopinyinId = nopinyinId;
         this.embed = new float[chars * dim];
         this.output = new float[chars * dim];
+        this.output2 = new float[chars * dim];
         this.wq = new float[layers][dim * dim];
         this.wk = new float[layers][dim * dim];
         this.wv = new float[layers][dim * dim];
@@ -113,43 +130,56 @@ public final class PinyinModel {
             throw new IOException("不是 PYM1 模型文件");
         }
         int version = in.readUnsignedShort();
-        if (version != 9 && version != 10) {
-            throw new IOException("模型版本 " + version + "，这个代码只认 9 和 10");
+        // 版本 13 = fp16 且只有解拼音一个输出头；14 = fp16 且带"纯上文"那个头。
+        // 两个维度（精度、头数）不能挤在一个号码里 —— 12 是 fp32 双头，
+        // 13 是 fp16 单头，14 是 fp16 双头。
+        if (version < 9 || version > 14) {
+            throw new IOException("模型版本 " + version + "，这个代码只认 9 到 14");
         }
+        boolean fp16 = version >= 13;
+        boolean hasO2 = version == 12 || version == 14;
         int chars = in.readInt();
         long hash = in.readLong();
         int maxSentences = in.readInt();
         int layers = in.readInt();
         int sepId = in.readInt();
         int sylId = in.readInt();
+        // v11 才有：纯上文预测用的标记。旧文件没有这一段，给 -1 表示不可用。
+        int nopinyinId = version >= 11 ? in.readInt() : -1;
         if (chars != ModelConfig.CHARS) {
             throw new IOException("字表大小对不上：" + chars);
         }
         PinyinModel model = new PinyinModel(chars, ModelConfig.DIM, ModelConfig.HEADS,
-                ModelConfig.HEAD_DIM, ModelConfig.FFN, layers, sepId, sylId);
+                ModelConfig.HEAD_DIM, ModelConfig.FFN, layers, sepId, sylId, nopinyinId);
         model.modelHash = hash;
         model.maxSentences = maxSentences;
-        readFloats(in, model.embed);
+        readFloats(in, model.embed, fp16);
         if (version >= 10) {
-            readFloats(in, model.output);
+            readFloats(in, model.output, fp16);
         } else {
             // v9 是权重绑定：输出矩阵就是 E 的一份副本
             System.arraycopy(model.embed, 0, model.output, 0, model.embed.length);
         }
-        for (int l = 0; l < layers; l++) {
-            readFloats(in, model.wq[l]);
-            readFloats(in, model.wk[l]);
-            readFloats(in, model.wv[l]);
-            readFloats(in, model.wo[l]);
-            readFloats(in, model.wf1[l]);
-            readFloats(in, model.wf2[l]);
-            readFloats(in, model.ln1g[l]);
-            readFloats(in, model.ln1b[l]);
-            readFloats(in, model.ln2g[l]);
-            readFloats(in, model.ln2b[l]);
+        if (hasO2) {
+            readFloats(in, model.output2, fp16);
+        } else {
+            // 旧文件只有一个头，纯上文预测就共用它
+            System.arraycopy(model.output, 0, model.output2, 0, model.output.length);
         }
-        readFloats(in, model.lnfg);
-        readFloats(in, model.lnfb);
+        for (int l = 0; l < layers; l++) {
+            readFloats(in, model.wq[l], fp16);
+            readFloats(in, model.wk[l], fp16);
+            readFloats(in, model.wv[l], fp16);
+            readFloats(in, model.wo[l], fp16);
+            readFloats(in, model.wf1[l], fp16);
+            readFloats(in, model.wf2[l], fp16);
+            readFloats(in, model.ln1g[l], fp16);
+            readFloats(in, model.ln1b[l], fp16);
+            readFloats(in, model.ln2g[l], fp16);
+            readFloats(in, model.ln2b[l], fp16);
+        }
+        readFloats(in, model.lnfg, fp16);
+        readFloats(in, model.lnfb, fp16);
         return model;
     }
 
@@ -163,6 +193,44 @@ public final class PinyinModel {
 
     public int maxSentences() {
         return maxSentences;
+    }
+
+    /** fp16 转 fp32（JDK 17 没有现成的转换函数）。 */
+    private static float halfToFloat(short half) {
+        int h = half & 0xFFFF;
+        int sign = (h >>> 15) & 1;
+        int exp = (h >>> 10) & 0x1F;
+        int mant = h & 0x3FF;
+        float value;
+        if (exp == 0) {
+            value = (float) (mant * Math.pow(2, -24));
+        } else if (exp == 0x1F) {
+            value = mant == 0 ? Float.POSITIVE_INFINITY : Float.NaN;
+        } else {
+            value = (float) ((1 + mant / 1024.0) * Math.pow(2, exp - 15));
+        }
+        return sign == 1 ? -value : value;
+    }
+
+    private static void readFloats(DataInputStream in, float[] into, boolean fp16)
+            throws IOException {
+        if (!fp16) {
+            readFloats(in, into);
+            return;
+        }
+        byte[] buffer = new byte[2 * 4096];
+        int done = 0;
+        while (done < into.length) {
+            int batch = Math.min(4096, into.length - done);
+            in.readFully(buffer, 0, batch * 2);
+            for (int i = 0; i < batch; i++) {
+                // 小端，和 numpy 的 astype('<f2').tobytes() 对齐
+                int lo = buffer[i * 2] & 0xFF;
+                int hi = buffer[i * 2 + 1] & 0xFF;
+                into[done + i] = halfToFloat((short) ((hi << 8) | lo));
+            }
+            done += batch;
+        }
     }
 
     private static void readFloats(DataInputStream in, float[] into) throws IOException {
@@ -362,6 +430,170 @@ public final class PinyinModel {
             }
         }
         return applied;
+    }
+
+    /** v11 起才有的"纯上文预测下一个字"是否可用。 */
+    public boolean supportsNextChar() {
+        return nopinyinId >= 0;
+    }
+
+    /**
+     * 纯看上文，整张字表的下一个字的 logits。
+     *
+     * <p>输入是 `上文汉字 ... [SEP] [无拼音]`，取最后那个标记位置的隐状态投影回
+     * 字表。它和"解拼音"走的是同一次前向、同一套权重，区别只在分隔符后面放什么：
+     * 放字母就是解拼音，放这个标记就是"按上文猜下一个字"。
+     *
+     * @param contextTokens 已上屏的汉字 id，可以为空
+     * @return 长度 {@link #chars()} 的 logits；模型不支持时返回 null
+     */
+    public float[] nextScores(int[] contextTokens) {
+        float[] out = new float[chars];
+        if (!nextScores(contextTokens, out)) {
+            return null;
+        }
+        return out;
+    }
+
+    /**
+     * 同上，但把结果写进调用方给的数组，省掉每次几百 KB 的分配。
+     *
+     * @return 模型不支持"纯上文预测"时返回 false，调用方应当当作"模型不表态"
+     */
+    public boolean nextScores(int[] contextTokens, float[] into) {
+        if (nopinyinId < 0 || into == null || into.length < chars) {
+            return false;
+        }
+        int[] ids = new int[contextTokens.length + 2];
+        System.arraycopy(contextTokens, 0, ids, 0, contextTokens.length);
+        ids[contextTokens.length] = sepId;
+        ids[contextTokens.length + 1] = nopinyinId;
+        float[][] hidden = runLayers(ids);
+        project2(hidden[ids.length - 1], into);
+        return true;
+    }
+
+    /**
+     * 给"上文之后出现的这个字"打分。
+     *
+     * <p>候选排序里要问的就是这件事：这个词的第一个字接在上文后像不像话。
+     */
+    public float scoreNext(int[] contextTokens, int token) {
+        if (nopinyinId < 0 || token < 0 || token >= chars) {
+            return 0f;
+        }
+        int[] ids = new int[contextTokens.length + 2];
+        System.arraycopy(contextTokens, 0, ids, 0, contextTokens.length);
+        ids[contextTokens.length] = sepId;
+        ids[contextTokens.length + 1] = nopinyinId;
+        float[][] hidden = runLayers(ids);
+        float[] row = hidden[ids.length - 1];
+        int base = token * dim;
+        float sum = 0f;
+        for (int i = 0; i < dim; i++) {
+            sum += output2[base + i] * row[i];
+        }
+        return sum;
+    }
+
+    /**
+     * 一个词接在上文之后有多像话：逐字推进，取平均分。
+     *
+     * <p>第一个字只看上文，第二个字看上文加第一个字……所以每个字都要重新做一次
+     * 前向。这比分一次便宜不了，但它换来的是"同一个首字底下不同词能分开"，
+     * 联想排序要的正是这个（见 ImeEngine.refineSuggestionsWithModel）。
+     *
+     * @param maxChars 最多看前几个字
+     */
+    public float scoreWord(int[] contextTokens, int[] wordTokens, int maxChars) {
+        if (nopinyinId < 0 || wordTokens == null || wordTokens.length == 0) {
+            return 0f;
+        }
+        int n = Math.min(wordTokens.length, Math.max(1, maxChars));
+        int[] ctx = new int[contextTokens.length + n];
+        System.arraycopy(contextTokens, 0, ctx, 0, contextTokens.length);
+        int len = contextTokens.length;
+        float sum = 0f;
+        int counted = 0;
+        for (int i = 0; i < n; i++) {
+            sum += scoreNext(java.util.Arrays.copyOf(ctx, len), wordTokens[i]);
+            counted++;
+            ctx[len++] = wordTokens[i];
+        }
+        return counted == 0 ? 0f : sum / counted;
+    }
+
+    /**
+     * 在线学习一步（纯上文预测那一侧）：把这个字在输出矩阵里的那一行往上推。
+     *
+     * <p>只动 O，不动 E 和注意力层 —— 理由见 {@link #learn}。
+     */
+    public void learnNext(int[] contextTokens, int token, float rate) {
+        if (nopinyinId < 0 || token < 0 || token >= chars || rate <= 0f) {
+            return;
+        }
+        int[] ids = new int[contextTokens.length + 2];
+        System.arraycopy(contextTokens, 0, ids, 0, contextTokens.length);
+        ids[contextTokens.length] = sepId;
+        ids[contextTokens.length + 1] = nopinyinId;
+        float[][] hidden = runLayers(ids);
+        learnOn(output2, hidden[ids.length - 1], token, rate);
+    }
+
+    /**
+     * 在指定的输出头上走一步学习。
+     *
+     * <p>这里**不登记**"改过的行"：那份增量文件只存解拼音头的行号
+     * （{@link #saveDelta} 的格式没变），把纯上文的行也记进去，读回来会覆盖
+     * 到错的矩阵上。代价是这一侧的在线学习只在本次会话内有效。
+     */
+    private void learnOn(float[] head, float[] hidden, int token, float rate) {
+        int base = token * dim;
+        double before = 0;
+        for (int i = 0; i < dim; i++) {
+            double v = head[base + i];
+            before += v * v;
+        }
+        before = Math.sqrt(before);
+        for (int i = 0; i < dim; i++) {
+            head[base + i] += rate * hidden[i];
+        }
+        double after = 0;
+        for (int i = 0; i < dim; i++) {
+            double v = head[base + i];
+            after += v * v;
+        }
+        after = Math.sqrt(after);
+        if (before > 1e-6 && after > 1e-6) {
+            float scale = (float) (before / after);
+            for (int i = 0; i < dim; i++) {
+                head[base + i] *= scale;
+            }
+        }
+    }
+
+    /** 把一行隐状态投影到整张字表（解拼音那个头）。 */
+    private void project(float[] row, float[] into) {
+        for (int v = 0; v < chars; v++) {
+            int base = v * dim;
+            float sum = 0f;
+            for (int i = 0; i < dim; i++) {
+                sum += output[base + i] * row[i];
+            }
+            into[v] = sum;
+        }
+    }
+
+    /** 投影到"纯上文猜字"那个头。 */
+    private void project2(float[] row, float[] into) {
+        for (int v = 0; v < chars; v++) {
+            int base = v * dim;
+            float sum = 0f;
+            for (int i = 0; i < dim; i++) {
+                sum += output2[base + i] * row[i];
+            }
+            into[v] = sum;
+        }
     }
 
     /**

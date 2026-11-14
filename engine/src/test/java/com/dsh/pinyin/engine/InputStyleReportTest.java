@@ -41,7 +41,7 @@ import java.util.Locale;
 public class InputStyleReportTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
     private static final String ESSAY = "../tools/dict/data/rime-essay.txt";
 
     private static final int SAMPLE_PER_LEN = 300;

@@ -23,7 +23,7 @@ import java.util.Locale;
 public class NextCharProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     /** 能一眼判断对错的上文：正经话、口语、工作语域、中英混排。 */
     private static final String[] CONTEXTS = {

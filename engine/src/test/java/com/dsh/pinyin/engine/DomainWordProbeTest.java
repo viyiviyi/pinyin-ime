@@ -18,7 +18,7 @@ import java.util.Locale;
 public class DomainWordProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
     private static final String DOMAIN = "../app/src/main/assets/domain-words.txt";
     private static final int LIMIT = 200;
 

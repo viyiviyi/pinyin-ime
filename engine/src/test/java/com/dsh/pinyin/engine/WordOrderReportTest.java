@@ -39,7 +39,7 @@ import java.util.Locale;
 public class WordOrderReportTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
     private static final String ESSAY = "../tools/dict/data/rime-essay.txt";
 
     /** 每种长度取多少个样本（按词频从高到低）。 */

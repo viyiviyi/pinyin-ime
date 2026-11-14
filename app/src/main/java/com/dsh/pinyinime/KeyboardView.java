@@ -258,7 +258,11 @@ public class KeyboardView extends View {
                     new KeySpec("q", "1", 'q'), new KeySpec("w", "2", 'w'),
                     new KeySpec("e", "3", 'e'), new KeySpec("r", "4", 'r'),
                     new KeySpec("t", "5", 't'), new KeySpec("y", "6", 'y'),
-                    new KeySpec("u", "7", 'u'), new KeySpec("i", "8", 'i'),
+                    // 7 和 8 的下滑给花括号：写代码、填模板要用，而花括号在符号页
+                    // 里还要再翻一层。和方括号一样两个模式都是半角 —— 全角花括号
+                    // 没人用，换成全角反而敲不出想要的那个字符。
+                    new KeySpec("u", "7", 'u').withDown("{"),
+                    new KeySpec("i", "8", 'i').withDown("}"),
                     // o 和 p 的上滑是 9 和 0（这一排要保持数字），方括号放到下滑那一层：
                     // 数字有整页可打，方括号只有在符号页深处才找得到，让更需要手的那个
                     // 占着字母排。

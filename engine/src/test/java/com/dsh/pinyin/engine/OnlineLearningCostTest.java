@@ -23,7 +23,7 @@ import java.util.Locale;
 public class OnlineLearningCostTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     @Test
     public void 在线学习的资源开销() throws Exception {

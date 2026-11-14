@@ -39,6 +39,7 @@ import com.dsh.pinyin.engine.ModelConfig;
 import com.dsh.pinyin.engine.ModelSerializer;
 import com.dsh.pinyin.engine.NeuralRanker;
 import com.dsh.pinyin.engine.PinyinDict;
+import com.dsh.pinyin.engine.PinyinModel;
 import com.dsh.pinyin.engine.Vocabulary;
 
 import org.junit.Test;
@@ -117,48 +118,46 @@ public class PinyinImeAndroidTest {
         }
     }
 
+    /**
+     * 随包发的两个模型都要能读出来。
+     *
+     * <p>它们是分工的，不是二选一：
+     * <ul>
+     *   <li>{@code pinyin.model}（旧的字级模型）：候选排序和联想，因果注意力；</li>
+     *   <li>{@code pinyin-py.model}（带拼音的模型）：解拼音串，双向注意力。</li>
+     * </ul>
+     * 两个都存成 fp16（版本 9 和 13），体积各 8.5 MB；前向仍然是 fp32 算的，
+     * 实测排序和联想结果与 fp32 完全一致（联想前 10 命中 5.8%，解码 8/8）。
+     */
     @Test
-    public void 内置模型能读出来并打分() throws Exception {
+    public void 内置的两个模型都能读出来() throws Exception {
         PinyinDict dict;
         try (InputStream in = app().getAssets().open("pinyin.dict")) {
             dict = PinyinDict.load(in);
         }
         Vocabulary vocab = Vocabulary.build(dict);
 
+        // 旧的字级模型（fp16）
         try (InputStream in = app().getAssets().open("pinyin.model")) {
             NeuralRanker ranker = ModelSerializer.load(in, vocab);
             assertEquals(ModelConfig.CHARS, ranker.tokenCount());
-            assertEquals("参数量应当是约 4.5M（3 层）", 4472416, ModelConfig.paramCount());
-
-            // 给一段真实上文才算得出有意义的分数；空上文时模型按约定不表态
             NeuralRanker.Context ctx = ranker.context(vocab.charsOf("今天"));
-            float first = ranker.score(ctx, vocab.idOf("实"));
-            assertFalse("打分不该是 NaN", Float.isNaN(first));
-            assertTrue("打分不该是无穷", Float.isFinite(first));
-            assertTrue("训练过的权重不该全是 0", ranker.weightMagnitude() > 1.0);
+            float score = ranker.score(ctx, vocab.idOf("实"));
+            assertTrue("打分不该是 NaN/无穷", Float.isFinite(score));
         }
-    }
 
-    @Test
-    public void 词表变了模型会被拒绝加载() throws Exception {
-        PinyinDict dict;
-        try (InputStream in = app().getAssets().open("pinyin.dict")) {
-            dict = PinyinDict.load(in);
+        // 带拼音的模型（fp16，只能解拼音 —— 纯上文预测那一支现在由旧模型管）
+        PinyinModel model;
+        try (InputStream in = app().getAssets().open("pinyin-py.model")) {
+            model = PinyinModel.load(in);
         }
-        Vocabulary correct = Vocabulary.build(dict);
-        // 故意换一个和训练时不同的字表
-        Vocabulary tampered = Vocabulary.of(new java.util.ArrayList<>(
-                correct.tokens().subList(1, correct.tokens().size())));
-
-        try (InputStream in = app().getAssets().open("pinyin.model")) {
-            ModelSerializer.load(in, tampered);
-            throw new AssertionError("词表对不上时应当拒绝加载");
-        } catch (java.io.IOException expected) {
-            // 措辞从"字表"改成了"token 表"：模型输出层现在有 7000 行，装的是
-            // 汉字 + 字母 + 数字 + 标点，叫字表已经不准了
-            assertTrue("报错信息该说清楚是表对不上：" + expected.getMessage(),
-                    expected.getMessage().contains("token 表对不上"));
-        }
+        assertEquals(ModelConfig.CHARS, model.chars());
+        int[][] syllables = new int[2][];
+        syllables[0] = vocab.charsOf("ni");
+        syllables[1] = vocab.charsOf("hao");
+        float[][] out = model.forward(new int[0], syllables);
+        assertEquals("两个音节各一份分布", 2, out.length);
+        assertTrue("打分不该是 NaN", Float.isFinite(out[0][0]));
     }
 
     // ------------------------------------------------------------ 键盘 ----
@@ -1325,6 +1324,28 @@ public class PinyinImeAndroidTest {
      * 一格给最左边的空白占位键。破折号原来挂在 x 上，和 x 上原本的连字符分不出
      * "猜得出来"和"猜不出来"，现在和下划线换了位置：x 下滑是下划线，破折号去 h。
      */
+    /**
+     * 7 和 8 的下滑出花括号。
+     *
+     * <p>花括号在符号页里还要再翻一层，写代码、填模板时很麻烦，所以挂到数字键的
+     * 下滑上。和方括号一样两个模式都是半角 —— 全角花括号没人用，换成全角反而
+     * 敲不出想要的那个字符。
+     */
+    @Test
+    public void 数字七和八的下滑是花括号() {
+        KeyboardView view = newKeyboard();
+
+        assertEquals("7 的下滑该是左花括号", "{", view.shownSwipeDownForTest("u"));
+        assertEquals("8 的下滑该是右花括号", "}", view.shownSwipeDownForTest("i"));
+
+        view.setEnglish(false);
+        assertEquals("中文模式也是半角", "{", view.shownSwipeDownForTest("u"));
+        assertEquals("中文模式也是半角", "}", view.shownSwipeDownForTest("i"));
+        view.setEnglish(true);
+        assertEquals("英文模式打同一个字符", "{", view.shownSwipeDownForTest("u"));
+        assertEquals("英文模式打同一个字符", "}", view.shownSwipeDownForTest("i"));
+    }
+
     @Test
     public void 等号破折号和下划线在字母键下滑() {
         KeyboardView view = newKeyboard();

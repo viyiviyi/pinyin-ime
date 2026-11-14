@@ -35,7 +35,7 @@ import java.util.TreeMap;
 public class CharRankReportTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
     /** 候选池上限。翻十几页也就这个量级，再往后没有意义。 */
     private static final int CANDIDATES = 400;
 

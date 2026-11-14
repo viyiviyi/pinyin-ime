@@ -31,7 +31,7 @@ import static org.junit.Assert.assertTrue;
 public class ModelPersistenceTest {
 
     private static final String DICT_PATH = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL_PATH = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL_PATH = "../tools-cache/pinyin-legacy.model";
 
     private static boolean assetsExist() {
         return new File(DICT_PATH).exists() && new File(MODEL_PATH).exists();

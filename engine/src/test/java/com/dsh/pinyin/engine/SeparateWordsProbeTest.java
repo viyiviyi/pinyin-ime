@@ -21,7 +21,7 @@ import java.util.Locale;
 public class SeparateWordsProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     @Test
     public void 不同词不该被拼在一起() throws Exception {

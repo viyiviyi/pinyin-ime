@@ -31,7 +31,7 @@ import java.util.Locale;
 public class InputProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     /** 一行一个输入串。写成文件是为了改输入不用动 Java。 */
     private static final Path INPUT_FILE = Paths.get("build", "probe-inputs.txt");

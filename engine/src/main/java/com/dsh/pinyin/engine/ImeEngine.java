@@ -1756,6 +1756,7 @@ public final class ImeEngine {
      * 不扣的话，「一」+「服」（log 词频 8.4 + 7.0）会把真正的词「衣服」（约 8.5）
      * 挤下去 —— 两个高频字加起来当然比一个词"大"，可「一服」根本不是词。
      */
+
     private static final float COMPOSE_PENALTY = 10.0f;
     /** 组合出来的候选给的匹配质量比词典里的真词低一档。 */
     private static final float COMPOSE_QUALITY = 0.85f;
@@ -2759,7 +2760,14 @@ public final class ImeEngine {
             ranked.add(new Suggestion(word, score));
         }
         ranked.sort((a, b) -> Float.compare(b.score, a.score));
-        ranked = refineSuggestionsWithModel(ranked);
+        // 用户自己打过这个词对（"今天 → 天气"）时，模型不许再改次序。
+        //
+        // 精排的做法是"组内按模型名次重新发分"，那会把词对账本挣来的分吃掉 ——
+        // 实测：刚打过一次的词对，被模型挤到 15 名开外。用户亲手打过的顺序比
+        // 模型的猜测可信得多，所以这种场合整条精排跳过。
+        if (topPairs.isEmpty()) {
+            ranked = refineSuggestionsWithModel(ranked);
+        }
         if (ranked.size() > limit) {
             ranked = new ArrayList<>(ranked.subList(0, limit));
         }

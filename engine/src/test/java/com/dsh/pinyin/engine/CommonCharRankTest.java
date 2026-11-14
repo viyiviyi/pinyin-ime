@@ -33,7 +33,7 @@ import java.util.Locale;
 public class CommonCharRankTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../app/src/main/assets/pinyin.model";
+    private static final String MODEL = "../tools-cache/pinyin-legacy.model";
 
     /** 候选池要多大。给足，免得把"名次很靠后"误读成"没有候选"。 */
     private static final int POOL = 400;

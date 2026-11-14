@@ -255,6 +255,12 @@ def main():
                         help='每个音节注入手误的概率')
     parser.add_argument('--truncate-rate', type=float, default=0.15,
                         help='末音节被打一半就停下的概率（训练模型容忍半截拼音）')
+    parser.add_argument('--next-char-rate', type=float, default=0.5,
+                        help='每个窗口额外产一条"纯上文猜下一个字"样本的概率')
+    parser.add_argument('--next-char-weight', type=float, default=8.0,
+                        help='纯上文样本那一个标签的损失权重。解拼音样本一条有 8 个'
+                             '左右的标签，按样本数 1:1 混会把这个分支饿死（实测联想'
+                             '前 10 命中从 5.8% 掉到 3.2%），所以要按标签加权。')
     parser.add_argument('--save-every', type=int, default=0)
     parser.add_argument('--resume', default='')
     parser.add_argument('--export-ckpt', default='',
@@ -276,9 +282,15 @@ def main():
     # 拿来做标记最省事，字表大小不用改。
     sep_id = len(tokens) - 3
     syl_id = len(tokens) - 2
+    # "这里没有拼音，请按上文直接猜下一个字"的标记。
+    #
+    # 有了它，同一个模型就能做两件事：有拼音时逐音节出字（解码），
+    # 没有拼音时纯上文预测下一个字（候选排序、联想）。原来这是两个模型，
+    # 各占 17 MB。
+    nopinyin_id = len(tokens) - 4
     unknown = len(tokens)
-    print('  词条 %d，字表 %d，分隔符 %d，音节标记 %d'
-          % (len(words), len(tokens), sep_id, syl_id))
+    print('  词条 %d，字表 %d，分隔符 %d，音节标记 %d，无拼音标记 %d'
+          % (len(words), len(tokens), sep_id, syl_id, nopinyin_id))
 
     char_pinyin = char_readings(words)
     word_pinyin = build_word_pinyin(words)
@@ -339,8 +351,15 @@ def main():
     syl_len = array.array('i')
     syl_target = array.array('i')
 
+    # 每条样本属于哪一类：0 = 解拼音（有拼音输入），1 = 纯上文猜下一个字。
+    samp_mode = array.array('b')
+    # 纯上文样本的标签单独存。**不能挤进 syl_target**：那个数组和 syl_off/syl_len
+    # 是按下标并行对齐的，往里插一条就会让后面所有样本错位（试过，直接越界）。
+    next_target = array.array('i')
     n_sent = 0
+    n_next = 0
     win = max(1, args.window_syllables)
+    rng_next = np.random.default_rng(args.seed + 5)
     for doc in docs:
         for i, pairs in enumerate(doc):
             # 上文 = 前面几篇句子的汉字 + **本句已经选过的汉字**。
@@ -361,6 +380,7 @@ def main():
                 samp_ctx_len.append(len(ctx))
                 flat_ctx.extend(ctx)
 
+                samp_mode.append(0)
                 samp_syl_start.append(len(syl_target))
                 samp_syl_len.append(len(window_pairs))
                 for pinyin, ch in window_pairs:
@@ -370,6 +390,19 @@ def main():
                     syl_target.append(ids[ch])
                 n_sent += 1
 
+                # 同一段上文，再产一条"没有拼音"的样本：标签就是这一窗的第一个字。
+                # 它教的是"读了上文之后，下一个字是谁" —— 联想和候选排序要的正是这个。
+                if ctx and rng_next.random() < args.next_char_rate:
+                    samp_mode.append(1)
+                    samp_ctx_start.append(len(flat_ctx))
+                    samp_ctx_len.append(len(ctx))
+                    flat_ctx.extend(ctx)
+                    samp_syl_start.append(len(next_target))
+                    samp_syl_len.append(0)
+                    next_target.append(ids[window_pairs[0][1]])
+                    n_next += 1
+
+    samp_mode = np.array(samp_mode, dtype=np.int8)
     samp_ctx_start = np.array(samp_ctx_start, dtype=np.int32)
     samp_ctx_len = np.array(samp_ctx_len, dtype=np.int32)
     samp_syl_start = np.array(samp_syl_start, dtype=np.int32)
@@ -380,12 +413,14 @@ def main():
     syl_len = np.array(syl_len, dtype=np.int32)
     syl_target = np.array(syl_target, dtype=np.int32)
     flat_target = syl_target
-    print('  样本 %d 条，上下文 token %d，拼音字母 %d'
-          % (n_sent, len(flat_ctx), len(flat_letters)))
+    next_target = np.array(next_target, dtype=np.int32)
+    total_samples = n_sent + n_next
+    print('  样本 %d 条（解拼音 %d，纯上文 %d），上下文 token %d，拼音字母 %d'
+          % (total_samples, n_sent, n_next, len(flat_ctx), len(flat_letters)))
 
     rng = np.random.default_rng(args.seed)
-    perm = rng.permutation(n_sent)
-    n_val = max(1, int(n_sent * args.val_fraction))
+    perm = rng.permutation(total_samples)
+    n_val = max(1, int(total_samples * args.val_fraction))
     val_idx = perm[:n_val]
     train_idx = perm[n_val:]
     print('  训练 %d，验证 %d' % (len(train_idx), len(val_idx)))
@@ -417,6 +452,14 @@ def main():
         def __init__(self):
             super().__init__()
             self.E = torch.nn.Parameter(torch.empty(chars, dim).normal_(0, 0.02))
+            # **两个输出头。** 解拼音一个（O），纯上文猜下一个字一个（O2）。
+            #
+            # 合成一个头的代价实测过：一条解拼音样本有 8 个左右的标签、一条纯上文
+            # 样本只有 1 个，标签数按样本 1:1 混时纯上文只拿到约 11% 的梯度，
+            # 联想前 10 命中从 5.8% 掉到 3.9%（加权到 8 也只回到这个数）。
+            # 分开之后两边各训各的，谁也不挤谁。
+            self.O = torch.nn.Parameter(torch.empty(chars, dim).normal_(0, 0.02))
+            self.O2 = torch.nn.Parameter(torch.empty(chars, dim).normal_(0, 0.02))
             for l in range(layers):
                 def p(name, shape):
                     setattr(self, '%s%d' % (name, l),
@@ -440,7 +483,7 @@ def main():
             x2 = x[..., half:]
             return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
-        def forward(self, idx, mask, sel):
+        def forward(self, idx, mask, sel, sel_next=None):
             b, L = idx.shape
             h = self.E[idx]
             cos = torch.cos(torch.outer(torch.arange(L, device=idx.device).float(),
@@ -465,7 +508,12 @@ def main():
             # **只投影需要的位置。** 整条序列都投影到 7000 维字表的话，一条样本
             # 46 个位置里有 38 个是拼音字母和分隔符，白算 84% 的矩阵乘 ——
             # 实测这么干只有 0.8 步/秒（120k 步要 41 小时）。
-            return h[sel] @ self.E.t()
+            hs = h[sel]
+            if sel_next is None:
+                return hs @ self.O.t()
+            # 选中的这些位置上，属于"纯上文"的那批走 O2，其余走 O
+            return torch.where(sel_next[:, None].bool(),
+                               hs @ self.O2.t(), hs @ self.O.t())
 
     model = Model().to(device)
     print('  参数量 %d（%.3f M）'
@@ -507,7 +555,10 @@ def main():
 
     def real_make_batch(pick, rng_):
         """
-        拼一批。序列 = [上文汉字...] [SEP] [字母...] [SYL] [字母...] [SYL] ...
+        拼一批，两类样本混在一起：
+
+          解拼音  [上文汉字...] [SEP] [字母...] [SYL] [字母...] [SYL] ...
+          纯上文  [上文汉字...] [SEP] [NOPINYIN]        ← 标签是下一个字
 
         每个音节的字母数在装配阶段就存下来了（syl_off / syl_len），这里直接取，
         不再反推 —— 多音字的拼写和单字表对不上，反推一定错位。
@@ -520,6 +571,12 @@ def main():
             seq.append(sep_id)
             ss = int(samp_syl_start[si])
             sl = int(samp_syl_len[si])
+            if int(samp_mode[si]) == 1:
+                seq.append(nopinyin_id)
+                seqs.append(seq)
+                label_pos.append([len(seq) - 1])
+                labels.append([int(next_target[ss])])
+                continue
             positions, targets = [], []
             last = sl - 1
             truncate = last > 0 and rng_.random() < args.truncate_rate
@@ -544,30 +601,40 @@ def main():
         valid = np.zeros((len(seqs), L), dtype=bool)
         sel = np.zeros((len(seqs), L), dtype=bool)
         tgt = np.zeros((len(seqs), L), dtype=np.int64)
+        # 每个标签的损失权重：解拼音 1，纯上文预测用 next_char_weight。
+        wgt = np.zeros((len(seqs), L), dtype=np.float32)
+        is_next = np.zeros((len(seqs), L), dtype=bool)
         for i, s in enumerate(seqs):
             idx[i, :len(s)] = s
             valid[i, :len(s)] = True
         for i, (positions, targets) in enumerate(zip(label_pos, labels)):
+            nextChar = int(samp_mode[pick[i]]) == 1
             for p, t in zip(positions, targets):
                 sel[i, p] = True
                 tgt[i, p] = t
+                is_next[i, p] = nextChar
+                # 两个头分开之后就不再需要靠权重去抢了，纯上文一档 1.0
+                wgt[i, p] = 1.0
         return (torch.from_numpy(idx).to(device),
                 torch.from_numpy(valid)[:, None, None, :].to(device),
                 torch.from_numpy(sel).to(device),
-                torch.from_numpy(tgt).to(device))
+                torch.from_numpy(tgt).to(device),
+                torch.from_numpy(wgt)[sel].to(device),
+                torch.from_numpy(is_next)[sel].to(device))
 
     print('== 5/6 训练 ==')
     tr_rng = np.random.default_rng(args.seed + 1)
     va_rng = np.random.default_rng(args.seed + 2)
 
     def loss_of(batch):
-        idx, mask, sel, tgt = batch
-        logits = model(idx, mask, sel)
+        idx, mask, sel, tgt, wgt, sel_next = batch
+        logits = model(idx, mask, sel, sel_next)
         flat_logits = logits
         flat_tgt = tgt[sel]
         if flat_tgt.numel() == 0:
             return torch.zeros((), device=device, requires_grad=True)
-        return torch.nn.functional.cross_entropy(flat_logits, flat_tgt)
+        per = torch.nn.functional.cross_entropy(flat_logits, flat_tgt, reduction='none')
+        return (per * wgt).sum() / wgt.sum()
 
     def snapshot():
         return {k: v.detach().clone() for k, v in model.state_dict().items()}
@@ -575,8 +642,18 @@ def main():
     start_step = 0
     if args.resume and os.path.exists(args.resume):
         state = torch.load(args.resume, map_location=device, weights_only=False)
-        model.load_state_dict(state['params'])
-        opt.load_state_dict(state['opt'])
+        params = dict(state['params'])
+        # 从 v11 的检查点续训时它还没有两个输出头：用 E 的副本顶上。
+        # 数值上等价于"权重绑定"，比从随机初始化起训稳得多。
+        if 'O' not in params:
+            params['O'] = params['E'].clone()
+        if 'O2' not in params:
+            params['O2'] = params['E'].clone()
+        model.load_state_dict(params)
+        # 从"导出模型转回来的检查点"续训时没有优化器状态（见 model_to_ckpt.py），
+        # 那就从零起步；前几步动量要重新积累，不影响结果。
+        if state.get('opt'):
+            opt.load_state_dict(state['opt'])
         start_step = int(state.get('step', 0))
         print('  从 %s 续训，第 %d 步' % (args.resume, start_step))
 
@@ -623,11 +700,13 @@ def main():
     print('  用第 %d 步的权重（验证 %.4f）' % (best_step, best_val))
     print('== 6/6 导出 ==')
     write_model(args.out, model.state_dict(), tokens, cfg, layers, sep_id, syl_id,
+                nopinyin_id,
                 word_pinyin, char_pinyin)
     print('  用时 %.1f 分钟' % ((time.time() - started) / 60.0))
 
 
-def write_model(path, state, tokens, cfg, layers, sep_id, syl_id, word_pinyin, char_pinyin):
+def write_model(path, state, tokens, cfg, layers, sep_id, syl_id, nopinyin_id,
+                word_pinyin, char_pinyin):
     """
     格式 v10（旧的是 v9）。
 
@@ -642,14 +721,21 @@ def write_model(path, state, tokens, cfg, layers, sep_id, syl_id, word_pinyin, c
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with io.open(path, 'wb') as f:
         f.write(b'PYM1')
-        f.write(struct.pack('>H', 10))
+        f.write(struct.pack('>H', 12))
         f.write(struct.pack('>i', cfg['CHARS']))
         f.write(struct.pack('>q', tokens_hash(tokens)))
         f.write(struct.pack('>i', int(cfg['MAX_SENTENCES'])))
         f.write(struct.pack('>i', layers))
         f.write(struct.pack('>i', sep_id))
         f.write(struct.pack('>i', syl_id))
+        f.write(struct.pack('>i', nopinyin_id))
         order = ['E', 'O']
+        # v12 起有独立的"纯上文"输出头；旧检查点没有它，就复制一份 O 顶上
+        if 'O2' in state:
+            order = ['E', 'O', 'O2']
+        else:
+            state = dict(state)
+            state['O2'] = state['O']
         for l in range(layers):
             order += ['Wq%d' % l, 'Wk%d' % l, 'Wv%d' % l, 'Wo%d' % l,
                       'Wf1%d' % l, 'Wf2%d' % l,

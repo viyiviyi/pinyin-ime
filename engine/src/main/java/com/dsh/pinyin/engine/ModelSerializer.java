@@ -52,6 +52,14 @@ public final class ModelSerializer {
      * 之后还一声不吭地跑起来。
      */
     private static final int VERSION = 8;
+    /**
+     * 同样的权重，但每个浮点存成 fp16（2 字节）。体积正好减半（17.9 → 8.9 MB）。
+     *
+     * <p>为什么值得单独加一版：手机上这 8.9 MB 是白拿的。fp16 的有效位数只有
+     * 10 位，而这里存的是已经训练好的权重，前向仍然用 fp32 算 —— 精度损失只
+     * 发生在"存/读"这一步，实测排序结果和 fp32 一致（见 ModelFp16Test）。
+     */
+    private static final int VERSION_FP16 = 9;
 
     private ModelSerializer() {
     }
@@ -124,10 +132,11 @@ public final class ModelSerializer {
             }
         }
         int version = in.readShort();
-        if (version != VERSION) {
+        if (version != VERSION && version != VERSION_FP16) {
             throw new IOException("模型版本不支持：" + version
                     + "（这个版本改了文件格式，删掉本地模型让它重新生成即可）");
         }
+        boolean fp16 = version == VERSION_FP16;
         int tokenCount = in.readInt();
         if (tokenCount != ModelConfig.CHARS) {
             throw new IOException("模型 token 表大小与当前版本不一致：文件 " + tokenCount
@@ -169,22 +178,22 @@ public final class ModelSerializer {
         float[] lnfg = new float[dim];
         float[] lnfb = new float[dim];
 
-        readFloats(in, embed);
-        readFloats(in, output);
+        readFloats(in, embed, fp16);
+        readFloats(in, output, fp16);
         for (int layer = 0; layer < layers; layer++) {
-            readFloats(in, wq[layer]);
-            readFloats(in, wk[layer]);
-            readFloats(in, wv[layer]);
-            readFloats(in, wo[layer]);
-            readFloats(in, ln1g[layer]);
-            readFloats(in, ln1b[layer]);
-            readFloats(in, wf1[layer]);
-            readFloats(in, wf2[layer]);
-            readFloats(in, ln2g[layer]);
-            readFloats(in, ln2b[layer]);
+            readFloats(in, wq[layer], fp16);
+            readFloats(in, wk[layer], fp16);
+            readFloats(in, wv[layer], fp16);
+            readFloats(in, wo[layer], fp16);
+            readFloats(in, ln1g[layer], fp16);
+            readFloats(in, ln1b[layer], fp16);
+            readFloats(in, wf1[layer], fp16);
+            readFloats(in, wf2[layer], fp16);
+            readFloats(in, ln2g[layer], fp16);
+            readFloats(in, ln2b[layer], fp16);
         }
-        readFloats(in, lnfg);
-        readFloats(in, lnfb);
+        readFloats(in, lnfg, fp16);
+        readFloats(in, lnfb, fp16);
 
         return new NeuralRanker(tokenCount, embed, output, wq, wk, wv, wo,
                 ln1g, ln1b, wf1, wf2, ln2g, ln2b, lnfg, lnfb);
@@ -208,6 +217,34 @@ public final class ModelSerializer {
         byte[] raw = new byte[data.length * 4];
         in.readFully(raw);
         ByteBuffer.wrap(raw).order(ByteOrder.BIG_ENDIAN).asFloatBuffer().get(data);
+    }
+
+    /** fp16 转 fp32。JDK 17 没有 Float.float16ToFloat，手写一份。 */
+    private static float halfToFloat(short half) {
+        int h = half & 0xFFFF;
+        int sign = (h >>> 15) & 1;
+        int exp = (h >>> 10) & 0x1F;
+        int mant = h & 0x3FF;
+        float value;
+        if (exp == 0) {
+            value = (float) (mant * Math.pow(2, -24));
+        } else if (exp == 0x1F) {
+            value = mant == 0 ? Float.POSITIVE_INFINITY : Float.NaN;
+        } else {
+            value = (float) ((1 + mant / 1024.0) * Math.pow(2, exp - 15));
+        }
+        return sign == 1 ? -value : value;
+    }
+
+    private static void readFloats(DataInputStream in, float[] data, boolean fp16)
+            throws IOException {
+        if (!fp16) {
+            readFloats(in, data);
+            return;
+        }
+        for (int i = 0; i < data.length; i++) {
+            data[i] = halfToFloat(in.readShort());
+        }
     }
 
     /** 存盘体积：每个参数 4 字节，外加文件头。 */
