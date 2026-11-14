@@ -218,6 +218,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     /**
+     * 停手多少毫秒之后才真的算候选。
+     *
+     * <p>中文拼音的按键间隔大约 200~300 毫秒，取 160 是"打字过程中基本不会触发、
+     * 一犹豫就立刻算"的折中：连打时计时器一直被往后推，只有停下来才落一次。
+     * 这个数不要再往上加 —— 加到 300 以上，打完一个词想看看候选会明显觉得迟钝。
+     */
+    private static final long CANDIDATE_DEBOUNCE_MS = 160L;
+
+    /**
      * 候选计算跑在这个线程上。
      *
      * <p>打一长串拼音时，每按一个字母都要跑一次完整前向：3 句上文 + 整串拼音
@@ -245,6 +254,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 还没算完的那串拼音；{@code null} 表示没有待办。 */
     private String pendingCandidateInput;
     private int pendingCandidateGeneration;
+    /**
+     * 真正开算了几次（每次在后台线程里算之前加一）。
+     *
+     * <p>测试用它判断"打字过程中到底有没有算"：光看待办在不在不够 ——
+     * 立刻排后台也会把待办挂着，那个标志分不出"推迟了"和"马上算了"。
+     */
+    private int candidateComputations;
     private final Runnable saveTask = this::saveNow;
 
     /** 按住方向键多久开始连发、连发间隔多少毫秒。 */
@@ -566,6 +582,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     @Override
     public void onDestroy() {
         handler.removeCallbacks(saveTask);
+        handler.removeCallbacks(candidateDebounceTask);
         if (candidateExecutor != null) {
             candidateExecutor.shutdownNow();
             candidateExecutor = null;
@@ -1558,6 +1575,31 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         final int generation = ++candidateGeneration;
         pendingCandidateInput = input;
         pendingCandidateGeneration = generation;
+        // **等手停下来再算。**
+        //
+        // 原来每个字母都立刻排一次后台计算，虽然不卡主线程了，但一次前向几十
+        // 毫秒、连打十个字母就是十次，纯浪费 —— 而且前面那九次的结果在打下一个
+        // 字母时立刻就过期了，一次都留不下来。
+        //
+        // 现在按"停顿"触发：每次按键只是把计时器往后推，停手 {@link #CANDIDATE_DEBOUNCE_MS}
+        // 毫秒才真的算一次。打字过程中候选栏保持上一次的结果不动，不会闪。
+        handler.removeCallbacks(candidateDebounceTask);
+        handler.postDelayed(candidateDebounceTask, CANDIDATE_DEBOUNCE_MS);
+    }
+
+    /**
+     * 停手之后真正开算。
+     *
+     * <p>时间点由 {@link #scheduleCandidates} 那个计时器决定，这里只负责把当时
+     * 记下的那串输入丢到后台线程。
+     */
+    private final Runnable candidateDebounceTask = () -> {
+        String input = pendingCandidateInput;
+        if (input == null) {
+            return;
+        }
+        final int generation = pendingCandidateGeneration;
+        candidateComputations++;
         candidateExecutor().execute(() -> {
             if (generation != candidateGeneration) {
                 return;
@@ -1571,7 +1613,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             }
             handler.post(() -> applyCandidates(generation, list));
         });
-    }
+    };
 
     /** 后台算完一批候选：代次还是最新的才画上去。 */
     private void applyCandidates(int generation, List<ImeEngine.Candidate> list) {
@@ -1611,6 +1653,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         pendingCandidateInput = null;
+        handler.removeCallbacks(candidateDebounceTask);
         // 让后台那份结果作废：它算的是同一串输入，但我们要的是"现在就拿到"
         candidateGeneration++;
         List<ImeEngine.Candidate> list;
@@ -4988,6 +5031,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      */
     boolean candidatePendingForTest() {
         return pendingCandidateInput != null;
+    }
+
+    /** 真正开算过几次（打字过程中应该是 0）。 */
+    int candidateComputationsForTest() {
+        return candidateComputations;
     }
 
     /**

@@ -491,11 +491,32 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 候选计算改到后台之后，读到的候选必须对应**最后那串拼音**。
+     * 打字过程中不算候选，停手才算。
      *
-     * <p>这条守的是"代次"那套逻辑：连打五个字母时后台可能已经在算中间某一串，
-     * 算完如果直接画上去，用户已经多打了两个字，屏幕上却是旧输入的候选 ——
-     * 那时按空格会选错词。flushCandidates 必须只按最后一串重算，并让旧结果作废。
+     * <p>这条守住"每个字母都算一次"那个毛病：连打五个字母之后待办还挂着，
+     * 说明中间一次都没算。要是哪天又改回逐键立刻算，这里会变红。
+     */
+    @Test
+    public void 连打五个字母的过程中一次都没算候选() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        for (char c : "nihao".toCharArray()) {
+            service.onLetter(c);
+        }
+        assertTrue("连打过程中不该算候选，应该一直挂着", service.candidatePendingForTest());
+        assertEquals("连打五个字母，中间一次都不该开算", 0,
+                service.candidateComputationsForTest());
+
+        // 停手之后（把时间推过防抖）才真的算一次
+        shadowOf(Looper.getMainLooper()).idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals("停手之后该算一次", 1, service.candidateComputationsForTest());
+    }
+
+    /**
+     * 停手之后算出来的候选，必须对应**最后那串拼音**。
+     *
+     * <p>这条守的是"代次"那套逻辑：中间那些输入的结果算出来也没人要，
+     * 一旦画错屏，用户按空格就会选错词。
      */
     @Test
     public void 连打多个字母之后候选对应的是最后那串() throws Exception {
@@ -527,7 +548,8 @@ public class PinyinImeAndroidTest {
         }
         // 不调用任何测试读到候选的钩子（那些会同步 flush），只让主线程跑回调
         boolean appeared = waitFor(() -> {
-            shadowOf(Looper.getMainLooper()).idle();
+            // 候选是"停手之后"才算的，所以要把时间往前推过那段防抖
+            shadowOf(Looper.getMainLooper()).idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS);
             return service.visibleCandidatesForTestWithoutFlush().contains("你好");
         }, 5_000);
         assertTrue("后台算出来的候选该自己刷到候选栏上", appeared);
