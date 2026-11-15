@@ -4664,16 +4664,63 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * @return 编辑器认没认这一下。拿它当"这条路走通没有"的依据（见 {@link #undo}）：
      *         认了就别再补第二条路，不然一下撤回会退两步。
      */
-    private boolean sendKeyWithMeta(int keyCode, int meta) {
+    /**
+     * 按**物理键盘的顺序**发一个组合键：修饰键按下 → 主键按下抬起 → 修饰键抬起。
+     *
+     * <p>为什么不能只发一个"带 metaState 的按键"：远程控制软件（ToDesk、向日葵
+     * 这类）靠监听修饰键自己的按下和抬起来跟踪 Ctrl 状态，光看 metaState 它不认，
+     * 用户在远端按 Ctrl+C 就是没反应。真键盘发出来的本来就是一串事件，
+     * 这里照着发一遍，客户端那边才跟得上。
+     *
+     * <p>没有修饰键时就是普通的按下抬起，和原来的行为一字节不差。
+     *
+     * @return 主键的按下事件有没有被输入框认掉（撤销靠它决定要不要退回菜单动作）
+     */
+    private boolean sendCombo(int keyCode, int meta) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) {
             return false;
         }
         long now = SystemClock.uptimeMillis();
+        int[] modifiers = modifierKeyCodes(meta);
+        for (int modifier : modifiers) {
+            ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, modifier, 0, meta));
+        }
         boolean handled =
                 ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
         ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta));
+        // 抬起顺序反过来，和真键盘一样：后按下的先松开
+        for (int i = modifiers.length - 1; i >= 0; i--) {
+            ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, modifiers[i], 0, meta));
+        }
         return handled;
+    }
+
+    /** metaState 里点了哪几个修饰键，按 Ctrl、Alt、Shift 的固定顺序给出键码。 */
+    private static int[] modifierKeyCodes(int meta) {
+        boolean ctrl = (meta & KeyEvent.META_CTRL_ON) != 0;
+        boolean alt = (meta & KeyEvent.META_ALT_ON) != 0;
+        boolean shift = (meta & KeyEvent.META_SHIFT_ON) != 0;
+        int[] out = new int[(ctrl ? 1 : 0) + (alt ? 1 : 0) + (shift ? 1 : 0)];
+        int at = 0;
+        if (ctrl) {
+            out[at++] = KeyEvent.KEYCODE_CTRL_LEFT;
+        }
+        if (alt) {
+            out[at++] = KeyEvent.KEYCODE_ALT_LEFT;
+        }
+        if (shift) {
+            out[at++] = KeyEvent.KEYCODE_SHIFT_LEFT;
+        }
+        return out;
+    }
+
+    private boolean sendKeyWithMeta(int keyCode, int meta) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return false;
+        }
+        return sendCombo(keyCode, meta);
     }
 
     /**
@@ -4690,9 +4737,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (selectMode) {
             meta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
         }
-        long now = SystemClock.uptimeMillis();
-        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
-        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta));
+        sendCombo(keyCode, meta);
         syncPrecedingText();
     }
 
@@ -4757,10 +4802,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             commitText(String.valueOf(c));
             return;
         }
-        int meta = modifierMeta();
-        long now = SystemClock.uptimeMillis();
-        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta));
-        ic.sendKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta));
+        sendCombo(keyCode, modifierMeta());
     }
 
     private static int keyCodeFor(char c) {

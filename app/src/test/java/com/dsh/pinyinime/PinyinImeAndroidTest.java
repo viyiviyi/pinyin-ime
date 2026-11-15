@@ -4017,6 +4017,9 @@ public class PinyinImeAndroidTest {
         attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
             @Override
             public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (isModifierKeyEvent(event)) {
+                    return true;
+                }
                 if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
                     events.add(new int[]{event.getKeyCode(), event.getMetaState()});
                 }
@@ -4098,6 +4101,9 @@ public class PinyinImeAndroidTest {
         attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
             @Override
             public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (isModifierKeyEvent(event)) {
+                    return true;
+                }
                 if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
                     codes.add(event.getKeyCode());
                 }
@@ -4839,6 +4845,83 @@ public class PinyinImeAndroidTest {
 
     // -------------------------------------------------- 粘滞修饰键 ----
 
+    /**
+     * 组合键要按**物理键盘的顺序**发：修饰键按下、字母按下抬起、修饰键抬起。
+     *
+     * <p>原来只发一个带 metaState 的按键。本地输入框认，但远程控制软件不认 ——
+     * ToDesk、向日葵这类客户端靠监听修饰键自己的按下/抬起来跟踪 Ctrl 状态，
+     * 用户反馈"Ctrl 这些键没有发送过去"就是这个原因。
+     */
+    @Test
+    public void 组合键按物理键盘的顺序发出去() throws Exception {
+        PinyinInputMethod service = startService();
+
+        final List<String> events = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                String action = event.getAction() == android.view.KeyEvent.ACTION_DOWN
+                        ? "按下" : "抬起";
+                events.add(action + ":" + event.getKeyCode());
+                return true;
+            }
+        });
+
+        // 没有修饰键时就是普通的按下抬起，一个多余的都不该有。
+        // 用方向键验这一条：普通字母是进拼音串的，根本没有按键事件。
+        service.clickToolForTest("光标");
+        service.clickInKeyboardAreaForTest("→");
+        assertEquals("裸方向键只该按下抬起两下，实际：" + events,
+                java.util.Arrays.asList(
+                        "按下:" + android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+                        "抬起:" + android.view.KeyEvent.KEYCODE_DPAD_RIGHT),
+                events);
+        events.clear();
+        service.clickToolForTest("键盘");
+
+        service.toggleModifierForTest(PinyinInputMethod.ctrlForTest());
+        service.onLetter('c');
+        assertEquals("Ctrl+C 该是四个事件，顺序和真键盘一样，实际：" + events,
+                java.util.Arrays.asList(
+                        "按下:" + android.view.KeyEvent.KEYCODE_CTRL_LEFT,
+                        "按下:" + android.view.KeyEvent.KEYCODE_C,
+                        "抬起:" + android.view.KeyEvent.KEYCODE_C,
+                        "抬起:" + android.view.KeyEvent.KEYCODE_CTRL_LEFT),
+                events);
+    }
+
+    /**
+     * 多个修饰键同时点亮时，按下按 Ctrl、Alt、Shift 的顺序，抬起反过来。
+     */
+    @Test
+    public void 多个修饰键的发出顺序也是真键盘那个顺序() throws Exception {
+        PinyinInputMethod service = startService();
+
+        final List<String> events = new ArrayList<>();
+        attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
+            @Override
+            public boolean sendKeyEvent(android.view.KeyEvent event) {
+                events.add((event.getAction() == android.view.KeyEvent.ACTION_DOWN ? "+" : "-")
+                        + event.getKeyCode());
+                return true;
+            }
+        });
+
+        service.toggleModifierForTest(PinyinInputMethod.ctrlForTest());
+        service.toggleModifierForTest(PinyinInputMethod.shiftForTest());
+        service.onLetter('z');
+
+        assertEquals("Ctrl+Shift+Z 的六个事件顺序不对，实际：" + events,
+                java.util.Arrays.asList(
+                        "+" + android.view.KeyEvent.KEYCODE_CTRL_LEFT,
+                        "+" + android.view.KeyEvent.KEYCODE_SHIFT_LEFT,
+                        "+" + android.view.KeyEvent.KEYCODE_Z,
+                        "-" + android.view.KeyEvent.KEYCODE_Z,
+                        "-" + android.view.KeyEvent.KEYCODE_SHIFT_LEFT,
+                        "-" + android.view.KeyEvent.KEYCODE_CTRL_LEFT),
+                events);
+    }
+
     @Test
     public void 点亮Ctrl之后按字母发的是组合键() throws Exception {
         PinyinInputMethod service = startService();
@@ -4885,6 +4968,9 @@ public class PinyinImeAndroidTest {
         attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
             @Override
             public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (isModifierKeyEvent(event)) {
+                    return true;
+                }
                 if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
                     metas.add(event.getMetaState());
                 }
@@ -4911,6 +4997,9 @@ public class PinyinImeAndroidTest {
         attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
             @Override
             public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (isModifierKeyEvent(event)) {
+                    return true;
+                }
                 if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
                     codes.add(event.getKeyCode());
                 }
@@ -4947,6 +5036,9 @@ public class PinyinImeAndroidTest {
         attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
             @Override
             public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (isModifierKeyEvent(event)) {
+                    return true;
+                }
                 if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
                     codes.add(event.getKeyCode());
                     metas.add(event.getMetaState());
@@ -4993,6 +5085,9 @@ public class PinyinImeAndroidTest {
         attachInputConnection(service, new BaseInputConnection(new View(app()), true) {
             @Override
             public boolean sendKeyEvent(android.view.KeyEvent event) {
+                if (isModifierKeyEvent(event)) {
+                    return true;
+                }
                 if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
                     metas.add(event.getMetaState());
                 }
@@ -5365,6 +5460,20 @@ public class PinyinImeAndroidTest {
      * 等一个条件成立。引擎是在后台线程加载的，加载完往主线程 post 一个结果，
      * 所以要一边 sleep 一边把主线程的任务跑掉，不然那个 post 永远轮不到执行。
      */
+    /**
+     * 是不是我们自己"按下去"的那个修饰键。
+     *
+     * <p>组合键现在按真键盘的顺序发（修饰键按下、主键、修饰键抬起），所以记录
+     * 按键的测试会多看到 Ctrl/Alt/Shift 这三下。旧断言关心的是主键，先把这三下
+     * 滤掉；要验顺序的测试（见「组合键按物理键盘的顺序发出去」）自己不去滤。
+     */
+    private static boolean isModifierKeyEvent(android.view.KeyEvent event) {
+        int code = event.getKeyCode();
+        return code == android.view.KeyEvent.KEYCODE_CTRL_LEFT
+                || code == android.view.KeyEvent.KEYCODE_ALT_LEFT
+                || code == android.view.KeyEvent.KEYCODE_SHIFT_LEFT;
+    }
+
     private static boolean waitFor(BooleanSupplier condition, long timeoutMs) {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {
