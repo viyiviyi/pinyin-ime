@@ -4659,12 +4659,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     /**
-     * 发一个带修饰位的按键，按下和抬起都带上 —— 只给按下带，编辑器认不出来。
-     *
-     * @return 编辑器认没认这一下。拿它当"这条路走通没有"的依据（见 {@link #undo}）：
-     *         认了就别再补第二条路，不然一下撤回会退两步。
-     */
-    /**
      * 按**物理键盘的顺序**发一个组合键：修饰键按下 → 主键按下抬起 → 修饰键抬起。
      *
      * <p>为什么不能只发一个"带 metaState 的按键"：远程控制软件（ToDesk、向日葵
