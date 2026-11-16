@@ -283,6 +283,15 @@ public final class ImeEngine {
     private List<Candidate> lastCandidates = Collections.emptyList();
 
     /**
+     * 模型总开关。关掉之后所有候选入口都只走词库查表和组合拼接。
+     *
+     * <p>这是给用户的退路：模型效果不如预期时可以退回纯词库，而不是被一个
+     * 不好用的模型绑住。开关放在引擎里是因为"取候选"有好几条入口，界面各自
+     * 判断一定会漏掉一条（第一次做的时候就是这样，关了模型照样出整句候选）。
+     */
+    private boolean modelEnabled = true;
+
+    /**
      * 上一次候选里第一个的校准置信度（见 {@link DecisionHead}）。
      *
      * <p>它和候选分数是两套东西：候选分数只用于排序，这个数是"第一个候选有多大概率
@@ -761,7 +770,25 @@ public final class ImeEngine {
         return candidates(input, limit, true);
     }
 
+    /**
+     * 开关模型。关掉之后所有候选入口都只走词库查表和组合拼接，
+     * 不再跑字格解码和拼音模型前向。
+     */
+    public void setModelEnabled(boolean enabled) {
+        this.modelEnabled = enabled;
+    }
+
+    public boolean isModelEnabled() {
+        return modelEnabled;
+    }
+
     private List<Candidate> candidates(String input, int limit, boolean skipModel) {
+        // 总开关关掉时一律按 fast 版算：两条解码路径（旧的字格 beam、新的拼音
+        // 模型整串前向）都不跑。放在引擎里而不是界面里，是因为"取候选"有好几条
+        // 入口，界面各自判断一定会漏掉一条。
+        if (!modelEnabled) {
+            skipModel = true;
+        }
         if (input == null || input.isEmpty() || limit <= 0) {
             lastCandidates = Collections.emptyList();
             return lastCandidates;
@@ -1133,6 +1160,20 @@ public final class ImeEngine {
                 int fallbackSlot = Math.min(FALLBACK_SLOT, scored.size());
                 scored.add(fallbackSlot, fallback);
             }
+        }
+        // 模型关掉时只留词库里真有的词。两种都要去掉：
+        //   · decoded —— 模型/字格解码出来的整句；
+        //   · composed —— 把几个词接起来拼的长串（实测关掉模型后
+        //     「明天我要去公司」就是靠"明天+我要+去+公司"拼出来的，
+        //     它不是词库里的词，却排在第一位，纯词库不该有这种东西）。
+        if (!modelEnabled && !scored.isEmpty()) {
+            List<Candidate> kept = new ArrayList<>(scored.size());
+            for (Candidate candidate : scored) {
+                if (!candidate.decoded && !candidate.composed) {
+                    kept.add(candidate);
+                }
+            }
+            scored = kept;
         }
         if (scored.size() > limit) {
             scored = new ArrayList<>(scored.subList(0, limit));

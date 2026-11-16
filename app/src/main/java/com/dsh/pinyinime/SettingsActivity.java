@@ -38,6 +38,8 @@ public class SettingsActivity extends Activity {
     private static final String PREFS = "settings";
     private static final String KEY_FUZZY = "fuzzy";
     private static final String KEY_DARK = "dark";
+    /** 和输入法里那个开关同名，关掉就退回纯词库排序。 */
+    private static final String KEY_MODEL_ENABLED = "modelEnabled";
 
     private boolean dark;
 
@@ -108,6 +110,21 @@ public class SettingsActivity extends Activity {
         switchParams.topMargin = dp(8);
         root.addView(fuzzy, switchParams);
         root.addView(hint("改完开关后，重新切一次输入法即可生效。"));
+
+        Switch model = new Switch(this);
+        model.setText("使用模型（关掉只用词库，候选立刻出）");
+        model.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        model.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_MODEL_ENABLED, true));
+        model.setOnCheckedChangeListener((buttonView, checked) ->
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putBoolean(KEY_MODEL_ENABLED, checked).apply());
+        LinearLayout.LayoutParams modelParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        modelParams.topMargin = dp(16);
+        root.addView(model, modelParams);
+        root.addView(hint("关掉之后不再有模型解码出来的整句候选，也不再按上下文重排；"
+                + "候选就是词库查表加字频，打字不会因为等模型而变慢。"));
 
         root.addView(section("学习到的内容"));
         statsView = body("");

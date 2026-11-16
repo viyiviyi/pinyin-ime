@@ -109,6 +109,39 @@ public class PinyinImeAndroidTest {
     }
 
     @Test
+    public void 模型关掉之后不再出整句候选() throws Exception {
+        PinyinInputMethod service = startService();
+        clearComposing(service);
+        // 11 个音节整串：词库那条路拼不出整句，只有模型能给
+        String longInput = "mingtianwoyaoqugongsi";
+        for (char c : longInput.toCharArray()) {
+            service.onLetter(c);
+        }
+        List<String> withModel = service.visibleCandidatesForTest();
+        assertTrue("前提：模型开着时该能解出整句，实际前 5 个："
+                        + withModel.subList(0, Math.min(5, withModel.size())),
+                withModel.contains("明天我要去公司"));
+
+        service.setModelEnabledForTest(false);
+        assertFalse("开关该关掉了", service.modelEnabledForTest());
+        clearComposing(service);
+        for (char c : longInput.toCharArray()) {
+            service.onLetter(c);
+        }
+        assertFalse("模型关掉之后不该再有整句解码候选",
+                service.visibleCandidatesForTest().contains("明天我要去公司"));
+
+        // 再打开应该恢复
+        service.setModelEnabledForTest(true);
+        clearComposing(service);
+        for (char c : longInput.toCharArray()) {
+            service.onLetter(c);
+        }
+        assertTrue("重新打开模型后该恢复整句候选",
+                service.visibleCandidatesForTest().contains("明天我要去公司"));
+    }
+
+    @Test
     public void 内置词库能读出来并查到词() throws Exception {
         try (InputStream in = app().getAssets().open("pinyin.dict")) {
             PinyinDict dict = PinyinDict.load(in);

@@ -885,6 +885,29 @@ public class ImeEngineTest {
     }
 
     @Test
+    public void 关掉模型之后长串不再有整句候选() throws IOException {
+        ImeEngine engine = newEngine();
+        assertTrue("默认该是开着的", engine.isModelEnabled());
+        assertTrue("开着时该能解出整句，实际前 5 个："
+                        + engine.candidates("mingtianwoyaoqugongsi", 300)
+                                .subList(0, 5).stream()
+                                .map(c -> c.word).collect(java.util.stream.Collectors.toList()),
+                contains(engine.candidates("mingtianwoyaoqugongsi", 300), "明天我要去公司"));
+
+        engine.setModelEnabled(false);
+        assertFalse("开关该关掉了", engine.isModelEnabled());
+        List<String> after = engine.candidates("mingtianwoyaoqugongsi", 300).stream()
+                .map(c -> c.word).collect(java.util.stream.Collectors.toList());
+        assertFalse("关掉模型之后不该再有整句解码候选，实际前 10 个："
+                        + after.subList(0, Math.min(10, after.size())),
+                after.contains("明天我要去公司"));
+
+        engine.setModelEnabled(true);
+        assertTrue("重新打开该恢复", contains(
+                engine.candidates("mingtianwoyaoqugongsi", 300), "明天我要去公司"));
+    }
+
+    @Test
     public void 混拼匹配要够快() throws IOException {
         ImeEngine engine = newEngine();
         for (int i = 0; i < 30; i++) {

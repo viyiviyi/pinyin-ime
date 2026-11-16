@@ -153,6 +153,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final String KEY_KEYBOARD_HEIGHT = "keyboardHeight";
     private static final String KEY_SUGGEST = "suggest";
     /**
+     * 是否让模型参与候选排序。
+     *
+     * <p>默认开。关掉之后只走词库查表和组合拼接，候选就是"拼音索引 + 字频"，
+     * 不再有模型解码出来的整句候选，也不再有模型重排。设置里能关是为了让用户
+     * 在模型效果不如预期时能退回纯词库，而不是被一个不好用的模型绑住。
+     */
+    private static final String KEY_MODEL_ENABLED = "modelEnabled";
+    /**
      * 横屏方案一：半屏（默认）还是全屏。
      *
      * 全屏走的是系统的 fullscreen 模式：IME 窗口铺满整屏，上半是系统的提取输入框、
@@ -535,6 +543,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private List<ImeEngine.Candidate> currentCandidates = Collections.emptyList();
     /** 联想开关。默认开着 —— 一个中文输入法上屏之后不接着猜下一个词是说不过去的。 */
     private boolean suggestEnabled = true;
+    /** 模型是否参与候选排序。关掉就退回纯词库。 */
+    private boolean modelEnabled = true;
     /** 此刻摆在候选栏上的联想词。 */
     private List<ImeEngine.Suggestion> currentSuggestions = Collections.emptyList();
 
@@ -550,6 +560,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 prefs.getFloat(KEY_KEYBOARD_HEIGHT,
                         KeyboardMetrics.scaleForStep(KeyboardMetrics.DEFAULT_STEP)));
         suggestEnabled = prefs.getBoolean(KEY_SUGGEST, true);
+        modelEnabled = prefs.getBoolean(KEY_MODEL_ENABLED, true);
         landscapeFullscreen = prefs.getBoolean(KEY_LANDSCAPE_FULLSCREEN, false);
         landscapeSplit = prefs.getBoolean(KEY_LANDSCAPE_SPLIT, false);
         landscapeFloat = prefs.getBoolean(KEY_LANDSCAPE_FLOAT, false);
@@ -956,6 +967,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     // 带拼音的模型读不出来不影响打字，退回原来的字格解码
                     Log.w(TAG, "拼音模型加载失败，退回字格解码", e);
                 }
+                // 设置里关掉模型的话，引擎从一开始就别跑解码
+                created.setModelEnabled(modelEnabled);
                 try {
                     loadDomainWords(created);
                 } catch (Exception e) {
@@ -1611,6 +1624,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (input == null) {
             return;
         }
+        // 模型关掉时不再算完整版：第一段画的词库候选就是最终结果。
+        // 省掉一次几十毫秒的解码，也不会出现"模型把好候选挤下去"。
+        if (!modelEnabled) {
+            return;
+        }
         final int generation = pendingCandidateGeneration;
         candidateComputations++;
         candidateExecutor().execute(() -> {
@@ -1677,7 +1695,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         candidateGeneration++;
         List<ImeEngine.Candidate> list;
         synchronized (candidateLock) {
-            list = engine.candidates(input, CANDIDATES_REQUESTED);
+            // 模型关掉时这里也必须走 fast 版：否则"取到候选"这条路径照样会把
+            // 模型结果画出来，开关就成了摆设。
+            list = modelEnabled
+                    ? engine.candidates(input, CANDIDATES_REQUESTED)
+                    : engine.candidatesFast(input, CANDIDATES_REQUESTED);
         }
         currentCandidates = list;
         if (activePanel == PANEL_KEYBOARD) {
@@ -5246,6 +5268,20 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     boolean suggestEnabledForTest() {
         return suggestEnabled;
+    }
+
+    boolean modelEnabledForTest() {
+        return modelEnabled;
+    }
+
+    /** 相当于用户在设置里拨了"使用模型"开关。 */
+    void setModelEnabledForTest(boolean enabled) {
+        modelEnabled = enabled;
+        prefs().edit().putBoolean(KEY_MODEL_ENABLED, enabled).apply();
+        if (engine != null) {
+            engine.setModelEnabled(enabled);
+        }
+        refreshCandidates();
     }
 
     /** 相当于先上屏了某个词，看看候选栏接着联想什么。 */
