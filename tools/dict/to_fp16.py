@@ -64,7 +64,11 @@ def convert_pinyin(src, dst):
     with io.open(dst, 'wb') as out:
         out.write(b'PYM1')
         # 11（单头）→ 13；12（双头）→ 14。Java 侧靠号码区分"有没有第二个头"。
-        out.write(struct.pack('>H', 14 if version == 12 else 13))
+        # 15 = fp32 双塔 208 维，16 = 它的 fp16 版本
+        # 17 = fp32 双塔 320 维放大版，18 = 它的 fp16 版本
+        out.write(struct.pack('>H', 18 if version == 17
+                              else (16 if version == 15
+                                    else (14 if version == 12 else 13))))
         out.write(struct.pack('>i', head_ints[0]))
         out.write(struct.pack('>q', head_ints[1]))
         for value in head_ints[2:]:

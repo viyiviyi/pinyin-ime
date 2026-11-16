@@ -51,6 +51,15 @@ public final class PinyinDecoder {
      */
     private static final float COST_TYPO = 2.0f;
     private static final float COST_SYLLABLE = 1.0f;
+    /**
+     * 一个只打了首字母的音节要多少代价。
+     *
+     * <p>定成和完整音节一样贵：简拼不是打错，它只是少给了几个字母，
+     * 不该按手误罚（那样 {@code jtwcsm} 这种整串简拼会因为"手误超过 2 处"
+     * 直接切不出来，实测切法 0 种）。但它也不该比完整音节更便宜，
+     * 否则任何输入都会被拆成一串单字母。
+     */
+    private static final float COST_ABBREV = 1.0f;
     /** 相邻音节成词能抵掉多少代价。要够大才能分辨 `fang'an` 和 `fan'gan`。 */
     private static final float COST_WORD_HIT = 1.2f;
     /** 最多容忍几处手误：再多就不是打字问题了。 */
@@ -303,8 +312,13 @@ public final class PinyinDecoder {
                 // 候选字却要按**他想打的那个音节**去取：`woo` 该给「我」这批字。
                 // 末尾那一段还没打完时，按"以它开头的所有音节"取。
                 boolean partial = split.partialTail && i == split.syllables.size() - 1;
-                allowed[i] = partial ? allowedForPrefix(split.syllables.get(i))
-                        : allowedFor(split.syllables.get(i));
+                if (partial || split.isAbbrev(i)) {
+                    // 首字母和"末尾还没打完"是同一种取字口径：以这段字母开头的
+                    // 所有音节底下的字。差别只在代价怎么算，不在候选空间。
+                    allowed[i] = allowedForPrefix(typed.get(i));
+                } else {
+                    allowed[i] = allowedFor(split.syllables.get(i));
+                }
             }
             float[][] raw = model.forward(contextTokens, ids, allowed);
 
@@ -410,16 +424,30 @@ public final class PinyinDecoder {
          */
         final boolean partialTail;
 
+        /** 每一位是不是只有首字母。和 typed / syllables 对齐，可能为 null。 */
+        final boolean[] abbrev;
+
         Split(List<String> typed, List<String> syllables, float penalty) {
-            this(typed, syllables, penalty, false);
+            this(typed, syllables, penalty, false, null);
         }
 
         Split(List<String> typed, List<String> syllables, float penalty,
               boolean partialTail) {
+            this(typed, syllables, penalty, partialTail, null);
+        }
+
+        Split(List<String> typed, List<String> syllables, float penalty,
+              boolean partialTail, boolean[] abbrev) {
             this.typed = typed;
             this.syllables = syllables;
             this.penalty = penalty;
             this.partialTail = partialTail;
+            this.abbrev = abbrev;
+        }
+
+        /** 第 i 位是不是只打了首字母。 */
+        boolean isAbbrev(int i) {
+            return abbrev != null && i < abbrev.length && abbrev[i];
         }
     }
 
@@ -427,6 +455,15 @@ public final class PinyinDecoder {
     private static final class Walk {
         final List<String> typed = new ArrayList<>();
         final List<String> syllables = new ArrayList<>();
+        /**
+         * 每一位是不是「只有首字母」。和 {@link #syllables} 一一对齐。
+         *
+         * <p>必须单独标出来，不能靠"syllables 里那段不是合法音节"去推断：
+         * 末尾没打完的半截音节（{@code mingtianw} 的 w）同样不是合法音节，
+         * 但它要按"以 w 开头的所有音节"取字，和首字母是两条不同的路。
+         */
+        final List<Boolean> abbrev = new ArrayList<>();
+        int abbrevs;
         int typos;
         boolean partialTail;
     }
@@ -474,18 +511,40 @@ public final class PinyinDecoder {
                     String syllable = segment;
                     int typos = 0;
                     if (!PinyinSyllables.isValid(segment)) {
+                        // **首字母（简拼）优先于手误修复。**
+                        //
+                        // `m` 不是合法音节，以前一律走"少打一个字母"这条路修成
+                        // `ma`，于是可预测的字被锁死在 ma 那一批里 —— 打 `mt`
+                        // 只会出「米特」，打 `jtwcsm` 连切法都凑不出来（每个
+                        // 单字母都记一处手误，超过 MAX_TYPOS 就被砍掉）。
+                        // 拇指打字打首字母是常态，所以非末尾的单字母段先按
+                        // 首字母处理：不记手误，取"以它开头的所有音节"的字。
+                        //
+                        // 末尾那个单字母不在这里管：它走下面的"还没打完"，
+                        // 取字的口径一样，少算一次前向。
+                        if (len == 1 && pos + len < n) {
+                            Walk abbrev = copyOf(walk);
+                            abbrev.abbrevs = walk.abbrevs + 1;
+                            abbrev.typed.add(segment);
+                            abbrev.syllables.add(segment);
+                            abbrev.abbrev.add(true);
+                            List<Walk> abucket = states.get(pos + len);
+                            abucket.add(abbrev);
+                            abucket.sort((a, b) -> Float.compare(penaltyOf(a), penaltyOf(b)));
+                            while (abucket.size() > keepPerPos) {
+                                abucket.remove(abucket.size() - 1);
+                            }
+                        }
                         // **末尾优先按"还没打完"处理。** 先试容错会被它抢先：
                         // `mingtianw` 里的 `tianw` 会被当成"少打一个字母"修回
                         // `tian`，于是最后那个 w 凭空消失，整句预测也就没了。
                         // 半截音节是"正在打字"的正常状态，不是手误，所以它优先。
                         if (pos + len == n && hasReadingPrefix(segment)) {
-                            Walk partial = new Walk();
-                            partial.typed.addAll(walk.typed);
-                            partial.syllables.addAll(walk.syllables);
-                            partial.typos = walk.typos;
+                            Walk partial = copyOf(walk);
                             partial.partialTail = true;
                             partial.typed.add(segment);
                             partial.syllables.add(segment);
+                            partial.abbrev.add(false);
                             List<Walk> pbucket = states.get(n);
                             pbucket.add(partial);
                             pbucket.sort((a, b) -> Float.compare(penaltyOf(a), penaltyOf(b)));
@@ -509,13 +568,11 @@ public final class PinyinDecoder {
                             // 它不是打错，是还没打完。
                             if (pos + len == n && hasReadingPrefix(segment)) {
                                 syllable = segment;
-                                Walk partial = new Walk();
-                                partial.typed.addAll(walk.typed);
-                                partial.syllables.addAll(walk.syllables);
-                                partial.typos = walk.typos;
+                                Walk partial = copyOf(walk);
                                 partial.partialTail = true;
                                 partial.typed.add(segment);
                                 partial.syllables.add(syllable);
+                                partial.abbrev.add(false);
                                 List<Walk> pbucket = states.get(n);
                                 pbucket.add(partial);
                                 pbucket.sort((a, b) -> Float.compare(penaltyOf(a), penaltyOf(b)));
@@ -527,13 +584,11 @@ public final class PinyinDecoder {
                         }
                         typos = 1;
                     }
-                    Walk next = new Walk();
-                    next.typed.addAll(walk.typed);
-                    next.syllables.addAll(walk.syllables);
+                    Walk next = copyOf(walk);
                     next.typos = walk.typos + typos;
-                    next.partialTail = walk.partialTail;
                     next.typed.add(segment);
                     next.syllables.add(syllable);
+                    next.abbrev.add(false);
                     List<Walk> bucket = states.get(pos + len);
                     bucket.add(next);
                     bucket.sort((a, b) -> Float.compare(penaltyOf(a), penaltyOf(b)));
@@ -561,8 +616,12 @@ public final class PinyinDecoder {
             if (penalty > best + 1.5f) {
                 break;
             }
+            boolean[] marks = new boolean[walk.abbrev.size()];
+            for (int k = 0; k < marks.length; k++) {
+                marks[k] = walk.abbrev.get(k);
+            }
             out.add(new Split(new ArrayList<>(walk.typed), new ArrayList<>(walk.syllables),
-                    penalty, walk.partialTail));
+                    penalty, walk.partialTail, marks));
             if (out.size() >= limit) {
                 break;
             }
@@ -582,7 +641,8 @@ public final class PinyinDecoder {
      * `fan'gan` 命中「反感」—— 两个都成词，那就再看词频（见 hitWeight）。
      */
     private float penaltyOf(Walk walk) {
-        float cost = walk.typos * COST_TYPO + walk.syllables.size() * COST_SYLLABLE;
+        float cost = walk.typos * COST_TYPO + walk.syllables.size() * COST_SYLLABLE
+                + walk.abbrevs * COST_ABBREV;
         return cost - wordHitBonus(walk.syllables) * COST_WORD_HIT;
     }
 
@@ -637,7 +697,10 @@ public final class PinyinDecoder {
         Walk copy = new Walk();
         copy.typed.addAll(walk.typed);
         copy.syllables.addAll(walk.syllables);
+        copy.abbrev.addAll(walk.abbrev);
+        copy.abbrevs = walk.abbrevs;
         copy.typos = walk.typos;
+        copy.partialTail = walk.partialTail;
         return copy;
     }
 

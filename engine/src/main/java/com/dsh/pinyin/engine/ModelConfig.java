@@ -62,6 +62,33 @@ public final class ModelConfig {
     /** 注意力维度 d。 */
     public static final int DIM = 208;
 
+    // ------------------------------------------------------------------
+    // 拼音条件模型单独一套形状。
+    //
+    // 为什么不跟上面共用：字级模型（NeuralRanker）没有重训流程，跟着变形状
+    // 就没法用；而拼音模型要做纠错，容量越大越能容错。两边的形状分开之后，
+    // 可以只放大拼音模型。
+    //
+    // 4 层 / 320 维 / 前馈 2048，参数量约 13.6M，是原来 5.9M 的 2.3 倍。
+    // 前向计算量约 3.2 倍，7 个音节一次约 140 毫秒；候选是停手后才算的，
+    // 按键本身不受影响。
+    // ------------------------------------------------------------------
+
+    /** 拼音模型的注意力维度。 */
+    public static final int PINYIN_DIM = 320;
+
+    /** 拼音模型的注意力头数。 */
+    public static final int PINYIN_HEADS = 4;
+
+    /** 拼音模型每头维度。 */
+    public static final int PINYIN_HEAD_DIM = 80;
+
+    /** 拼音模型的层数。 */
+    public static final int PINYIN_LAYERS = 4;
+
+    /** 拼音模型的前馈隐层宽度。 */
+    public static final int PINYIN_FFN = 2048;
+
     /** 注意力头数。 */
     public static final int HEADS = 4;
 
@@ -84,6 +111,13 @@ public final class ModelConfig {
      *
      * 这是模型的窗口边界：只有**新收一句**时最旧那句才滑走，也只有那一刻才动
      * K/V 缓存；句内打字一次都不重算。语料中位 23 字/句，三句约 69 字。
+     */
+    /**
+     * 上文最多看几句。
+     *
+     * <p>**这个值算进模型指纹**（ModelSerializer 的 digest），改一下所有模型的
+     * 文件指纹都对不上，两个模型都得重训。现有两个模型都是按 3 句训的，
+     * 推理也按 3 句取上文，两边一致，所以不要单独改这个数。
      */
     public static final int MAX_SENTENCES = 3;
 

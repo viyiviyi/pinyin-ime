@@ -110,14 +110,21 @@ def load_config(dict_words):
     cfg = {}
     with io.open(config_java, encoding='utf-8') as f:
         src = f.read()
-    for name in ('CHARS', 'DIM', 'HEADS', 'HEAD_DIM', 'LAYERS', 'FFN',
-                 'MAX_SENTENCES', 'ROPE_BASE'):
+    for name in ('CHARS', 'MAX_SENTENCES', 'ROPE_BASE'):
         m = re.search(r'public static final int %s\s*=\s*(\d+)' % name, src)
         if not m:
             m = re.search(r'public static final float %s\s*=\s*([\d.]+)' % name, src)
         if not m:
             raise SystemExit('ModelConfig 里找不到 %s' % name)
         cfg[name] = float(m.group(1)) if '.' in m.group(1) else int(m.group(1))
+    # 形状：优先读拼音模型专用的一套（PINYIN_*），没有就退回共用的
+    for name in ('DIM', 'HEADS', 'HEAD_DIM', 'LAYERS', 'FFN'):
+        m = re.search(r'public static final int PINYIN_%s\s*=\s*(\d+)' % name, src)
+        if not m:
+            m = re.search(r'public static final int %s\s*=\s*(\d+)' % name, src)
+        if not m:
+            raise SystemExit('ModelConfig 里找不到 %s' % name)
+        cfg[name] = int(m.group(1))
     with io.open(vocab_java, encoding='utf-8') as f:
         src = f.read()
     for name in ('LETTERS', 'DIGITS', 'PUNCT'):
@@ -232,6 +239,88 @@ def corrupt(pinyin, rng, rate):
     return pinyin[:i] + near[int(rng.integers(0, len(near)))] + pinyin[i + 1:]
 
 
+def shapes_of(window_pairs, start, ids, rng, deep=True):
+    """
+    把一个窗口展开成输入形态。
+
+    deep=True：**逐音节穷举**。窗口里每个音节都分别当一次出错位，各来一遍
+    漏一个字母、多一个字母、打错若干个字母（换相邻键）、只打首字母。
+    这样"每个字都可能输错"是逐个覆盖到的，不是只挑一个位置轮换。
+
+    打错的字母个数是随机的，从 1 个到音节长度的四分之一，向上取整。
+    拇指打字一次手滑通常只错一两个键，不会整节全错；错到四分之一已经
+    是连击好几下的程度了。
+
+    deep=False：只产全拼和全简拼两条，用在绝大多数句子上保语言多样性。
+
+    返回 [(形态名, [每个音节的字母列表], [每个音节的目标汉字])]。
+    """
+    typed = [p for p, _c in window_pairs]
+    targets = [c for _p, c in window_pairs]
+    n = len(typed)
+
+    def to_ids(syllables):
+        return [[ids[x] for x in s] for s in syllables]
+
+    out = [('全拼', to_ids(typed), targets)]
+    out.append(('全简拼', to_ids([s[0] for s in typed]), targets))
+    if not deep:
+        return out
+
+    if n >= 2:
+        half = n // 2
+        mixed = [s[0] if k < half else s for k, s in enumerate(typed)]
+        out.append(('半简拼', to_ids(mixed), targets))
+
+    for pos in range(n):
+        pinyin = typed[pos]
+        if len(pinyin) < 2:
+            continue
+        # 同一个音节里被改的字母位置按 (start + pos) 轮换：全铺开会再涨一个
+        # 数量级，轮换能保证每个字母位置都轮到过。
+        k = (start + pos) % (len(pinyin) - 1) + 1
+
+        dropped = list(typed)
+        dropped[pos] = pinyin[:k] + pinyin[k + 1:]
+        out.append(('漏字母', to_ids(dropped), targets))
+
+        doubled = list(typed)
+        doubled[pos] = pinyin[:k] + pinyin[k] + pinyin[k:]
+        out.append(('多字母', to_ids(doubled), targets))
+
+        # 打错若干字母：个数随机 1 到四分之一（向上取整），位置随机，
+        # 每个都换成键盘上相邻的键。整节全错不再单独产一条，它被这个覆盖。
+        upper = max(1, (len(pinyin) + 3) // 4)
+        errors = int(rng.integers(1, upper + 1))
+        spots = rng.choice(len(pinyin), size=min(errors, len(pinyin)), replace=False)
+        broken = list(pinyin)
+        changed = False
+        for spot in spots:
+            near = ADJACENT.get(broken[spot], '')
+            if not near:
+                continue
+            broken[spot] = near[0]
+            changed = True
+        if changed:
+            wrong = list(typed)
+            wrong[pos] = ''.join(broken)
+            # 把错几个字母写进形态名，校验时能看到 1 到四分之一是不是真的展开了
+            out.append(('打错%d' % sum(1 for a, b in zip(pinyin, wrong[pos]) if a != b),
+                        to_ids(wrong), targets))
+
+        # 只打首字母（这一个音节简拼，其余保持完整）
+        initial = list(typed)
+        initial[pos] = pinyin[0]
+        out.append(('首字母', to_ids(initial), targets))
+
+    if len(typed[-1]) > 2:
+        cut = list(typed)
+        cut[-1] = cut[-1][:-1]
+        out.append(('末音节截断', to_ids(cut), targets))
+
+    return out
+
+
 # ------------------------------------------------------------ 主流程 ----
 def main():
     parser = argparse.ArgumentParser()
@@ -248,13 +337,50 @@ def main():
     parser.add_argument('--val-batches', type=int, default=30)
     parser.add_argument('--val-fraction', type=float, default=0.01)
     parser.add_argument('--limit-docs', type=int, default=0)
-    parser.add_argument('--max-context-chars', type=int, default=48)
-    parser.add_argument('--window-syllables', type=int, default=8,
-                        help='一条样本最多预测几个音节；长句按这个窗口滑')
-    parser.add_argument('--typo-rate', type=float, default=0.12,
-                        help='每个音节注入手误的概率')
-    parser.add_argument('--truncate-rate', type=float, default=0.15,
-                        help='末音节被打一半就停下的概率（训练模型容忍半截拼音）')
+    parser.add_argument('--max-context-chars', type=int, default=48,
+                        help='上文最多留几个字。一句 15 字乘上文 3 句是 45，48 够。'
+                             '要改上文句数得先动 ModelConfig.MAX_SENTENCES，'
+                             '那个值算进模型指纹，两个模型都得重训。')
+    parser.add_argument('--window-syllables', type=int, default=15,
+                        help='一条样本最多预测几个音节。用户一次输入的拼音最多一句'
+                             '（15 个字），窗口要能覆盖整句；改小就等于整句输入'
+                             '从来没见过。')
+    parser.add_argument('--dump-logits', default='',
+                        help='只把固定输入的 logits 写到这里然后退出，用来和 Java 侧对平数值')
+    parser.add_argument('--dump-ctx', default='今天天气')
+    parser.add_argument('--dump-syllables', default='ming,tian')
+    parser.add_argument('--verify-only', action='store_true',
+                        help='装配完只做语料校验并退出，不训练。校验语料就用这个。')
+    parser.add_argument('--max-sentence-syllables', type=int, default=15,
+                        help='一句最多几个字。真实输入一句也就十几个字；超过的部分'
+                             '用户是分几次打的。长句按这个长度切开当几句用。')
+    parser.add_argument('--sentence-stride', type=int, default=1,
+                        help='普通句每多少句抽一句（只产全拼和全简拼，保语言多样性）')
+    parser.add_argument('--deep-stride', type=int, default=400,
+                        help='深度句每多少句抽一句。深度句会把**每个上屏进度、'
+                             '每种窗口长度、每个音节位置、每种出错形态**都展开一次，'
+                             '单句两千条左右。默认 400 时全量约 2386 万条、全拼占 30%；'
+                             '调小到 160 会到 4684 万条、全拼掉到 17%，装配和内存都翻倍。')
+    parser.add_argument('--homophone-softmax', type=int, default=1,
+                        help='1 = 只在同一音节的同音字里归一化。字频这个捷径被拿掉之后，'
+                             '同一拼音下不同上文必须给出不同分布才能降低损失，'
+                             '上下文才成为唯一可用的信息。0 = 退回归整张字表的交叉熵。')
+    parser.add_argument('--debias', type=float, default=0.0,
+                        help='先验去偏强度，0 到 1。把"这个字在这个音节下有多常见"'
+                             '从打分里减掉，模型不靠上文就只能在同音字里瞎猜。'
+                             '不动这个的话模型只靠字频就能把损失压得很低，实测'
+                             '扣掉先验后上下文贡献只剩 5 个百分点。')
+    parser.add_argument('--homophone-weight', type=float, default=0.5,
+                        help='同音字内交叉熵的权重。整表那一份始终保留，用来保住'
+                             '跨音节的分数校准；这一份把字频捷径拿掉。')
+    parser.add_argument('--context-margin', type=float, default=1.0,
+                        help='打乱上文对比的间隔。正确上文的正确字对数概率必须比'
+                             '错误上文高出这么多，否则罚。0 表示关掉这一项。')
+    parser.add_argument('--context-weight', type=float, default=0.5,
+                        help='对比项的权重')
+    parser.add_argument('--mask-letters', type=float, default=0.08,
+                        help='每个音节被整段遮掉字母（换成无拼音标记）的概率。'
+                             '拼音缺了只能靠上文补，逼模型把上文用起来。')
     parser.add_argument('--next-char-rate', type=float, default=0.5,
                         help='每个窗口额外产一条"纯上文猜下一个字"样本的概率')
     parser.add_argument('--next-char-weight', type=float, default=8.0,
@@ -296,6 +422,26 @@ def main():
     word_pinyin = build_word_pinyin(words)
     print('  有读音的单字 %d，多字词读音 %d' % (len(char_pinyin), len(word_pinyin)))
 
+    # 每个读音底下的同音字。用来做"同音字内 softmax"：
+    # 只在同一个音节的那几十个字里归一化，把字频这个捷径从损失里拿掉。
+    # 不这么做的话，模型只靠字频就能在同音字里挑最高频的那个，损失已经很低，
+    # 上文的边际收益接近零，实测交叉注意力权重一直只有百分之一二。
+    reading_chars = {}
+    for pinyin, word, _freq in words:
+        if len(word) != 1:
+            continue
+        tok = ids.get(word)
+        if tok is None:
+            continue
+        reading_chars.setdefault(pinyin, []).append(tok)
+    readings = sorted(reading_chars)
+    reading_id = {r: i for i, r in enumerate(readings)}
+    reading_mask = np.zeros((len(readings), cfg['CHARS']), dtype=bool)
+    for i, r in enumerate(readings):
+        reading_mask[i, reading_chars[r]] = True
+    print('  读音 %d，平均同音字 %.1f'
+          % (len(readings), float(np.mean([len(v) for v in reading_chars.values()]))))
+
     print('== 2/6 读语料并转拼音 ==')
     docs = []          # 每篇文档 = [句子, ...]
     cur = []
@@ -331,7 +477,15 @@ def main():
             if any(c not in ids for _p, c in pairs):
                 unknown_chars += 1
                 continue
-            cur.append(pairs)
+            # **一句最多 max_sentence 个字。** 真实输入一句也就十几个字，
+            # 超过的部分用户是分几次打的。长句按这个长度切开当几句用，
+            # 直接丢掉的话 40% 的语料（20 字以上）就没了。
+            limit = max(2, args.max_sentence_syllables)
+            for at in range(0, len(pairs), limit):
+                piece = pairs[at:at + limit]
+                if len(piece) < 2:
+                    continue
+                cur.append(piece)
         if cur and (not args.limit_docs or len(docs) < args.limit_docs):
             docs.append(cur)
     print('  文档 %d，句子 %d，跳过的句子 %d'
@@ -350,16 +504,58 @@ def main():
     syl_off = array.array('i')
     syl_len = array.array('i')
     syl_target = array.array('i')
+    # 每个音节的目标读音 id，loss 里按它取同音字集合
+    syl_reading = array.array('i')
 
     # 每条样本属于哪一类：0 = 解拼音（有拼音输入），1 = 纯上文猜下一个字。
     samp_mode = array.array('b')
     # 纯上文样本的标签单独存。**不能挤进 syl_target**：那个数组和 syl_off/syl_len
     # 是按下标并行对齐的，往里插一条就会让后面所有样本错位（试过，直接越界）。
     next_target = array.array('i')
+    # 每条样本属于哪一句。**训练/验证要按句划分，不能按样本随机分**：
+    # 同一句会展开上千条变体，按样本分会让同一句的变体同时出现在两边，
+    # 验证损失虚低，等于自己骗自己。
+    samp_group = array.array('i')
     n_sent = 0
     n_next = 0
     win = max(1, args.window_syllables)
     rng_next = np.random.default_rng(args.seed + 5)
+    # 打错几个字母、错在哪，这两处按用户要求用随机。种子固定，可复现。
+    shape_rng = np.random.default_rng(args.seed + 7)
+    normal_stride = max(1, args.sentence_stride)
+    deep_stride = max(1, args.deep_stride)
+    shape_count = {}
+    deep_sentences = 0
+    normal_sentences = 0
+    deep_samples = 0
+    normal_samples = 0
+    sent_no = 0
+    group_no = 0
+
+    # 覆盖校验用：每个 (上屏进度, 窗口长度) 组合出过几条，
+    # 每个音节位置出过几条，以及每句被展开成几条。
+    cover_progress = {}
+    cover_length = {}
+    cover_pos = {}
+    per_sentence = []
+
+    def add_sample(ctx, ctx_start, letters_list, targets, readings, kind):
+        nonlocal n_sent
+        samp_mode.append(0)
+        samp_group.append(group_no)
+        samp_ctx_start.append(ctx_start)
+        samp_ctx_len.append(len(ctx))
+        samp_syl_start.append(len(syl_target))
+        samp_syl_len.append(len(letters_list))
+        for letters, ch, reading in zip(letters_list, targets, readings):
+            syl_off.append(len(flat_letters))
+            syl_len.append(len(letters))
+            flat_letters.extend(letters)
+            syl_target.append(ids[ch])
+            syl_reading.append(reading_id.get(reading, -1))
+        n_sent += 1
+        shape_count[kind] = shape_count.get(kind, 0) + 1
+
     for doc in docs:
         for i, pairs in enumerate(doc):
             # 上文 = 前面几篇句子的汉字 + **本句已经选过的汉字**。
@@ -369,38 +565,73 @@ def main():
             for prev in doc[max(0, i - cfg['MAX_SENTENCES']):i]:
                 for _p, c in prev:
                     base_ctx.append(ids[c])
-            for start in range(0, len(pairs), win):
-                window_pairs = pairs[start:start + win]
+            deep = sent_no % deep_stride == 0
+            normal = (not deep) and sent_no % normal_stride == 0
+            sent_no += 1
+            if not (deep or normal):
+                continue
+            n = len(pairs)
+            if deep:
+                deep_sentences += 1
+            else:
+                normal_sentences += 1
+            group_no += 1
+            before = n_sent
+
+            # 深度句每个上屏进度都做；普通句只取开头和中间两个进度。
+            # 深度句的任务是把形态铺满，普通句的任务是保住语言多样性。
+            starts = range(n) if deep else sorted({0, n // 2})
+            for start in starts:
                 ctx = list(base_ctx)
                 for _p, c in pairs[:start]:
                     ctx.append(ids[c])
                 if len(ctx) > args.max_context_chars:
                     ctx = ctx[-args.max_context_chars:]
-                samp_ctx_start.append(len(flat_ctx))
-                samp_ctx_len.append(len(ctx))
+                # 同一进度的所有形态共用一份上文，只写一次。
+                ctx_start = len(flat_ctx)
                 flat_ctx.extend(ctx)
 
-                samp_mode.append(0)
-                samp_syl_start.append(len(syl_target))
-                samp_syl_len.append(len(window_pairs))
-                for pinyin, ch in window_pairs:
-                    syl_off.append(len(flat_letters))
-                    syl_len.append(len(pinyin))
-                    flat_letters.extend(ids[x] for x in pinyin)
-                    syl_target.append(ids[ch])
-                n_sent += 1
+                if deep:
+                    # **窗口长度从 1 到全长都做**：用户只打了一个字、两个字、
+                    # 一直到整句，每一种都要有样本。老版本固定 8 个音节一格。
+                    for k in range(1, min(win, n - start) + 1):
+                        cover_progress[start] = cover_progress.get(start, 0) + 1
+                        cover_length[k] = cover_length.get(k, 0) + 1
+                        for pos in range(k):
+                            cover_pos[pos] = cover_pos.get(pos, 0) + 1
+                        sub = pairs[start:start + k]
+                        sub_readings = [p for p, _c in sub]
+                        for kind, letters_list, targets in shapes_of(
+                                sub, start, ids, shape_rng, True):
+                            add_sample(ctx, ctx_start, letters_list, targets,
+                                       sub_readings, kind)
+                            deep_samples += 1
+                else:
+                    sub = pairs[start:start + win]
+                    # **普通句只产全拼。** 简拼和变形全部来自深度句：普通句
+                    # 基数大（上百万句），让它也产全简拼会把简拼占比推到 24%，
+                    # 和全拼一样多，而真实使用里简拼远没有这么多，模型会过度
+                    # 适应简拼。
+                    letters_list = [[ids[x] for x in p] for p, _c in sub]
+                    targets = [c for _p, c in sub]
+                    add_sample(ctx, ctx_start, letters_list, targets,
+                               [p for p, _c in sub], '全拼')
+                    normal_samples += 1
 
                 # 同一段上文，再产一条"没有拼音"的样本：标签就是这一窗的第一个字。
                 # 它教的是"读了上文之后，下一个字是谁" —— 联想和候选排序要的正是这个。
                 if ctx and rng_next.random() < args.next_char_rate:
                     samp_mode.append(1)
-                    samp_ctx_start.append(len(flat_ctx))
+                    samp_group.append(group_no)
+                    samp_ctx_start.append(ctx_start)
                     samp_ctx_len.append(len(ctx))
-                    flat_ctx.extend(ctx)
                     samp_syl_start.append(len(next_target))
                     samp_syl_len.append(0)
-                    next_target.append(ids[window_pairs[0][1]])
+                    next_target.append(ids[pairs[start][1]])
                     n_next += 1
+            per_sentence.append(n_sent - before)
+
+    samp_group_arr = np.array(samp_group, dtype=np.int32)
 
     samp_mode = np.array(samp_mode, dtype=np.int8)
     samp_ctx_start = np.array(samp_ctx_start, dtype=np.int32)
@@ -412,18 +643,76 @@ def main():
     syl_off = np.array(syl_off, dtype=np.int32)
     syl_len = np.array(syl_len, dtype=np.int32)
     syl_target = np.array(syl_target, dtype=np.int32)
+    syl_reading = np.array(syl_reading, dtype=np.int32)
     flat_target = syl_target
     next_target = np.array(next_target, dtype=np.int32)
     total_samples = n_sent + n_next
     print('  样本 %d 条（解拼音 %d，纯上文 %d），上下文 token %d，拼音字母 %d'
           % (total_samples, n_sent, n_next, len(flat_ctx), len(flat_letters)))
+    # 形态分布必须能看见：上一版的毛病就是"以为训了，其实一次都没抽到"。
+    if shape_count:
+        total_shape = sum(shape_count.values())
+        print('  输入形态  ' + '  '.join(
+            '%s %.1f%%' % (k, 100.0 * v / total_shape)
+            for k, v in sorted(shape_count.items(), key=lambda kv: -kv[1])))
+        print('  深度句 %d 条（每句 %.1f 条），普通句 %d 条（每句 %.1f 条）'
+              % (deep_sentences, deep_samples / max(1, deep_sentences),
+                 normal_sentences, normal_samples / max(1, normal_sentences)))
 
     rng = np.random.default_rng(args.seed)
-    perm = rng.permutation(total_samples)
-    n_val = max(1, int(total_samples * args.val_fraction))
-    val_idx = perm[:n_val]
-    train_idx = perm[n_val:]
-    print('  训练 %d，验证 %d' % (len(train_idx), len(val_idx)))
+    # **按句划分训练/验证。** 同一句会展开上千条变体，按样本随机分会把
+    # 同一句的变体同时塞进两边，验证损失虚低，调参就是在骗自己。
+    groups = np.unique(samp_group_arr)
+    gperm = rng.permutation(groups)
+    n_val_groups = max(1, int(len(groups) * args.val_fraction))
+    val_groups = gperm[:n_val_groups]
+    is_val = np.isin(samp_group_arr, val_groups)
+    val_idx = np.nonzero(is_val)[0]
+    train_idx = np.nonzero(~is_val)[0]
+    print('  训练 %d 条（%d 句），验证 %d 条（%d 句）'
+          % (len(train_idx), len(groups) - n_val_groups,
+             len(val_idx), n_val_groups))
+    overlap = int(np.intersect1d(samp_group_arr[train_idx],
+                                 samp_group_arr[val_idx]).size)
+    print('  训练与验证共用的句子：%d（必须是 0）' % overlap)
+    if overlap:
+        raise SystemExit('训练集与验证集共享句子，划分有问题')
+
+    # ---- 语料校验：覆盖是不是真的铺满了 ----
+    print('  ---- 语料校验 ----')
+    n_all = len(samp_mode)
+    empty_letters = int(np.sum(syl_len <= 0))
+    print('  空音节: %d（必须是 0）' % empty_letters)
+    max_ctx = int(samp_ctx_len.max()) if n_all else 0
+    print('  上文最长 %d 字（上限 %d）' % (max_ctx, args.max_context_chars))
+    print('  一句最长 %d 字（上限 %d）'
+          % (max(len(p) for d in docs for p in d), args.max_sentence_syllables))
+    if cover_progress:
+        print('  上屏进度覆盖 %d 种（0 到 %d）'
+              % (len(cover_progress), max(cover_progress)))
+        missing = [x for x in range(0, max(cover_progress) + 1) if x not in cover_progress]
+        print('    缺的上屏进度：%s' % (missing if missing else '无'))
+        print('  窗口长度覆盖 %d 种（1 到 %d）'
+              % (len(cover_length), max(cover_length)))
+        missing = [x for x in range(1, max(cover_length) + 1) if x not in cover_length]
+        print('    缺的窗口长度：%s' % (missing if missing else '无'))
+        print('  音节位置覆盖 %d 种（0 到 %d）'
+              % (len(cover_pos), max(cover_pos)))
+        missing = [x for x in range(0, max(cover_pos) + 1) if x not in cover_pos]
+        print('    缺的音节位置：%s' % (missing if missing else '无'))
+    if per_sentence:
+        arr = np.array(per_sentence)
+        print('  每句样本 最少 %d，中位 %d，最多 %d，平均 %.1f'
+              % (int(arr.min()), int(np.median(arr)), int(arr.max()), float(arr.mean())))
+    # 变形和完整拼音的占比，决定模型会不会把全拼能力丢掉
+    non_plain = sum(v for k, v in shape_count.items() if k not in ('全拼', '全简拼'))
+    print('  完整拼音占 %.1f%%，简拼占 %.1f%%，变形占 %.1f%%'
+          % (100.0 * shape_count.get('全拼', 0) / max(1, total_shape),
+             100.0 * shape_count.get('全简拼', 0) / max(1, total_shape),
+             100.0 * non_plain / max(1, total_shape)))
+    if args.verify_only:
+        print('  ---- 只校验，不训练 ----')
+        return
 
     print('== 4/6 建模型 ==')
     chars, dim, heads, head_dim, ffn, layers = (
@@ -483,35 +772,80 @@ def main():
             x2 = x[..., half:]
             return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
-        def forward(self, idx, mask, sel, sel_next=None):
-            b, L = idx.shape
-            h = self.E[idx]
-            cos = torch.cos(torch.outer(torch.arange(L, device=idx.device).float(),
-                                        inv_freq.to(idx.device)))[None, None]
-            sin = torch.sin(torch.outer(torch.arange(L, device=idx.device).float(),
-                                        inv_freq.to(idx.device)))[None, None]
+        def _attend(self, x, mem, valid_mem, l, cos_q, sin_q, cos_k, sin_k):
+            """
+            x 的每个位置对 mem 做多头注意力。mem 就是 x 自己时是自注意力。
+
+            只用 mem 的有效位做 key；query 侧不遮（padding 位置的输出随后丢弃），
+            这样每个 query 至少有一个可看的 key，softmax 不会出 nan。
+            """
+            b, L, _ = x.shape
+            M = mem.shape[1]
+            g1 = getattr(self, 'ln1_g%d' % l)
+            b1 = getattr(self, 'ln1_b%d' % l)
+            zq = layernorm(x, g1, b1)
+            zk = layernorm(mem, g1, b1)
+            q = (zq @ getattr(self, 'Wq%d' % l).t()).view(
+                b, L, heads, head_dim).transpose(1, 2)
+            k = (zk @ getattr(self, 'Wk%d' % l).t()).view(
+                b, M, heads, head_dim).transpose(1, 2)
+            v = (zk @ getattr(self, 'Wv%d' % l).t()).view(
+                b, M, heads, head_dim).transpose(1, 2)
+            q = self.rope(q, cos_q, sin_q)
+            k = self.rope(k, cos_k, sin_k)
+            att = (q @ k.transpose(-2, -1)) / (head_dim ** 0.5)
+            att = att.masked_fill(~valid_mem[:, None, None, :], float('-inf'))
+            att = torch.softmax(att, dim=-1)
+            a = (att @ v).transpose(1, 2).contiguous().reshape(b, L, dim)
+            return a @ getattr(self, 'Wo%d' % l).t()
+
+        def forward(self, ctx_idx, ctx_valid, pin_idx, pin_valid, sel, sel_next=None):
+            """
+            两路编码，拼音位置交叉读上文。
+
+            老版本把上文汉字和拼音字母拼成一条序列过同一组自注意力，[SYL]
+            位置到上文隔着几十个 token，RoPE 下注意力只剩百分之一二，实测模型
+            根本不看上文（同一拼音配 20 条不同上文答案几乎不变）。这里改成：
+
+              · 上文一路单独编码，位置从 0 起；
+              · 拼音一路单独编码，位置也从 0 起；
+              · 每一层让拼音每个位置对上文做一次交叉注意力，一跳就能读到。
+
+            两路共用同一组层权重，参数量不变，所以能从旧检查点续训。
+            """
+            cb, C = ctx_idx.shape
+            _, P = pin_idx.shape
+
+            def rope_tables(L):
+                pos = torch.arange(L, device=ctx_idx.device).float()
+                cos = torch.cos(torch.outer(pos, inv_freq.to(ctx_idx.device)))[None, None]
+                sin = torch.sin(torch.outer(pos, inv_freq.to(ctx_idx.device)))[None, None]
+                return cos, sin
+
+            cc, cs = rope_tables(C)
+            pc, ps = rope_tables(P)
+            c = self.E[ctx_idx]
+            p = self.E[pin_idx]
             for l in range(layers):
-                z = layernorm(h, getattr(self, 'ln1_g%d' % l), getattr(self, 'ln1_b%d' % l))
-                q = (z @ getattr(self, 'Wq%d' % l).t()).view(b, L, heads, head_dim).transpose(1, 2)
-                k = (z @ getattr(self, 'Wk%d' % l).t()).view(b, L, heads, head_dim).transpose(1, 2)
-                v = (z @ getattr(self, 'Wv%d' % l).t()).view(b, L, heads, head_dim).transpose(1, 2)
-                q = self.rope(q, cos, sin)
-                k = self.rope(k, cos, sin)
-                att = (q @ k.transpose(-2, -1)) / (head_dim ** 0.5)
-                att = att.masked_fill(~mask, float('-inf'))
-                att = torch.softmax(att, dim=-1)
-                a = (att @ v).transpose(1, 2).contiguous().reshape(b, L, dim)
-                h = h + a @ getattr(self, 'Wo%d' % l).t()
-                z = layernorm(h, getattr(self, 'ln2_g%d' % l), getattr(self, 'ln2_b%d' % l))
-                h = h + gelu(z @ getattr(self, 'Wf1%d' % l).t()) @ getattr(self, 'Wf2%d' % l).t()
-            h = layernorm(h, self.lnf_g, self.lnf_b)
-            # **只投影需要的位置。** 整条序列都投影到 7000 维字表的话，一条样本
-            # 46 个位置里有 38 个是拼音字母和分隔符，白算 84% 的矩阵乘 ——
-            # 实测这么干只有 0.8 步/秒（120k 步要 41 小时）。
-            hs = h[sel]
+                # 各自自注意力
+                c = c + self._attend(c, c, ctx_valid, l, cc, cs, cc, cs)
+                p = p + self._attend(p, p, pin_valid, l, pc, ps, pc, ps)
+                # 交叉：拼音查上文。**每层做两次，同一组权重用两次** ——
+                # 参数一个没加，但上文对结果的影响权重更高。实测只做一次时
+                # 注意力只有百分之一二；第二次的 query 已经看过一遍上文，
+                # 相当于再挑一次重点，不是简单地把同一件事做两遍。
+                p = p + self._attend(p, c, ctx_valid, l, pc, ps, cc, cs)
+                p = p + self._attend(p, c, ctx_valid, l, pc, ps, cc, cs)
+                # 各自前馈
+                z = layernorm(c, getattr(self, 'ln2_g%d' % l), getattr(self, 'ln2_b%d' % l))
+                c = c + gelu(z @ getattr(self, 'Wf1%d' % l).t()) @ getattr(self, 'Wf2%d' % l).t()
+                z = layernorm(p, getattr(self, 'ln2_g%d' % l), getattr(self, 'ln2_b%d' % l))
+                p = p + gelu(z @ getattr(self, 'Wf1%d' % l).t()) @ getattr(self, 'Wf2%d' % l).t()
+            p = layernorm(p, self.lnf_g, self.lnf_b)
+            # 选中的这些位置上，属于"纯上文"的那批走 O2，其余走 O
+            hs = p[sel]
             if sel_next is None:
                 return hs @ self.O.t()
-            # 选中的这些位置上，属于"纯上文"的那批走 O2，其余走 O
             return torch.where(sel_next[:, None].bool(),
                                hs @ self.O2.t(), hs @ self.O.t())
 
@@ -531,29 +865,7 @@ def main():
         cos = 0.5 * (1 + np.cos(np.pi * t))
         return args.lr * (args.min_lr_ratio + (1 - args.min_lr_ratio) * cos)
 
-    def corrupt_ids(letter_ids, rng_):
-        """在字母 id 上做三种手误。"""
-        if len(letter_ids) < 2:
-            return list(letter_ids)
-        kind = rng_.integers(0, 3)
-        out = list(letter_ids)
-        if kind == 0:
-            i = int(rng_.integers(0, len(out)))
-            out.insert(i, out[i])
-            return out
-        if kind == 1:
-            i = int(rng_.integers(1, len(out)))
-            del out[i]
-            return out
-        i = int(rng_.integers(0, len(out)))
-        ch = tokens[out[i]]
-        near = ADJACENT.get(ch, '')
-        if not near:
-            return out
-        out[i] = ids[near[int(rng_.integers(0, len(near)))]]
-        return out
-
-    def real_make_batch(pick, rng_):
+    def real_make_batch(pick, rng_, jumble=False, mask_letters=0.0):
         """
         拼一批，两类样本混在一起：
 
@@ -562,51 +874,75 @@ def main():
 
         每个音节的字母数在装配阶段就存下来了（syl_off / syl_len），这里直接取，
         不再反推 —— 多音字的拼写和单字表对不上，反推一定错位。
+
+        jumble=True：**上文换成这一批里另一条样本的上文**，拼音和标签都不动。
+        用来做"打乱上文"的对比损失：正确上文的正确字概率必须明显高于错误上文，
+        否则就罚。这是直接对着"模型不看上文"这件事罚。
+
+        mask_letters>0：把这么高比例的音节字母整段换成 NOPINYIN，标签保留。
+        拼音缺了只能靠上文补，逼模型把上文真正用起来。
         """
-        seqs, label_pos, labels = [], [], []
-        for si in pick:
+        ctx_seqs, pin_seqs, label_pos, labels, read_ids = [], [], [], [], []
+        total = len(pick)
+        for i, si in enumerate(pick):
             cs = int(samp_ctx_start[si])
             cl = int(samp_ctx_len[si])
-            seq = [int(x) for x in flat_ctx[cs:cs + cl]]
-            seq.append(sep_id)
+            if jumble:
+                other = pick[(i + total // 2) % total]
+                cs = int(samp_ctx_start[other])
+                cl = int(samp_ctx_len[other])
+            ctx = [int(x) for x in flat_ctx[cs:cs + cl]]
+            # **空上文要放一个占位。** 交叉注意力没有 key 时 softmax 会出 nan。
+            # 推理端同样这么处理：刚点进输入框、光标在行首时上文为空。
+            if not ctx:
+                ctx = [sep_id]
+            ctx_seqs.append(ctx)
             ss = int(samp_syl_start[si])
             sl = int(samp_syl_len[si])
             if int(samp_mode[si]) == 1:
-                seq.append(nopinyin_id)
-                seqs.append(seq)
-                label_pos.append([len(seq) - 1])
+                pin_seqs.append([nopinyin_id])
+                label_pos.append([0])
                 labels.append([int(next_target[ss])])
+                read_ids.append([-1])
                 continue
-            positions, targets = [], []
-            last = sl - 1
-            truncate = last > 0 and rng_.random() < args.truncate_rate
+            pin = []
+            positions, targets, reads = [], [], []
             for k in range(sl):
                 off = int(syl_off[ss + k])
                 ln = int(syl_len[ss + k])
-                letters = [int(x) for x in flat_letters[off:off + ln]]
-                if rng_.random() < args.typo_rate:
-                    letters = corrupt_ids(letters, rng_)
-                if truncate and k == last and len(letters) > 2:
-                    letters = letters[:-1]
-                seq.extend(letters)
-                seq.append(syl_id)
-                positions.append(len(seq) - 1)
+                # 形态已经在装配阶段穷举好写进 flat_letters 了，这里原样取出。
+                # **不能再随机改**：随机改等于把已经穷举过的覆盖重新打散，
+                # 又回到"样本池远比训练步数大，绝大多数形态抽不到"的老问题。
+                if mask_letters > 0 and rng_.random() < mask_letters:
+                    pin.append(nopinyin_id)
+                else:
+                    pin.extend(int(x) for x in flat_letters[off:off + ln])
+                pin.append(syl_id)
+                positions.append(len(pin) - 1)
                 targets.append(int(syl_target[ss + k]))
-            seqs.append(seq)
+                reads.append(int(syl_reading[ss + k]))
+            pin_seqs.append(pin)
             label_pos.append(positions)
             labels.append(targets)
+            read_ids.append(reads)
 
-        L = max(len(x) for x in seqs)
-        idx = np.full((len(seqs), L), syl_id, dtype=np.int64)
-        valid = np.zeros((len(seqs), L), dtype=bool)
-        sel = np.zeros((len(seqs), L), dtype=bool)
-        tgt = np.zeros((len(seqs), L), dtype=np.int64)
-        # 每个标签的损失权重：解拼音 1，纯上文预测用 next_char_weight。
-        wgt = np.zeros((len(seqs), L), dtype=np.float32)
-        is_next = np.zeros((len(seqs), L), dtype=bool)
-        for i, s in enumerate(seqs):
-            idx[i, :len(s)] = s
-            valid[i, :len(s)] = True
+        C = max(1, max(len(x) for x in ctx_seqs))
+        P = max(1, max(len(x) for x in pin_seqs))
+        ctx_idx = np.zeros((len(ctx_seqs), C), dtype=np.int64)
+        ctx_valid = np.zeros((len(ctx_seqs), C), dtype=bool)
+        pin_idx = np.zeros((len(pin_seqs), P), dtype=np.int64)
+        pin_valid = np.zeros((len(pin_seqs), P), dtype=bool)
+        sel = np.zeros((len(pin_seqs), P), dtype=bool)
+        tgt = np.zeros((len(pin_seqs), P), dtype=np.int64)
+        wgt = np.zeros((len(pin_seqs), P), dtype=np.float32)
+        is_next = np.zeros((len(pin_seqs), P), dtype=bool)
+        read_at = np.full((len(pin_seqs), P), -1, dtype=np.int64)
+        for i, s in enumerate(ctx_seqs):
+            ctx_idx[i, :len(s)] = s
+            ctx_valid[i, :len(s)] = True
+        for i, s in enumerate(pin_seqs):
+            pin_idx[i, :len(s)] = s
+            pin_valid[i, :len(s)] = True
         for i, (positions, targets) in enumerate(zip(label_pos, labels)):
             nextChar = int(samp_mode[pick[i]]) == 1
             for p, t in zip(positions, targets):
@@ -615,26 +951,128 @@ def main():
                 is_next[i, p] = nextChar
                 # 两个头分开之后就不再需要靠权重去抢了，纯上文一档 1.0
                 wgt[i, p] = 1.0
-        return (torch.from_numpy(idx).to(device),
-                torch.from_numpy(valid)[:, None, None, :].to(device),
+        for i, reads in enumerate(read_ids):
+            for p, r in zip(label_pos[i], reads):
+                read_at[i, p] = r
+        return (torch.from_numpy(ctx_idx).to(device),
+                torch.from_numpy(ctx_valid).to(device),
+                torch.from_numpy(pin_idx).to(device),
+                torch.from_numpy(pin_valid).to(device),
                 torch.from_numpy(sel).to(device),
                 torch.from_numpy(tgt).to(device),
                 torch.from_numpy(wgt)[sel].to(device),
-                torch.from_numpy(is_next)[sel].to(device))
+                torch.from_numpy(is_next)[sel].to(device),
+                torch.from_numpy(read_at)[sel].to(device))
+
+    # 数值一致性校验：把固定输入的 logits 落盘，Java 侧用同样的输入算一遍对比。
+    # 两条前向任何一处不一致（权重布局、RoPE 位置、交叉注意力的 key/value 来源），
+    # 训练出来的模型在手机上就是错的，必须先对平再训。
+    if args.dump_logits:
+        ctx_text = args.dump_ctx
+        ctx = [ids[c] for c in ctx_text]
+        pin = []
+        label_pos = []
+        for s in args.dump_syllables.split(','):
+            pin.extend(ids[x] for x in s)
+            pin.append(syl_id)
+            label_pos.append(len(pin) - 1)
+        ctx_t = torch.tensor([ctx], device=device)
+        ctx_v = torch.ones(1, len(ctx), dtype=torch.bool, device=device)
+        pin_t = torch.tensor([pin], device=device)
+        pin_v = torch.ones(1, len(pin), dtype=torch.bool, device=device)
+        sel = torch.zeros(1, len(pin), dtype=torch.bool, device=device)
+        for pos in label_pos:
+            sel[0, pos] = True
+        model.eval()
+        with torch.no_grad():
+            logits = model(ctx_t, ctx_v, pin_t, pin_v, sel)
+        values = logits.cpu().numpy()
+        np.savetxt(args.dump_logits, values, fmt='%.6f')
+        print('  已写 %s，形状 %s' % (args.dump_logits, values.shape))
+        return
 
     print('== 5/6 训练 ==')
     tr_rng = np.random.default_rng(args.seed + 1)
     va_rng = np.random.default_rng(args.seed + 2)
 
-    def loss_of(batch):
-        idx, mask, sel, tgt, wgt, sel_next = batch
-        logits = model(idx, mask, sel, sel_next)
-        flat_logits = logits
+    reading_mask_t = torch.from_numpy(reading_mask).to(device)
+
+    # 每个 (读音, 字) 在语料里出现的次数，用来做**先验去偏**。
+    # 不去偏的话模型只要记住"这个字在这个音节下最常见"就能把损失压得很低，
+    # 实测扣掉先验后上下文贡献只剩不到 5 个百分点 —— 等于拼音索引加字频表。
+    # 训练时把先验从打分里减掉，模型不靠上文就只能在十几个同音字里瞎猜，
+    # 损失才会逼它去找上文里的信息。
+    prior_count = np.zeros((len(readings), cfg['CHARS']), dtype=np.float32)
+    for i, r in enumerate(readings):
+        prior_count[i, reading_chars[r]] = 1.0
+    # 用全量语料统计太慢，直接用样本池里的分布（它就是语料的采样）
+    for si in range(len(samp_mode)):
+        if int(samp_mode[si]) != 0:
+            continue
+        ss = int(samp_syl_start[si])
+        sl = int(samp_syl_len[si])
+        for k in range(sl):
+            rid = int(syl_reading[ss + k])
+            tok = int(syl_target[ss + k])
+            if rid >= 0:
+                prior_count[rid, tok] += 1.0
+    prior_count_t = torch.from_numpy(prior_count).to(device)
+    if args.debias > 0:
+        print('  先验去偏强度 %.2f（同音字内打分减掉先验的对数）' % args.debias)
+
+    def target_logp(batch):
+        """
+        返回 (整表 log 概率, 同音字内 log 概率, 权重)。
+
+        两个口径都要：
+          · 整表交叉熵保住**跨音节的分数校准** —— 解码是逐音节累加分数的，
+            只训同音字内会让不同音节的分数不可比，实测直接出「敖痧」「佃匾」
+            这种荒唐组合；
+          · 同音字内交叉熵把字频这个捷径拿掉 —— 同一拼音下不同上文必须给出
+            不同分布才能降低损失，上下文才成为唯一可用的信息。
+        """
+        ctx_idx, ctx_valid, pin_idx, pin_valid, sel, tgt, wgt, sel_next, read_at = batch
+        logits = model(ctx_idx, ctx_valid, pin_idx, pin_valid, sel, sel_next)
         flat_tgt = tgt[sel]
         if flat_tgt.numel() == 0:
+            return None, None, None
+        if args.debias > 0:
+            # 先验去偏：该字在这个音节下越常见，扣得越多。扣完之后最高频的字
+            # 不再自动领先，剩下的分只能来自上文。
+            row_sum = prior_count_t.sum(dim=1, keepdim=True).clamp(min=1.0)
+            log_prior = torch.log(prior_count_t.clamp(min=1e-9) / row_sum)
+            # 不属于这个读音的字先验是 0，取对数会变 -inf，减完就是 +inf。
+            # 这些位置本来就不该被调（allowed 外），直接置 0 不动。
+            log_prior = torch.where(prior_count_t > 0, log_prior,
+                                    torch.zeros_like(log_prior))
+            adj = torch.zeros_like(logits)
+            known = read_at >= 0
+            if known.any():
+                adj[known] = args.debias * log_prior[read_at[known]]
+            logits = logits - adj
+        full = torch.log_softmax(logits, dim=-1)
+        p_full = full.gather(1, flat_tgt[:, None]).squeeze(1)
+        if not args.homophone_softmax:
+            return p_full, p_full, wgt
+        allowed = torch.ones_like(logits, dtype=torch.bool)
+        known = read_at >= 0
+        if known.any():
+            allowed[known] = reading_mask_t[read_at[known]]
+        # 正确字不在同音字集合里（多音字在词里读的是另一个音）就退回整张表，
+        # 否则正确字的对数概率是 -inf，loss 直接炸。
+        inside = allowed.gather(1, flat_tgt[:, None]).squeeze(1)
+        allowed = torch.where(inside[:, None], allowed, torch.ones_like(allowed))
+        masked = logits.masked_fill(~allowed, float('-inf'))
+        p_hom = torch.log_softmax(masked, dim=-1).gather(
+            1, flat_tgt[:, None]).squeeze(1)
+        return p_full, p_hom, wgt
+
+    def loss_of(batch):
+        """验证用：只算整表交叉熵，和之前的数字可比。"""
+        p_full, _p_hom, wgt = target_logp(batch)
+        if p_full is None:
             return torch.zeros((), device=device, requires_grad=True)
-        per = torch.nn.functional.cross_entropy(flat_logits, flat_tgt, reduction='none')
-        return (per * wgt).sum() / wgt.sum()
+        return -(p_full * wgt).sum() / wgt.sum()
 
     def snapshot():
         return {k: v.detach().clone() for k, v in model.state_dict().items()}
@@ -666,8 +1104,29 @@ def main():
         for g in opt.param_groups:
             g['lr'] = lr_at(step)
         pick = tr_rng.integers(0, len(train_idx), size=args.batch)
-        batch = real_make_batch(train_idx[pick], tr_rng)
-        loss = loss_of(batch)
+        rows = train_idx[pick]
+        # 两次调用（正常 / 打乱上文）必须遮同样位置的音节，否则对比项比的是
+        # 两种不同的输入残缺程度。用同一个种子新建 rng，调用顺序一致即可。
+        batch = real_make_batch(rows, np.random.default_rng(step),
+                                mask_letters=args.mask_letters)
+        p_full, p_hom, wgt = target_logp(batch)
+        if p_full is None:
+            continue
+        loss = -(p_full * wgt).sum() / wgt.sum()
+        if args.homophone_softmax and args.homophone_weight > 0:
+            loss = loss + args.homophone_weight * (
+                -(p_hom * wgt).sum() / wgt.sum())
+        if args.context_margin > 0:
+            # 同一批拼音、把上文换成别的样本的上文再前向一次。
+            # 正确上文的正确字概率必须高出 margin，否则罚。
+            # 这一项直接对着"模型不看上文"罚，不靠它自己愿意看。
+            jbatch = real_make_batch(rows, np.random.default_rng(step), jumble=True,
+                                     mask_letters=args.mask_letters)
+            jfull, _jhom, _jw = target_logp(jbatch)
+            if jfull is not None:
+                gap = p_full - jfull
+                loss = loss + args.context_weight * torch.relu(
+                    args.context_margin - gap).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -721,7 +1180,7 @@ def write_model(path, state, tokens, cfg, layers, sep_id, syl_id, nopinyin_id,
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with io.open(path, 'wb') as f:
         f.write(b'PYM1')
-        f.write(struct.pack('>H', 12))
+        f.write(struct.pack('>H', 17))
         f.write(struct.pack('>i', cfg['CHARS']))
         f.write(struct.pack('>q', tokens_hash(tokens)))
         f.write(struct.pack('>i', int(cfg['MAX_SENTENCES'])))

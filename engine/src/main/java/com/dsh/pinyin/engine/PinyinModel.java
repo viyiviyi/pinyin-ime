@@ -130,14 +130,26 @@ public final class PinyinModel {
             throw new IOException("不是 PYM1 模型文件");
         }
         int version = in.readUnsignedShort();
-        // 版本 13 = fp16 且只有解拼音一个输出头；14 = fp16 且带"纯上文"那个头。
-        // 两个维度（精度、头数）不能挤在一个号码里 —— 12 是 fp32 双头，
-        // 13 是 fp16 单头，14 是 fp16 双头。
-        if (version < 9 || version > 14) {
-            throw new IOException("模型版本 " + version + "，这个代码只认 9 到 14");
+        // 两个维度（精度、结构）不能挤在一个号码里：
+        //   12 = fp32 单序列双头，13 = fp16 单序列单头，14 = fp16 单序列双头，
+        //   15 = fp32 双塔交叉注意力双头（208 维），16 = 它的 fp16 版本，
+        //   17 = 双塔 + 320 维 / 4 层 / 前馈 2048 的放大版，18 = 它的 fp16 版本。
+        //
+        // 单序列是"上文汉字和拼音字母拼成一条序列过同一组自注意力"，实测
+        // [SYL] 位置到上文隔几十个 token，RoPE 下注意力只剩百分之一二，模型
+        // 根本不看上文。双塔把上文和拼音分开编码，拼音位置交叉读上文。
+        // 17 起放大容量：纠错要在几十个同音字里挑对，5.9M 参数不够。
+        if (version < 9 || version > 18) {
+            throw new IOException("模型版本 " + version + "，这个代码只认 9 到 18");
         }
-        boolean fp16 = version >= 13;
-        boolean hasO2 = version == 12 || version == 14;
+        boolean fp16 = version == 13 || version == 14 || version == 16 || version == 18;
+        boolean dualTower = version >= 15;
+        boolean hasO2 = version == 12 || version == 14 || dualTower;
+        boolean wide = version >= 17;
+        int modelDim = wide ? ModelConfig.PINYIN_DIM : ModelConfig.DIM;
+        int modelHeads = wide ? ModelConfig.PINYIN_HEADS : ModelConfig.HEADS;
+        int modelHeadDim = wide ? ModelConfig.PINYIN_HEAD_DIM : ModelConfig.HEAD_DIM;
+        int modelFfn = wide ? ModelConfig.PINYIN_FFN : ModelConfig.FFN;
         int chars = in.readInt();
         long hash = in.readLong();
         int maxSentences = in.readInt();
@@ -149,10 +161,13 @@ public final class PinyinModel {
         if (chars != ModelConfig.CHARS) {
             throw new IOException("字表大小对不上：" + chars);
         }
-        PinyinModel model = new PinyinModel(chars, ModelConfig.DIM, ModelConfig.HEADS,
-                ModelConfig.HEAD_DIM, ModelConfig.FFN, layers, sepId, sylId, nopinyinId);
+        // 拼音模型用自己那一套形状（PINYIN_*），不跟字级模型共用。
+        // 版本 17 起是放大版（320 维 / 前馈 2048），16 及以前是 208 维。
+        PinyinModel model = new PinyinModel(chars, modelDim,
+                modelHeads, modelHeadDim, modelFfn, layers, sepId, sylId, nopinyinId);
         model.modelHash = hash;
         model.maxSentences = maxSentences;
+        model.dualTower = dualTower;
         readFloats(in, model.embed, fp16);
         if (version >= 10) {
             readFloats(in, model.output, fp16);
@@ -185,6 +200,11 @@ public final class PinyinModel {
 
     private long modelHash;
     private int maxSentences;
+    /**
+     * true = 双塔结构（版本 15/16）：上文和拼音分开编码，拼音位置交叉读上文。
+     * false = 旧单序列结构（版本 9 到 14）。
+     */
+    private boolean dualTower;
 
     /** 训练时算出来的 token 表校验和，和词库对不上就说明两边不同源。 */
     public long hash() {
@@ -302,9 +322,8 @@ public final class PinyinModel {
      * 要的是隐状态本身，拿它去更新输出矩阵，不需要那 7000 次点积。
      */
     public float[][] forwardHidden(int[] contextTokens, int[][] syllableIds) {
-        int[][] built = buildIds(contextTokens, syllableIds);
-        float[][] hidden = runLayers(built[0]);
-        int[] labelAt = built[1];
+        int[] labelAt = new int[syllableIds.length];
+        float[][] hidden = hiddenFor(contextTokens, syllableIds, labelAt);
         float[][] rows = new float[labelAt.length][];
         for (int s = 0; s < labelAt.length; s++) {
             rows[s] = hidden[labelAt[s]];
@@ -605,26 +624,8 @@ public final class PinyinModel {
      */
     public float[][] forward(int[] contextTokens, int[][] syllableIds) {
         int syllables = syllableIds.length;
-        int length = contextTokens.length + 1;
-        for (int[] letters : syllableIds) {
-            length += letters.length + 1;
-        }
-        int[] ids = new int[length];
         int[] labelAt = new int[syllables];
-        int at = 0;
-        for (int token : contextTokens) {
-            ids[at++] = token;
-        }
-        ids[at++] = sepId;
-        for (int s = 0; s < syllables; s++) {
-            for (int letter : syllableIds[s]) {
-                ids[at++] = letter;
-            }
-            ids[at++] = sylId;
-            labelAt[s] = at - 1;
-        }
-
-        float[][] hidden = runLayers(ids);
+        float[][] hidden = hiddenFor(contextTokens, syllableIds, labelAt);
         // 只把每个音节结束位置那一行投影回字表，其余位置不要
         float[][] out = new float[syllables][chars];
         for (int s = 0; s < syllables; s++) {
@@ -642,22 +643,37 @@ public final class PinyinModel {
     }
 
     /**
-     * 一次前向，但只给**指定的字**打分。
+     * 按模型结构算隐状态。
      *
-     * <p>整张 7000 字表投影是解码里最贵的一步，而真正可能的字其实只有读音够近的
-     * 那几十上百个。把输出矩阵按列裁掉，单音节从 1.5M 次乘加降到 2 万次左右。
-     *
-     * @param allowed 每个音节允许的字 token 下标；{@code null} 表示整张表
-     * @return {@code [音节数][allowed[s].length]} 的 logits，顺序与 allowed 一致
+     * <p>双塔：上文和拼音分开编码，拼音每个位置交叉读上文；
+     * 单序列：两者拼成一条过同一组自注意力。两种结构返回的隐状态都按
+     * {@code labelAt} 索引，调用方不用区分。
      */
-    public float[][] forward(int[] contextTokens, int[][] syllableIds, int[][] allowed) {
+    private float[][] hiddenFor(int[] contextTokens, int[][] syllableIds, int[] labelAt) {
+        if (dualTower) {
+            int pinLen = 0;
+            for (int[] letters : syllableIds) {
+                pinLen += letters.length + 1;
+            }
+            int[] pinIds = new int[pinLen];
+            int at = 0;
+            for (int s = 0; s < syllableIds.length; s++) {
+                for (int letter : syllableIds[s]) {
+                    pinIds[at++] = letter;
+                }
+                pinIds[at++] = sylId;
+                labelAt[s] = at - 1;
+            }
+            // 空上文要放一个占位：交叉注意力没有可看的 key 时 softmax 会出 nan。
+            int[] ctxIds = contextTokens.length > 0 ? contextTokens : new int[]{sepId};
+            return runDual(ctxIds, pinIds);
+        }
         int syllables = syllableIds.length;
         int length = contextTokens.length + 1;
         for (int[] letters : syllableIds) {
             length += letters.length + 1;
         }
         int[] ids = new int[length];
-        int[] labelAt = new int[syllables];
         int at = 0;
         for (int token : contextTokens) {
             ids[at++] = token;
@@ -670,7 +686,22 @@ public final class PinyinModel {
             ids[at++] = sylId;
             labelAt[s] = at - 1;
         }
-        float[][] hidden = runLayers(ids);
+        return runLayers(ids);
+    }
+
+    /**
+     * 一次前向，但只给**指定的字**打分。
+     *
+     * <p>整张 7000 字表投影是解码里最贵的一步，而真正可能的字其实只有读音够近的
+     * 那几十上百个。把输出矩阵按列裁掉，单音节从 1.5M 次乘加降到 2 万次左右。
+     *
+     * @param allowed 每个音节允许的字 token 下标；{@code null} 表示整张表
+     * @return {@code [音节数][allowed[s].length]} 的 logits，顺序与 allowed 一致
+     */
+    public float[][] forward(int[] contextTokens, int[][] syllableIds, int[][] allowed) {
+        int syllables = syllableIds.length;
+        int[] labelAt = new int[syllables];
+        float[][] hidden = hiddenFor(contextTokens, syllableIds, labelAt);
         int[] counts = new int[syllables];
         for (int s = 0; s < syllables; s++) {
             counts[s] = allowed == null ? chars : allowed[s].length;
@@ -728,6 +759,127 @@ public final class PinyinModel {
     }
 
     /** 整条序列过 3 层注意力，返回每层的最终隐状态。 */
+    // ---------------------------------------------------------------- 双塔 ----
+
+    /**
+     * 双塔前向：上文一路、拼音一路，拼音每个位置交叉读上文。
+     *
+     * <p>为什么不是一条序列：实测单序列结构里 [SYL] 位置到上文隔几十个
+     * token，RoPE 下注意力只剩百分之一二，同一串拼音配 20 条完全不同的上文，
+     * 答案几乎不变。交叉注意力让这一步只需一跳。
+     */
+    private float[][] runDual(int[] ctxIds, int[] pinIds) {
+        float[][] c = embedAll(ctxIds);
+        float[][] p = embedAll(pinIds);
+        float[][] cc = ropeCos(ctxIds.length);
+        float[][] cs = ropeSin(ctxIds.length);
+        float[][] pc = ropeCos(pinIds.length);
+        float[][] ps = ropeSin(pinIds.length);
+        for (int l = 0; l < layers; l++) {
+            c = addInPlace(c, attend(c, c, l, cc, cs, cc, cs));
+            p = addInPlace(p, attend(p, p, l, pc, ps, pc, ps));
+            // 交叉：拼音查上文。**每层做两次**，和训练脚本一致：
+            // 参数一个没加，但上文对结果的影响权重更高。
+            p = addInPlace(p, attend(p, c, l, pc, ps, cc, cs));
+            p = addInPlace(p, attend(p, c, l, pc, ps, cc, cs));
+            c = forwardBlock(c, l);
+            p = forwardBlock(p, l);
+        }
+        for (float[] row : p) {
+            layerNorm(row, lnfg, lnfb, row);
+        }
+        return p;
+    }
+
+    private float[][] embedAll(int[] ids) {
+        float[][] out = new float[ids.length][dim];
+        for (int t = 0; t < ids.length; t++) {
+            System.arraycopy(embed, ids[t] * dim, out[t], 0, dim);
+        }
+        return out;
+    }
+
+    private static float[][] addInPlace(float[][] a, float[][] b) {
+        for (int t = 0; t < a.length; t++) {
+            for (int i = 0; i < a[t].length; i++) {
+                a[t][i] += b[t][i];
+            }
+        }
+        return a;
+    }
+
+    /** 多头注意力：query 来自 qSeq，key/value 来自 kSeq。返回已乘 Wo、未加残差。 */
+    private float[][] attend(float[][] qSeq, float[][] kSeq, int l,
+                             float[][] cosQ, float[][] sinQ,
+                             float[][] cosK, float[][] sinK) {
+        int lq = qSeq.length;
+        int lk = kSeq.length;
+        float[][] nq = new float[lq][dim];
+        float[][] nk = new float[lk][dim];
+        for (int t = 0; t < lq; t++) {
+            layerNorm(qSeq[t], ln1g[l], ln1b[l], nq[t]);
+        }
+        for (int t = 0; t < lk; t++) {
+            layerNorm(kSeq[t], ln1g[l], ln1b[l], nk[t]);
+        }
+        float[][] qs = projectAll(nq, wq[l]);
+        float[][] ks = projectAll(nk, wk[l]);
+        float[][] vs = projectAll(nk, wv[l]);
+        for (int t = 0; t < lq; t++) {
+            applyRope(qs[t], cosQ[t], sinQ[t]);
+        }
+        for (int t = 0; t < lk; t++) {
+            applyRope(ks[t], cosK[t], sinK[t]);
+        }
+        float scale = (float) (1.0 / Math.sqrt(headDim));
+        float[][] mixed = new float[lq][dim];
+        float[] row = new float[Math.max(1, lk)];
+        for (int head = 0; head < heads; head++) {
+            int base = head * headDim;
+            for (int t = 0; t < lq; t++) {
+                for (int s = 0; s < lk; s++) {
+                    float dot = 0f;
+                    for (int i = 0; i < headDim; i++) {
+                        dot += qs[t][base + i] * ks[s][base + i];
+                    }
+                    row[s] = dot * scale;
+                }
+                softmax(row, lk);
+                for (int i = 0; i < headDim; i++) {
+                    float acc = 0f;
+                    for (int s = 0; s < lk; s++) {
+                        acc += row[s] * vs[s][base + i];
+                    }
+                    mixed[t][base + i] = acc;
+                }
+            }
+        }
+        float[][] out = new float[lq][dim];
+        for (int t = 0; t < lq; t++) {
+            matVec(wo[l], mixed[t], out[t], 0, dim);
+        }
+        return out;
+    }
+
+    /** 前馈块，带残差。 */
+    private float[][] forwardBlock(float[][] seq, int l) {
+        float[][] out = new float[seq.length][dim];
+        float[] norm = new float[dim];
+        float[] ffnBuf = new float[ffn];
+        for (int t = 0; t < seq.length; t++) {
+            layerNorm(seq[t], ln2g[l], ln2b[l], norm);
+            matVec(wf1[l], norm, ffnBuf, 0, ffn);
+            for (int i = 0; i < ffn; i++) {
+                ffnBuf[i] = gelu(ffnBuf[i]);
+            }
+            matVec(wf2[l], ffnBuf, out[t], 0, dim);
+            for (int i = 0; i < dim; i++) {
+                out[t][i] += seq[t][i];
+            }
+        }
+        return out;
+    }
+
     private float[][] runLayers(int[] ids) {
         int length = ids.length;
         float[][] h = new float[length][dim];
