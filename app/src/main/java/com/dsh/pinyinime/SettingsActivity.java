@@ -101,6 +101,9 @@ public class SettingsActivity extends Activity {
         Switch fuzzy = new Switch(this);
         fuzzy.setText("模糊音（zh/z、ch/c、sh/s、前后鼻音）");
         fuzzy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        // Switch 和 Button 不会自动跟随页面配色：默认主题给的是黑字，
+        // 暗色主题的深色底上就只剩一片黑，看不见字。
+        fuzzy.setTextColor(bodyColor());
         fuzzy.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_FUZZY, true));
         fuzzy.setOnCheckedChangeListener((buttonView, checked) ->
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -114,6 +117,7 @@ public class SettingsActivity extends Activity {
         Switch model = new Switch(this);
         model.setText("使用模型（关掉只用词库，候选立刻出）");
         model.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        model.setTextColor(bodyColor());
         model.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean(KEY_MODEL_ENABLED, true));
         model.setOnCheckedChangeListener((buttonView, checked) ->
@@ -134,6 +138,7 @@ public class SettingsActivity extends Activity {
 
         Button reset = new Button(this);
         reset.setText("清空全部学习数据");
+        reset.setTextColor(accentColor());
         reset.setOnClickListener(v -> confirmReset());
         LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -146,6 +151,7 @@ public class SettingsActivity extends Activity {
         root.addView(voiceStatusView);
         Button voiceButton = new Button(this);
         voiceButton.setText("下载或重新下载语音模型");
+        voiceButton.setTextColor(accentColor());
         voiceButton.setOnClickListener(v -> openVoiceSetup());
         LinearLayout.LayoutParams voiceParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -164,9 +170,11 @@ public class SettingsActivity extends Activity {
         crashRow.setOrientation(LinearLayout.HORIZONTAL);
         Button shareCrash = new Button(this);
         shareCrash.setText("导出");
+        shareCrash.setTextColor(accentColor());
         shareCrash.setOnClickListener(v -> shareCrashLog());
         Button clearCrash = new Button(this);
         clearCrash.setText("清空");
+        clearCrash.setTextColor(accentColor());
         clearCrash.setOnClickListener(v -> {
             CrashLog.clear(this);
             reloadStats();
