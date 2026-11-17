@@ -29,7 +29,7 @@ import java.nio.charset.StandardCharsets;
 public class DualTowerParityTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String MODEL = "../tools-cache/_smoke12.model";
+    private static final String MODEL = "../tools-cache/pinyin-py-v22.model";
     private static final String PY_LOGITS = "build/py-logits.txt";
     private static final String CONTEXT = "今天天气";
     private static final String[] SYLLABLES = {"ming", "tian"};
@@ -81,8 +81,29 @@ public class DualTowerParityTest {
         }
 
         assertTrue(String.format(
-                        "训练脚本和推理端算出来的 logits 对不上，最大差 %.6f（音节 %d 的字 %d）",
-                        maxDiff, worstRow, worstCol),
+                        "训练脚本和推理端算出来的 logits 对不上，最大差 %.6f（音节 %d 的字 %d）；"
+                                + "Java 第 2 个音节前 3：%s",
+                        maxDiff, worstRow, worstCol, topThree(java[1])),
                 maxDiff < 1e-3);
+    }
+
+    /** 取一行里最大的三个下标和值，方便对比两边算成了什么。 */
+    private static String topThree(float[] row) {
+        StringBuilder sb = new StringBuilder();
+        boolean[] used = new boolean[row.length];
+        for (int n = 0; n < 3; n++) {
+            int best = -1;
+            for (int i = 0; i < row.length; i++) {
+                if (used[i]) {
+                    continue;
+                }
+                if (best < 0 || row[i] > row[best]) {
+                    best = i;
+                }
+            }
+            used[best] = true;
+            sb.append(String.format(java.util.Locale.US, " %d:%.3f", best, row[best]));
+        }
+        return sb.toString();
     }
 }

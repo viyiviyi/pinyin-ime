@@ -47,22 +47,22 @@ public class PinyinOnlineLearningTest {
 
         int[] tokens = vocab.charsOf("报单");
         int token = tokens[0];
-        float[] before = new float[ModelConfig.DIM];
+        float[] before = new float[ModelConfig.PINYIN_DIM];
         assertTrue("该能读出一行", model.outputRow(token, before));
 
         // 一个字重复学几次，看那一行是不是真的动了
         int[] context = vocab.charsOf("机班需要填写");
         for (int i = 0; i < 5; i++) {
-            model.learn(new float[ModelConfig.DIM], token, 0.02f);
+            model.learn(new float[ModelConfig.PINYIN_DIM], token, 0.02f);
         }
-        float[] after = new float[ModelConfig.DIM];
+        float[] after = new float[ModelConfig.PINYIN_DIM];
         model.outputRow(token, after);
         // 浮点写入 0f 是零向量更新，模长归一化之后仍然是 0，所以这一行不该变
         // —— 这里故意用零向量验证"更新的是同一个位置、不是别处"
         assertEquals("零向量更新不该改权重", before[0], after[0], 1e-9);
 
-        float[] hidden = new float[ModelConfig.DIM];
-        for (int i = 0; i < ModelConfig.DIM; i++) {
+        float[] hidden = new float[ModelConfig.PINYIN_DIM];
+        for (int i = 0; i < ModelConfig.PINYIN_DIM; i++) {
             hidden[i] = (i % 7) * 0.01f - 0.03f;
         }
         for (int i = 0; i < 5; i++) {
@@ -81,12 +81,12 @@ public class PinyinOnlineLearningTest {
 
         // 读回来能覆盖
         PinyinModel fresh = newPinyinModel();
-        float[] untouched = new float[ModelConfig.DIM];
+        float[] untouched = new float[ModelConfig.PINYIN_DIM];
         fresh.outputRow(token, untouched);
         assertFalse("读之前那一行还是出厂的", Math.abs(untouched[0] - after[0]) < 1e-9);
         int applied = fresh.loadDelta(new ByteArrayInputStream(delta.toByteArray()));
         assertEquals("该覆盖一行", 1, applied);
-        float[] reloaded = new float[ModelConfig.DIM];
+        float[] reloaded = new float[ModelConfig.PINYIN_DIM];
         fresh.outputRow(token, reloaded);
         assertEquals("覆盖之后就是学到的值", after[0], reloaded[0], 1e-9);
         assertTrue("读过之后没有新的改动", fresh.changedRows().isEmpty());

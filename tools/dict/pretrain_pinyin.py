@@ -964,33 +964,6 @@ def main():
                 torch.from_numpy(is_next)[sel].to(device),
                 torch.from_numpy(read_at)[sel].to(device))
 
-    # 数值一致性校验：把固定输入的 logits 落盘，Java 侧用同样的输入算一遍对比。
-    # 两条前向任何一处不一致（权重布局、RoPE 位置、交叉注意力的 key/value 来源），
-    # 训练出来的模型在手机上就是错的，必须先对平再训。
-    if args.dump_logits:
-        ctx_text = args.dump_ctx
-        ctx = [ids[c] for c in ctx_text]
-        pin = []
-        label_pos = []
-        for s in args.dump_syllables.split(','):
-            pin.extend(ids[x] for x in s)
-            pin.append(syl_id)
-            label_pos.append(len(pin) - 1)
-        ctx_t = torch.tensor([ctx], device=device)
-        ctx_v = torch.ones(1, len(ctx), dtype=torch.bool, device=device)
-        pin_t = torch.tensor([pin], device=device)
-        pin_v = torch.ones(1, len(pin), dtype=torch.bool, device=device)
-        sel = torch.zeros(1, len(pin), dtype=torch.bool, device=device)
-        for pos in label_pos:
-            sel[0, pos] = True
-        model.eval()
-        with torch.no_grad():
-            logits = model(ctx_t, ctx_v, pin_t, pin_v, sel)
-        values = logits.cpu().numpy()
-        np.savetxt(args.dump_logits, values, fmt='%.6f')
-        print('  已写 %s，形状 %s' % (args.dump_logits, values.shape))
-        return
-
     print('== 5/6 训练 ==')
     tr_rng = np.random.default_rng(args.seed + 1)
     va_rng = np.random.default_rng(args.seed + 2)
@@ -1094,6 +1067,37 @@ def main():
             opt.load_state_dict(state['opt'])
         start_step = int(state.get('step', 0))
         print('  从 %s 续训，第 %d 步' % (args.resume, start_step))
+
+    # 数值一致性校验：把固定输入的 logits 落盘，Java 侧用同样的输入算一遍对比。
+    # 两条前向任何一处不一致（权重布局、RoPE 位置、交叉注意力拿谁当 key/value），
+    # 训练出来的模型在手机上就是错的。
+    #
+    # **必须放在加载检查点之后**：放前面的话模型还是随机初始化，导出的是一份
+    # 随机权重的 logits，和 Java 读真模型算出来的自然对不上。之前几次"对平通过"
+    # 是因为那几次只训练了几步、权重几乎没动，属于巧合。
+    if args.dump_logits:
+        ctx_text = args.dump_ctx
+        ctx = [ids[c] for c in ctx_text]
+        pin = []
+        label_pos = []
+        for s in args.dump_syllables.split(','):
+            pin.extend(ids[x] for x in s)
+            pin.append(syl_id)
+            label_pos.append(len(pin) - 1)
+        ctx_t = torch.tensor([ctx], device=device)
+        ctx_v = torch.ones(1, len(ctx), dtype=torch.bool, device=device)
+        pin_t = torch.tensor([pin], device=device)
+        pin_v = torch.ones(1, len(pin), dtype=torch.bool, device=device)
+        sel = torch.zeros(1, len(pin), dtype=torch.bool, device=device)
+        for pos in label_pos:
+            sel[0, pos] = True
+        model.eval()
+        with torch.no_grad():
+            logits = model(ctx_t, ctx_v, pin_t, pin_v, sel)
+        values = logits.cpu().numpy()
+        np.savetxt(args.dump_logits, values, fmt='%.6f')
+        print('  已写 %s，形状 %s' % (args.dump_logits, values.shape))
+        return
 
     best_val = float('inf')
     best_state = snapshot()

@@ -30,7 +30,7 @@ import java.util.Locale;
 public class TypoQualityProbeTest {
 
     private static final String DICT = "../app/src/main/assets/pinyin.dict";
-    private static final String PY_MODEL_NEW = "../tools-cache/pinyin-py-v19.model";
+    private static final String PY_MODEL_NEW = "../tools-cache/pinyin-py-v22.model";
     private static final String PY_MODEL_OLD = "../app/src/main/assets/pinyin-py.model";
     private static final String ESSAY = "../tools/dict/data/rime-essay.txt";
 

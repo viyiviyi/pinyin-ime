@@ -48,8 +48,8 @@ def convert_pinyin(src, dst):
         if magic != b'PYM1':
             raise SystemExit('不是 PYM1 文件：' + src)
         version = struct.unpack('>H', f.read(2))[0]
-        if version not in (11, 12):
-            raise SystemExit('拼音模型版本 %d，只认 11 和 12' % version)
+        if version not in (11, 12, 15, 17):
+            raise SystemExit('拼音模型版本 %d，只认 11、12、15、17' % version)
         head_ints = [
             struct.unpack('>i', f.read(4))[0],   # chars
             struct.unpack('>q', f.read(8))[0],   # hash
