@@ -254,6 +254,27 @@ Jev 是决策模型：一次前向在「选项」位置上给出分布和**校�
 - **没做**：自动上屏没有接进界面。这是体验上的大改变（错一次要退格重来），
   等用户拍板阈值和开关。
 
+### 1.0.127：重排器加原生前向（NEON）
+
+用户问「不能加 c 运行库或 c 代码来跑模型吗」，以及「je v 模型只前向一次，怎么这么慢」。
+
+**先把"一次前向"的账算清楚**：Transformer 的一次前向不是固定开销，它一次处理 L 个
+token，算术量约 2 × 参数量 × L。重排器的 L = 3 × 候选数（每个候选 2 个字的 token +
+1 个 END），100 个候选就是 316 token，3.02M 参数 → **1.9 GFLOPs**。自回归的主语言模型
+增量解码一次只算 1 个新 token（K/V 缓存），是 2 × 4.47M ≈ 9 MFLOPs —— 所以它 30 毫秒。
+
+- `tools/native/reranker.c`：v3 文件解析 + NEON 的 `vmlaq_f32` 矩阵乘（一条指令 4 个
+  float）+ 双向注意力 / FFN。计算顺序与 Java 版逐行对齐。
+- 产物 `libreranker.so` 放 `app/src/main/jniLibs/`（arm64-v8a 与 x86_64 各 19KB），
+  `tools/native/build.sh` 用 NDK 的 clang 直接编，不走 Gradle 的 externalNativeBuild。
+- Java 侧 `NATIVE` 自动探测：桌面没有 .so 就走 Java 版（CI 与 parity 测试仍然守 Java 实现）。
+- **真机自检**：挂载时用同一批候选对比两条路的分数，误差 > 0.05 就把 native 关掉退回
+  Java，并把两条路的耗时打到 logcat（`重排器前向对比：java … 毫秒，native … 毫秒`）。
+  这一条是必需的：C 里写错一个 transpose 不会抛异常，只会默默把候选排乱，而桌面上
+  跑的是 Java 版，CI 抓不到。
+- 还没在真机上量到加速比：验证时设备锁在锁屏上（keyguard），没法拉起输入法服务。
+  装到手机后 `adb logcat -s System.err` 能看到那行对比。
+
 ### 1.0.126：候选每键立即算、不清空；重排全量、第 6 位后重复前 5
 
 用户原话：「现在的问题是出字太慢了。每输入一个音节停顿或者输下一个音节时触发模型，
