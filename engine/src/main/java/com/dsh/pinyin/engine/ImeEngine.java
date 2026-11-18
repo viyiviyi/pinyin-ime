@@ -252,6 +252,8 @@ public final class ImeEngine {
     private PinyinDecoder pinyinDecoder;
     /** 保存时要用它把权重写出去。 */
     private PinyinModel pinyinDecoderForSave;
+    /** 候选重排器：只排第 6 位之后，没挂就是 null。 */
+    private CandidateReranker candidateReranker;
     /**
      * 运行时注入的领域词条，每项是 {拼音, 词, 词频}。
      *
@@ -366,6 +368,21 @@ public final class ImeEngine {
     /** 当前挂着的带拼音模型，没挂就是 null。 */
     public PinyinModel pinyinModel() {
         return pinyinDecoderForSave;
+    }
+
+    /**
+     * 挂上候选重排器。{@code null} 表示不启用。
+     *
+     * <p>它**只排第 6 位之后**（见 {@link #RERANK_HEAD_KEEP}）：前五个由词库、
+     * 词频、用户学习和现有模型分定，一条都不动。所以就算重排器判断错了，用户
+     * 首选的那几个词也不会被它挤下去 —— 这是接入它的前提。
+     */
+    public void attachCandidateReranker(CandidateReranker reranker) {
+        this.candidateReranker = reranker;
+    }
+
+    public CandidateReranker candidateReranker() {
+        return candidateReranker;
     }
 
     public ImeEngine(PinyinDict dict, Vocabulary vocab, NeuralRanker ranker,
@@ -1183,6 +1200,11 @@ public final class ImeEngine {
             }
             scored = kept;
         }
+        // 第 6 位之后交给候选重排器。前五个（词库、词频、用户学习、现有模型分
+        // 一起定出来的）一条都不动 —— 它只负责"后面那些谁更靠前"。
+        if (candidateReranker != null && scored.size() > RERANK_HEAD_KEEP) {
+            scored = rerankTail(scored, seed);
+        }
         if (scored.size() > limit) {
             scored = new ArrayList<>(scored.subList(0, limit));
         }
@@ -1285,6 +1307,75 @@ public final class ImeEngine {
 
     /** 夹在汉字中间的字母段，至少这么长才当成英文词（见 isKnownEnglishWord）。 */
     private static final int MIN_ENGLISH_WORD_LEN = 3;
+
+    /**
+     * 用候选重排器把第 6 位之后按上下文重排。
+     *
+     * <p>只动到这个范围：前 {@link #RERANK_HEAD_KEEP} 个是"算法已经确定的"，
+     * 再往后看到 {@link #RERANK_TAIL_LIMIT} 个为止。再往后的候选本来就要翻页，
+     * 重排它们既慢又没人看。
+     *
+     * <p>含非汉字（英文词、中英混排）的候选跳过：重排器的词表里只有汉字和
+     * 标点，硬塞进去只会得到没有意义的分数，还把字母当成了别的东西。
+     */
+    private List<Candidate> rerankTail(List<Candidate> list, int[] seed) {
+        int end = Math.min(list.size(), RERANK_TAIL_LIMIT);
+        List<String> words = new ArrayList<>();
+        List<Integer> slots = new ArrayList<>();
+        for (int i = RERANK_HEAD_KEEP; i < end; i++) {
+            String word = list.get(i).word;
+            if (!isAllHanzi(word)) {
+                continue;
+            }
+            words.add(word);
+            slots.add(i);
+        }
+        if (words.size() < 2) {
+            return list;
+        }
+        int from = Math.max(0, seed.length - RERANK_CONTEXT_LEN);
+        StringBuilder context = new StringBuilder();
+        for (int i = from; i < seed.length; i++) {
+            String token = vocab.tokenOf(seed[i]);
+            if (token != null && token.length() == 1) {
+                context.append(token);
+            }
+        }
+        final float[] scores = candidateReranker.score(context.toString(), words);
+        Integer[] order = new Integer[words.size()];
+        for (int i = 0; i < order.length; i++) {
+            order[i] = i;
+        }
+        // 稳定排序：分数一样时保持原来的次序，不制造"每次打同一个字顺序都不一样"
+        java.util.Arrays.sort(order, (a, b) -> Float.compare(scores[b], scores[a]));
+        List<Candidate> out = new ArrayList<>(list);
+        for (int k = 0; k < order.length; k++) {
+            out.set(slots.get(k), list.get(slots.get(order[k])));
+        }
+        return out;
+    }
+
+    private static boolean isAllHanzi(String word) {
+        if (word == null || word.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < word.length(); i++) {
+            char c = word.charAt(i);
+            if (c < '\u4e00' || c > '\u9fa5') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 前五个候选由算法定，重排器一条都不碰。 */
+    private static final int RERANK_HEAD_KEEP = 5;
+
+    /** 重排只看前 40 个：再往后本来就要翻页，排它既慢又没人看。 */
+    private static final int RERANK_TAIL_LIMIT = 40;
+
+    /** 给重排器的上文最多几个字（训练时用的是 12 个字的真实上文）。 */
+    private static final int RERANK_CONTEXT_LEN = 12;
 
     /**
      * 给"列表第 0 个候选"算一个校准过的概率。

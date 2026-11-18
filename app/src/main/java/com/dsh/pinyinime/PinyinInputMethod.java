@@ -43,6 +43,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.dsh.pinyin.engine.AppSlots;
+import com.dsh.pinyin.engine.CandidateReranker;
 import com.dsh.pinyin.engine.ImeEngine;
 import com.dsh.pinyin.engine.ModelSerializer;
 import com.dsh.pinyin.engine.OnlineModelStore;
@@ -972,6 +973,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     Log.w(TAG, "领域词表加载失败，忽略", e);
                 }
                 loadModelDelta(created);
+                // 候选重排器：只排第 6 位之后，前五个由算法定。读不出来就退回
+                // "完全不重排"，打字照常。
+                try {
+                    loadCandidateReranker(created);
+                } catch (Exception e) {
+                    Log.w(TAG, "候选重排器加载失败，不重排", e);
+                }
             }
 
             final ImeEngine ready = created;
@@ -1021,8 +1029,25 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
     }
 
-    /** assets 里那份出厂模型。没有它也能跑，引擎会退回纯词频排序。 */
-    private InputStream openFactoryModel() {
+    /**
+     * 加载候选重排器（{@code reranker.model}，fp16 约 5.8MB）。
+     *
+     * <p>它只做一件事：把第 6 位之后的候选按上下文重排。前五个由算法定，
+     * 一条都不动。权重文件读不出来就当作不重排，不影响打字。
+     */
+    private void loadCandidateReranker(ImeEngine target) {
+        try (InputStream in = getAssets().open("reranker.model")) {
+            target.attachCandidateReranker(
+                    CandidateReranker.load(in));
+            Log.i(TAG, "候选重排器已挂载");
+        } catch (java.io.FileNotFoundException e) {
+            Log.i(TAG, "没有随包的重排器，不重排第 6 位之后");
+        } catch (IOException e) {
+            Log.w(TAG, "重排器读不出来，不重排", e);
+        }
+    }
+
+    /** assets 里那份出厂模型。没有它也能跑，引擎会退回纯词频排序。 */    private InputStream openFactoryModel() {
         try {
             return getAssets().open("pinyin.model");
         } catch (IOException e) {

@@ -767,10 +767,11 @@ public class PinyinImeAndroidTest {
         List<String> before = service.visibleCandidatesForTest();
         assertFalse("补全前也该有候选", before.isEmpty());
         int rankBefore = before.indexOf("落");
-        // 阈值放宽过一次：1.0.95 把首字母串解出来的垃圾整句筛掉之后，前面的位置
-        // 少了一批候选，「落」从第 31 名开外前移到第 28 名。这条断言的本意只是
-        // "它一开始排在很后面"，用 > 20 仍然守得住那个意思。
-        assertTrue("前提：「落」在补全前该排在很后面，实际第 " + (rankBefore + 1), rankBefore > 20);
+        // 阈值第二次放宽：1.0.125 起第 6 位之后由候选重排器按上下文重排，
+        // 「落」在这个纯首字母串里被它从第 28 名提到第 8 名。前五个仍由算法定，
+        // 所以这条断言改成"它一开始不在前五个里"——那才是这条测试要的前提
+        // （补全之后要能往前移）。
+        assertTrue("前提：「落」在补全前不该在前五个里，实际第 " + (rankBefore + 1), rankBefore > 5);
 
         service.enterEditModeForTest();          // 等价于用户滑了一下候选栏
         service.onLetter('u');

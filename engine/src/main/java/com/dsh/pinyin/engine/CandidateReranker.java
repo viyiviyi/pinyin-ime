@@ -1,0 +1,492 @@
+package com.dsh.pinyin.engine;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 候选重排器：一次前向给一批候选打分，按"上下文下哪个更像"重排。
+ *
+ * <p>它只做排序，不产生候选 —— 候选集合由词库与切分算法给出，它负责把那批
+ * 候选按上下文排对。和前一个被拿掉的拼音生成模型的分工正好相反：那个是
+ * "用模型造候选"（26MB、一次前向几十毫秒），这个是"只给已有候选排队"。
+ *
+ * <p>训练目标就是"选哪个"：输入
+ * <pre>
+ *   [上文汉字…][SEP][候选1的字][END][候选2的字][END]…
+ * </pre>
+ * 每个 {@code END} 位置出一个标量，同一批候选做 softmax，正确候选的那一项是目标。
+ * 所以模型没有"预测下一个字"这条路可走，学的就是候选之间的相对次序。
+ *
+ * <h2>为什么自带词表</h2>
+ *
+ * <p>它是用 {@code pretrain_pinyin.build_vocab} 训的，而主语言模型用的词表在
+ * 标点那一段和它不是同一份（Python 读 Java 源码的 PUNCT 时被转义符截断，少读了
+ * 10 个标点，汉字空间与占位符编号因此都差了一截）。两套词表混用，hash 永远对不上，
+ * 硬对上去还会让 id 错位。所以权重文件里原样带了一份自己的 token 表，这里按它
+ * 编码，不碰 {@link Vocabulary}。
+ *
+ * <p>**已知边界**：输入里没有拼音，所以"打错了一个字母"这种信息它看不到，只能
+ * 靠上文和词频。实测它在完整输入上不如词库先验（首位 96.5% → 92.0%），所以
+ * 引擎只让它排第 6 位之后，前五个由算法定。
+ */
+public final class CandidateReranker {
+
+    private static final int MAGIC = 0x52524E31; // 'RRN1'
+    private static final int VERSION = 3;
+
+    private final int dim;
+    private final int heads;
+    private final int headDim;
+    private final int layers;
+    private final int ffn;
+    private final int sepId;
+    private final int endId;
+
+    /** 它自己的 token 表：字符 → 下标。表外字符没有编号，候选会被跳过。 */
+    private final Map<Character, Integer> charIds;
+
+    private final float[] embed;
+    private final float[] scoreW;
+    private final float[][] wq;
+    private final float[][] wk;
+    private final float[][] wv;
+    private final float[][] wo;
+    private final float[][] wf1;
+    private final float[][] wf2;
+    private final float[][] ln1g;
+    private final float[][] ln1b;
+    private final float[][] ln2g;
+    private final float[][] ln2b;
+    private final float[] lnfg;
+    private final float[] lnfb;
+    private final float[] invFreq;
+
+    private CandidateReranker(int dim, int heads, int layers, int ffn, int sepId, int endId,
+                              Map<Character, Integer> charIds, float[] embed, float[] scoreW,
+                              float[][] wq, float[][] wk, float[][] wv, float[][] wo,
+                              float[][] wf1, float[][] wf2, float[][] ln1g,
+                              float[][] ln1b, float[][] ln2g, float[][] ln2b,
+                              float[] lnfg, float[] lnfb, float[] invFreq) {
+        this.dim = dim;
+        this.heads = heads;
+        this.headDim = dim / heads;
+        this.layers = layers;
+        this.ffn = ffn;
+        this.sepId = sepId;
+        this.endId = endId;
+        this.charIds = charIds;
+        this.embed = embed;
+        this.scoreW = scoreW;
+        this.wq = wq;
+        this.wk = wk;
+        this.wv = wv;
+        this.wo = wo;
+        this.wf1 = wf1;
+        this.wf2 = wf2;
+        this.ln1g = ln1g;
+        this.ln1b = ln1b;
+        this.ln2g = ln2g;
+        this.ln2b = ln2b;
+        this.lnfg = lnfg;
+        this.lnfb = lnfb;
+        this.invFreq = invFreq;
+    }
+
+    /** 读取 v3 权重文件（自带词表 + fp16 权重）。 */
+    public static CandidateReranker load(InputStream in) throws IOException {
+        byte[] data = readAll(in);
+        if (data.length < 34) {
+            throw new IOException("重排器文件太小");
+        }
+        ByteBuffer buf = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN);
+        if (buf.getInt() != MAGIC) {
+            throw new IOException("不是 RRN1 文件");
+        }
+        int version = buf.getShort() & 0xFFFF;
+        if (version != VERSION) {
+            throw new IOException("不认识的重排器版本 " + version);
+        }
+        int nTokens = buf.getInt();
+        int dim = buf.getInt();
+        int heads = buf.getInt();
+        int layers = buf.getInt();
+        int ffn = buf.getInt();
+        int sepId = buf.getInt();
+        int endId = buf.getInt();
+        int tokenCount = buf.getInt();
+        if (tokenCount != nTokens) {
+            throw new IOException("token 表长度对不上：" + tokenCount + " vs " + nTokens);
+        }
+        Map<Character, Integer> charIds = new HashMap<>(tokenCount * 2);
+        for (int i = 0; i < tokenCount; i++) {
+            int length = buf.getShort() & 0xFFFF;
+            if (buf.remaining() < length) {
+                throw new EOFException("token 表被截断");
+            }
+            byte[] raw = new byte[length];
+            buf.get(raw);
+            String token = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+            if (token.length() == 1) {
+                charIds.put(token.charAt(0), i);
+            }
+        }
+
+        int chars = nTokens + 1; // 训练时 E 的行数比 token 数多一行
+        Reader reader = new Reader(data, buf.position());
+        float[] embed = reader.read(chars * dim);
+        float[] scoreW = reader.read(dim);
+        float[][] wq = new float[layers][];
+        float[][] wk = new float[layers][];
+        float[][] wv = new float[layers][];
+        float[][] wo = new float[layers][];
+        float[][] wf1 = new float[layers][];
+        float[][] wf2 = new float[layers][];
+        float[][] ln1g = new float[layers][];
+        float[][] ln1b = new float[layers][];
+        float[][] ln2g = new float[layers][];
+        float[][] ln2b = new float[layers][];
+        for (int l = 0; l < layers; l++) {
+            wq[l] = reader.read(dim * dim);
+            wk[l] = reader.read(dim * dim);
+            wv[l] = reader.read(dim * dim);
+            wo[l] = reader.read(dim * dim);
+            wf1[l] = reader.read(ffn * dim);
+            wf2[l] = reader.read(dim * ffn);
+            ln1g[l] = reader.read(dim);
+            ln1b[l] = reader.read(dim);
+            ln2g[l] = reader.read(dim);
+            ln2b[l] = reader.read(dim);
+        }
+        float[] lnfg = reader.read(dim);
+        float[] lnfb = reader.read(dim);
+
+        // RoPE 的频率表：头维的一半，和训练脚本一个公式（ROPE_BASE = 10000）
+        float[] invFreq = new float[dim / heads / 2];
+        for (int i = 0; i < invFreq.length; i++) {
+            invFreq[i] = (float) (1.0 / Math.pow(10000.0, (2.0 * i) / (dim / heads)));
+        }
+        return new CandidateReranker(dim, heads, layers, ffn, sepId, endId, charIds,
+                embed, scoreW, wq, wk, wv, wo, wf1, wf2, ln1g, ln1b, ln2g, ln2b,
+                lnfg, lnfb, invFreq);
+    }
+
+    /**
+     * 给一批候选打分。
+     *
+     * @param context 上文（汉字），越靠后的越新
+     * @param words   候选词
+     * @return 与 words 一一对应的分数；含词表外字符的候选给
+     *         {@link Float#NEGATIVE_INFINITY}，调用方让它留在原位
+     */
+    public float[] score(String context, List<String> words) {
+        float[] out = new float[words.size()];
+        java.util.Arrays.fill(out, Float.NEGATIVE_INFINITY);
+        if (words.isEmpty()) {
+            return out;
+        }
+        int[] ctx = encode(context);
+        if (ctx == null) {
+            ctx = new int[0];
+        }
+        // 序列：[上文][SEP][候选1][END][候选2][END]…
+        int length = ctx.length + 1;
+        int[] seq = new int[length + words.size() * 6];
+        int at = 0;
+        for (int token : ctx) {
+            seq[at++] = token;
+        }
+        seq[at++] = sepId;
+        int[] ends = new int[words.size()];
+        for (int w = 0; w < words.size(); w++) {
+            int[] word = encode(words.get(w));
+            if (word == null || word.length == 0) {
+                at += 0;
+                ends[w] = -1;
+                continue;
+            }
+            if (at + word.length + 1 > seq.length) {
+                seq = java.util.Arrays.copyOf(seq, seq.length * 2);
+            }
+            for (int token : word) {
+                seq[at++] = token;
+            }
+            ends[w] = at;
+            seq[at++] = endId;
+        }
+        int len = at;
+        int[] trimmed = java.util.Arrays.copyOf(seq, len);
+        boolean[] sel = new boolean[len];
+        for (int e : ends) {
+            if (e >= 0) {
+                sel[e] = true;
+            }
+        }
+        float[] scores = forward(trimmed, sel);
+        int[] pos = new int[len];
+        int k = 0;
+        for (int i = 0; i < len; i++) {
+            if (sel[i]) {
+                pos[k++] = i;
+            }
+        }
+        // 按出现顺序填回（含表外字符的候选保持 -INF）
+        int index = 0;
+        for (int w = 0; w < words.size(); w++) {
+            if (ends[w] >= 0) {
+                out[w] = scores[index++];
+            }
+        }
+        return out;
+    }
+
+    /** 把一个字符串编码成 token 下标；含表外字符返回 null。 */
+    private int[] encode(String text) {
+        if (text == null || text.isEmpty()) {
+            return new int[0];
+        }
+        int[] ids = new int[text.length()];
+        for (int i = 0; i < text.length(); i++) {
+            Integer id = charIds.get(text.charAt(i));
+            if (id == null) {
+                return null;
+            }
+            ids[i] = id;
+        }
+        return ids;
+    }
+
+    /** 一次完整前向（双向注意力，和训练时一致）。 */
+    float[] forward(int[] seq, boolean[] sel) {
+        int len = seq.length;
+        float[] h = new float[len * dim];
+        for (int i = 0; i < len; i++) {
+            int id = seq[i];
+            System.arraycopy(embed, id * dim, h, i * dim, dim);
+        }
+
+        float[] z = new float[len * dim];
+        float[] q = new float[len * dim];
+        float[] k = new float[len * dim];
+        float[] v = new float[len * dim];
+        float[] att = new float[len * dim];
+        float[] tmp = new float[len * dim];
+        float[] ffnBuf = new float[len * ffn];
+
+        for (int l = 0; l < layers; l++) {
+            for (int i = 0; i < len; i++) {
+                layerNorm(h, i * dim, ln1g[l], ln1b[l], z, i * dim);
+            }
+            linear(z, len, dim, wq[l], dim, q);
+            linear(z, len, dim, wk[l], dim, k);
+            linear(z, len, dim, wv[l], dim, v);
+            rope(q, len);
+            rope(k, len);
+            attention(q, k, v, len, att);
+            linear(att, len, dim, wo[l], dim, tmp);
+            for (int i = 0; i < len * dim; i++) {
+                h[i] += tmp[i];
+            }
+
+            for (int i = 0; i < len; i++) {
+                layerNorm(h, i * dim, ln2g[l], ln2b[l], z, i * dim);
+            }
+            linear(z, len, dim, wf1[l], ffn, ffnBuf);
+            for (int i = 0; i < len * ffn; i++) {
+                ffnBuf[i] = gelu(ffnBuf[i]);
+            }
+            linear(ffnBuf, len, ffn, wf2[l], dim, tmp);
+            for (int i = 0; i < len * dim; i++) {
+                h[i] += tmp[i];
+            }
+        }
+
+        for (int i = 0; i < len; i++) {
+            layerNorm(h, i * dim, lnfg, lnfb, z, i * dim);
+        }
+        int count = 0;
+        for (boolean b : sel) {
+            if (b) {
+                count++;
+            }
+        }
+        float[] out = new float[count];
+        int o = 0;
+        for (int i = 0; i < len; i++) {
+            if (!sel[i]) {
+                continue;
+            }
+            float sum = 0f;
+            for (int d = 0; d < dim; d++) {
+                sum += z[i * dim + d] * scoreW[d];
+            }
+            out[o++] = sum;
+        }
+        return out;
+    }
+
+    private void rope(float[] x, int len) {
+        int half = headDim / 2;
+        for (int pos = 0; pos < len; pos++) {
+            for (int hd = 0; hd < heads; hd++) {
+                int base = pos * dim + hd * headDim;
+                for (int i = 0; i < half; i++) {
+                    double angle = pos * (double) invFreq[i];
+                    float cos = (float) Math.cos(angle);
+                    float sin = (float) Math.sin(angle);
+                    float a = x[base + i];
+                    float b = x[base + half + i];
+                    x[base + i] = a * cos - b * sin;
+                    x[base + half + i] = a * sin + b * cos;
+                }
+            }
+        }
+    }
+
+    private void attention(float[] q, float[] k, float[] v, int len, float[] out) {
+        float scale = (float) (1.0 / Math.sqrt(headDim));
+        float[] scores = new float[len];
+        for (int pos = 0; pos < len; pos++) {
+            for (int hd = 0; hd < heads; hd++) {
+                int qBase = pos * dim + hd * headDim;
+                for (int t = 0; t < len; t++) {
+                    int kBase = t * dim + hd * headDim;
+                    float sum = 0f;
+                    for (int d = 0; d < headDim; d++) {
+                        sum += q[qBase + d] * k[kBase + d];
+                    }
+                    scores[t] = sum * scale;
+                }
+                softmax(scores, len);
+                int oBase = pos * dim + hd * headDim;
+                for (int d = 0; d < headDim; d++) {
+                    float sum = 0f;
+                    for (int t = 0; t < len; t++) {
+                        sum += scores[t] * v[t * dim + hd * headDim + d];
+                    }
+                    out[oBase + d] = sum;
+                }
+            }
+        }
+    }
+
+    /** out = in(rows×inDim) × W(outDim×inDim)^T。W 行主序，一行是一个输出维。 */
+    private static void linear(float[] in, int rows, int inDim, float[] w, int outDim,
+                               float[] out) {
+        for (int r = 0; r < rows; r++) {
+            int inBase = r * inDim;
+            int outBase = r * outDim;
+            for (int o = 0; o < outDim; o++) {
+                int wBase = o * inDim;
+                float sum = 0f;
+                for (int i = 0; i < inDim; i++) {
+                    sum += in[inBase + i] * w[wBase + i];
+                }
+                out[outBase + o] = sum;
+            }
+        }
+    }
+
+    private static void layerNorm(float[] x, int offset, float[] gain, float[] bias,
+                                  float[] out, int outOffset) {
+        int n = gain.length;
+        float mean = 0f;
+        for (int i = 0; i < n; i++) {
+            mean += x[offset + i];
+        }
+        mean /= n;
+        float var = 0f;
+        for (int i = 0; i < n; i++) {
+            float d = x[offset + i] - mean;
+            var += d * d;
+        }
+        var /= n;
+        float inv = (float) (1.0 / Math.sqrt(var + 1e-5));
+        for (int i = 0; i < n; i++) {
+            out[outOffset + i] = (x[offset + i] - mean) * inv * gain[i] + bias[i];
+        }
+    }
+
+    private static float gelu(float x) {
+        return (float) (0.5 * x * (1.0 + Math.tanh(
+                Math.sqrt(2.0 / Math.PI) * (x + 0.044715 * x * x * x))));
+    }
+
+    private static void softmax(float[] values, int n) {
+        float max = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < n; i++) {
+            if (values[i] > max) {
+                max = values[i];
+            }
+        }
+        float sum = 0f;
+        for (int i = 0; i < n; i++) {
+            values[i] = (float) Math.exp(values[i] - max);
+            sum += values[i];
+        }
+        if (sum > 0f) {
+            for (int i = 0; i < n; i++) {
+                values[i] /= sum;
+            }
+        }
+    }
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(6 << 20);
+        byte[] buf = new byte[1 << 16];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    /** 顺序读权重：fp16，读一个展开一个。 */
+    private static final class Reader {
+        private final ByteBuffer buf;
+
+        Reader(byte[] data, int offset) {
+            this.buf = ByteBuffer.wrap(data, offset, data.length - offset)
+                    .order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        float[] read(int n) throws EOFException {
+            float[] out = new float[n];
+            if (buf.remaining() < n * 2) {
+                throw new EOFException("重排器文件被截断");
+            }
+            for (int i = 0; i < n; i++) {
+                out[i] = halfToFloat(buf.getShort() & 0xFFFF);
+            }
+            return out;
+        }
+
+        /** IEEE 754 半精度 → 单精度。 */
+        static float halfToFloat(int h) {
+            int sign = (h >>> 15) & 0x1;
+            int exp = (h >>> 10) & 0x1F;
+            int mant = h & 0x3FF;
+            if (exp == 0) {
+                if (mant == 0) {
+                    return sign == 0 ? 0f : -0f;
+                }
+                float value = mant / 1024f;
+                value *= (float) Math.pow(2, -14);
+                return sign == 0 ? value : -value;
+            }
+            if (exp == 0x1F) {
+                return mant == 0
+                        ? (sign == 0 ? Float.POSITIVE_INFINITY : Float.NEGATIVE_INFINITY)
+                        : Float.NaN;
+            }
+            float value = 1f + mant / 1024f;
+            value *= (float) Math.pow(2, exp - 15);
+            return sign == 0 ? value : -value;
+        }
+    }
+}
