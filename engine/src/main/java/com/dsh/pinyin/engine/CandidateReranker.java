@@ -40,6 +40,29 @@ public final class CandidateReranker {
     private static final int MAGIC = 0x52524E31; // 'RRN1'
     private static final int VERSION = 3;
 
+    /**
+     * 原生前向能不能用。
+     *
+     * <p>Java 版一次前向在手机上要一秒级（标量、没有 SIMD），所以随包带了一份
+     * C 实现（{@link #nativeScore}，NEON 的 vmlaq_f32）。桌面 JVM 上没有这个
+     * .so，自动退回 Java 版 —— 两条路算出来的分数必须一致，parity 测试守着。
+     */
+    private static final boolean NATIVE;
+    static {
+        boolean ok;
+        try {
+            System.loadLibrary("reranker");
+            ok = true;
+        } catch (Throwable e) {
+            ok = false;
+        }
+        NATIVE = ok;
+    }
+
+    private static native long nativeInit(byte[] model);
+    private static native float[] nativeScore(long handle, int[] seq, int[] selPos);
+    private static native void nativeRelease(long handle);
+
     private final int dim;
     private final int heads;
     private final int headDim;
@@ -66,13 +89,18 @@ public final class CandidateReranker {
     private final float[] lnfg;
     private final float[] lnfb;
     private final float[] invFreq;
+    /** 原生权重的句柄；0 表示走 Java 前向。 */
+    private long nativeHandle;
+    /** 原生前向自检过没有（见 {@link #checkNative}）。 */
+    private boolean nativeChecked;
 
     private CandidateReranker(int dim, int heads, int layers, int ffn, int sepId, int endId,
                               Map<Character, Integer> charIds, float[] embed, float[] scoreW,
                               float[][] wq, float[][] wk, float[][] wv, float[][] wo,
                               float[][] wf1, float[][] wf2, float[][] ln1g,
                               float[][] ln1b, float[][] ln2g, float[][] ln2b,
-                              float[] lnfg, float[] lnfb, float[] invFreq) {
+                              float[] lnfg, float[] lnfb, float[] invFreq,
+                              long nativeHandle) {
         this.dim = dim;
         this.heads = heads;
         this.headDim = dim / heads;
@@ -96,6 +124,7 @@ public final class CandidateReranker {
         this.lnfg = lnfg;
         this.lnfb = lnfb;
         this.invFreq = invFreq;
+        this.nativeHandle = nativeHandle;
     }
 
     /** 读取 v3 权重文件（自带词表 + fp16 权重）。 */
@@ -171,9 +200,15 @@ public final class CandidateReranker {
         for (int i = 0; i < invFreq.length; i++) {
             invFreq[i] = (float) (1.0 / Math.pow(10000.0, (2.0 * i) / (dim / heads)));
         }
-        return new CandidateReranker(dim, heads, layers, ffn, sepId, endId, charIds,
-                embed, scoreW, wq, wk, wv, wo, wf1, wf2, ln1g, ln1b, ln2g, ln2b,
-                lnfg, lnfb, invFreq);
+        // 交给原生一份原始字节：它自己解析权重，之后每次前向就不用再搬 5.8MB
+        long nativeHandle = NATIVE ? nativeInit(data) : 0L;
+        CandidateReranker created = new CandidateReranker(dim, heads, layers, ffn, sepId,
+                endId, charIds, embed, scoreW, wq, wk, wv, wo, wf1, wf2, ln1g, ln1b,
+                ln2g, ln2b, lnfg, lnfb, invFreq, nativeHandle);
+        // 一挂上就先自检：真机上 Java 与原生两条路的分数必须一致，顺便把两条路的
+        // 耗时打出来（用 logcat 能看到）。桌面上没有这个 .so，不会走到这里。
+        created.checkNative();
+        return created;
     }
 
     /**
@@ -185,6 +220,9 @@ public final class CandidateReranker {
      *         {@link Float#NEGATIVE_INFINITY}，调用方让它留在原位
      */
     public float[] score(String context, List<String> words) {
+        if (!nativeChecked) {
+            checkNative();
+        }
         float[] out = new float[words.size()];
         java.util.Arrays.fill(out, Float.NEGATIVE_INFINITY);
         if (words.isEmpty()) {
@@ -227,7 +265,20 @@ public final class CandidateReranker {
                 sel[e] = true;
             }
         }
-        float[] scores = forward(trimmed, sel);
+        int[] selPos = new int[ends.length];
+        int nSel = 0;
+        for (int i = 0; i < ends.length; i++) {
+            if (ends[i] >= 0) {
+                selPos[nSel++] = ends[i];
+            }
+        }
+        selPos = java.util.Arrays.copyOf(selPos, nSel);
+        float[] scores;
+        if (nativeHandle != 0L) {
+            scores = nativeScore(nativeHandle, trimmed, selPos);
+        } else {
+            scores = forward(trimmed, sel);
+        }
         int[] pos = new int[len];
         int k = 0;
         for (int i = 0; i < len; i++) {
@@ -243,6 +294,74 @@ public final class CandidateReranker {
             }
         }
         return out;
+    }
+
+    /**
+     * 原生前向第一次上阵之前，拿同一批候选和 Java 版对一遍。
+     *
+     * <p>C 实现里任何一个 transpose、mask、half→float 的细节写错，都不会抛异常，
+     * 只会把候选顺序排乱 —— 桌面上跑的是 Java 版（没有这个 .so），CI 抓不到。
+     * 所以让它在真机上第一次调用时自己验一次：分数对不上就把 native 关掉，
+     * 退回 Java（慢，但结果对）。
+     */
+    private void checkNative() {
+        nativeChecked = true;
+        if (nativeHandle == 0L) {
+            return;
+        }
+        List<String> words = java.util.Arrays.asList("你好", "今天", "明天", "我们");
+        StringBuilder context = new StringBuilder("今天天气不错");
+        int length = context.length() + 1;
+        for (String word : words) {
+            length += word.length() + 1;
+        }
+        int[] seq = new int[length];
+        int[] selPos = new int[words.size()];
+        int at = 0;
+        int[] ctx = encode(context.toString());
+        if (ctx != null) {
+            for (int token : ctx) {
+                seq[at++] = token;
+            }
+        }
+        seq[at++] = sepId;
+        for (int w = 0; w < words.size(); w++) {
+            int[] word = encode(words.get(w));
+            if (word == null) {
+                nativeChecked = true;
+                return;
+            }
+            for (int token : word) {
+                seq[at++] = token;
+            }
+            selPos[w] = at;
+            seq[at++] = endId;
+        }
+        boolean[] sel = new boolean[length];
+        for (int p : selPos) {
+            sel[p] = true;
+        }
+        int[] trimmed = java.util.Arrays.copyOf(seq, at);
+        long t0 = System.nanoTime();
+        float[] javaScores = forward(trimmed, sel);
+        long t1 = System.nanoTime();
+        float[] nativeScores = nativeScore(nativeHandle, trimmed, selPos);
+        long t2 = System.nanoTime();
+        System.err.println("重排器前向对比：java " + (t1 - t0) / 1_000_000.0
+                + " 毫秒，native " + (t2 - t1) / 1_000_000.0 + " 毫秒");
+        if (nativeScores == null || nativeScores.length != javaScores.length) {
+            nativeHandle = 0L;
+            System.err.println("重排器原生前向自检失败（长度不符），回退 Java");
+            return;
+        }
+        float worst = 0f;
+        for (int i = 0; i < javaScores.length; i++) {
+            worst = Math.max(worst, Math.abs(javaScores[i] - nativeScores[i]));
+        }
+        if (worst > 0.05f) {
+            nativeHandle = 0L;
+            System.err.println("重排器原生前向自检失败（最大误差 " + worst + "），回退 Java");
+        }
     }
 
     /** 把一个字符串编码成 token 下标；含表外字符返回 null。 */
