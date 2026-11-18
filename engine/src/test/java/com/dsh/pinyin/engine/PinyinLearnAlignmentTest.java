@@ -18,6 +18,9 @@ public class PinyinLearnAlignmentTest {
     private static final String OLD_MODEL = "../tools-cache/pinyin-legacy.model";
 
     private static ImeEngine newEngine() throws Exception {
+        // 拼音模型已经随包拿掉（只留字格那条路），这个类测的是它的在线学习，
+        // 没有模型就跳过 —— 不是失败。
+        Assume.assumeTrue("拼音模型已移除，跳过", new File(PY_MODEL).exists());
         try (InputStream dictIn = new FileInputStream(DICT);
              InputStream modelIn = new FileInputStream(OLD_MODEL)) {
             ImeEngine engine = ImeEngine.create(dictIn, modelIn, false);

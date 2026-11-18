@@ -152,25 +152,20 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 随包发的两个模型都要能读出来。
+     * 随包发的模型要能读出来。
      *
-     * <p>它们是分工的，不是二选一：
-     * <ul>
-     *   <li>{@code pinyin.model}（旧的字级模型）：候选排序和联想，因果注意力；</li>
-     *   <li>{@code pinyin-py.model}（带拼音的模型）：解拼音串，双向注意力。</li>
-     * </ul>
-     * 两个都存成 fp16（版本 9 和 13），体积各 8.5 MB；前向仍然是 fp32 算的，
-     * 实测排序和联想结果与 fp32 完全一致（联想前 10 命中 5.8%，解码 8/8）。
+     * <p>现在只剩一个 {@code pinyin.model}（旧的字级模型）：候选排序和联想，因果注意力。
+     * {@code pinyin-py.model} 已经拿掉了 —— 它是"用模型生成候选"的那条路，一次整串
+     * 前向桌面 30~94 毫秒、包体 26MB，而用户要的是算法出候选、模型只排序。
      */
     @Test
-    public void 内置的两个模型都能读出来() throws Exception {
+    public void 内置的模型都能读出来() throws Exception {
         PinyinDict dict;
         try (InputStream in = app().getAssets().open("pinyin.dict")) {
             dict = PinyinDict.load(in);
         }
         Vocabulary vocab = Vocabulary.build(dict);
 
-        // 旧的字级模型（fp16）
         try (InputStream in = app().getAssets().open("pinyin.model")) {
             NeuralRanker ranker = ModelSerializer.load(in, vocab);
             assertEquals(ModelConfig.CHARS, ranker.tokenCount());
@@ -178,19 +173,6 @@ public class PinyinImeAndroidTest {
             float score = ranker.score(ctx, vocab.idOf("实"));
             assertTrue("打分不该是 NaN/无穷", Float.isFinite(score));
         }
-
-        // 带拼音的模型（fp16，只能解拼音 —— 纯上文预测那一支现在由旧模型管）
-        PinyinModel model;
-        try (InputStream in = app().getAssets().open("pinyin-py.model")) {
-            model = PinyinModel.load(in);
-        }
-        assertEquals(ModelConfig.CHARS, model.chars());
-        int[][] syllables = new int[2][];
-        syllables[0] = vocab.charsOf("ni");
-        syllables[1] = vocab.charsOf("hao");
-        float[][] out = model.forward(new int[0], syllables);
-        assertEquals("两个音节各一份分布", 2, out.length);
-        assertTrue("打分不该是 NaN", Float.isFinite(out[0][0]));
     }
 
     // ------------------------------------------------------------ 键盘 ----
