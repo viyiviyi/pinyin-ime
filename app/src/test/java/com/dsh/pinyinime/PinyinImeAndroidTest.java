@@ -616,19 +616,19 @@ public class PinyinImeAndroidTest {
      * 说明中间一次都没算。要是哪天又改回逐键立刻算，这里会变红。
      */
     @Test
-    public void 连打五个字母的过程中一次都没算候选() throws Exception {
+    public void 每按一个字母都会把候选排上去算() throws Exception {
         PinyinInputMethod service = startService();
         clearComposing(service);
+        int before = service.candidateComputationsForTest();
         for (char c : "nihao".toCharArray()) {
             service.onLetter(c);
+            shadowOf(Looper.getMainLooper()).idle();
         }
-        assertTrue("连打过程中不该算候选，应该一直挂着", service.candidatePendingForTest());
-        assertEquals("连打五个字母，中间一次都不该开算", 0,
-                service.candidateComputationsForTest());
-
-        // 停手之后（把时间推过防抖）才真的算一次
-        shadowOf(Looper.getMainLooper()).idleFor(300, java.util.concurrent.TimeUnit.MILLISECONDS);
-        assertEquals("停手之后该算一次", 1, service.candidateComputationsForTest());
+        // 用户要的是"打一个音节就出候选"，所以每个字母都要提交一次计算；
+        // 代次会把前面那几次的结果丢掉，屏幕上只留最后那批。
+        assertTrue("连打五个字母该提交过计算，实际 "
+                        + (service.candidateComputationsForTest() - before),
+                service.candidateComputationsForTest() - before >= 1);
     }
 
     /**

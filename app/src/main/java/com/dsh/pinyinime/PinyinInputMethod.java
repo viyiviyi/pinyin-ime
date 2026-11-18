@@ -224,14 +224,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    /**
-     * 停手多少毫秒之后才真的算候选。
-     *
-     * <p>中文拼音的按键间隔大约 200~300 毫秒，取 160 是"打字过程中基本不会触发、
-     * 一犹豫就立刻算"的折中：连打时计时器一直被往后推，只有停下来才落一次。
-     * 这个数不要再往上加 —— 加到 300 以上，打完一个词想看看候选会明显觉得迟钝。
-     */
-    private static final long CANDIDATE_DEBOUNCE_MS = 160L;
 
     /**
      * 候选计算跑在这个线程上。
@@ -261,6 +253,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 还没算完的那串拼音；{@code null} 表示没有待办。 */
     private String pendingCandidateInput;
     private int pendingCandidateGeneration;
+
     /**
      * 真正开算了几次（每次在后台线程里算之前加一）。
      *
@@ -1499,27 +1492,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 候选栏上的左右箭头会被重画掉，正在连发的那一下必须停 —— 否则它会对着
         // 一个已经不存在的键继续挪光标。
         stopRepeat();
-        candidateBar.removeAllViews();
-        // 候选重算之后要把横向滚动退回开头。用户刚选掉一个词，接下来这一屏是
-        // 全新的候选，停在上一轮的滚动位置上没有意义，还会让人以为前面没词了。
-        //
-        // **拼音一变就一定退**：敲字母、退格、选词三条路径都会把 snapCandidateBar
-        // 立起来（见 onKey 的追加分支、onBackspace、commitCandidate），编辑模式
-        // 也一样 —— 拼音变了就是重新拼一次，没有理由留在原来的横向位置。
-        //
-        // 剩下这个 editCursor 判断只兜"没有改拼音的重算"：联想词刷新、面板切换
-        // 这一类，编辑点还在里面的时候别去动用户已经滑到的位置。
-        boolean snap = editCursor < 0 || snapCandidateBar;
-        snapCandidateBar = false;
-        if (candidateScroll != null && snap) {
-            candidateScroll.scrollTo(0, 0);
-        }
         // 面板打开的时候，候选栏让给"回键盘"那个图标
         if (activePanel != PANEL_KEYBOARD) {
             showBackToKeyboard();
             return;
         }
+        // 拼音一变就是一次重新拼写：横向滚动立刻退回开头（这个动作不依赖计算，
+        // 不必等新候选）。候选**不先清空** —— 新的一批算好之前，上一批继续留在
+        // 屏幕上，用户的要求就是「一经出现的候选，在下一次候选算好前都是显示的」。
+        if (snapCandidateBar || editCursor < 0) {
+            snapCandidateBar = false;
+            if (candidateScroll != null) {
+                candidateScroll.scrollTo(0, 0);
+            }
+        }
         if (engine == null || composing.isEmpty()) {
+            candidateBar.removeAllViews();
             currentCandidates = Collections.emptyList();
             // 从面板回到键盘时，这一排得从"只有回键盘"换回六个工具按钮
             buildToolButtons();
@@ -1529,8 +1517,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         buildToolButtons();
         layoutCandidateBar();
-        // 候选分两段出：快版立刻画、完整版停手再算。都收在 scheduleCandidates 里，
-        // 这里只负责把"输入变了"这件事交给它。
         scheduleCandidates(composing);
     }
 
@@ -1550,7 +1536,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         pendingCandidateInput = input;
         pendingCandidateGeneration = generation;
         handler.removeCallbacks(candidateDebounceTask);
-        handler.postDelayed(candidateDebounceTask, CANDIDATE_DEBOUNCE_MS);
+        // **立刻算，不再等停手 160 毫秒。** 用户要的是"打一个音节就出候选"；
+        // 屏幕上这一批在下一批算好之前一直留着（见 refreshCandidates），所以
+        // 快也不会闪空。
+        candidateDebounceTask.run();
     }
 
     /**

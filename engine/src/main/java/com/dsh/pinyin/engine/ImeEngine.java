@@ -1319,20 +1319,6 @@ public final class ImeEngine {
      * 标点，硬塞进去只会得到没有意义的分数，还把字母当成了别的东西。
      */
     private List<Candidate> rerankTail(List<Candidate> list, int[] seed) {
-        int end = Math.min(list.size(), RERANK_TAIL_LIMIT);
-        List<String> words = new ArrayList<>();
-        List<Integer> slots = new ArrayList<>();
-        for (int i = RERANK_HEAD_KEEP; i < end; i++) {
-            String word = list.get(i).word;
-            if (!isAllHanzi(word)) {
-                continue;
-            }
-            words.add(word);
-            slots.add(i);
-        }
-        if (words.size() < 2) {
-            return list;
-        }
         int from = Math.max(0, seed.length - RERANK_CONTEXT_LEN);
         StringBuilder context = new StringBuilder();
         for (int i = from; i < seed.length; i++) {
@@ -1341,6 +1327,34 @@ public final class ImeEngine {
                 context.append(token);
             }
         }
+        // **模型对全部候选排序**，包括前五个：算完把原来那五个摆回最前面，
+        // 后面接模型的完整排序 —— 于是第 6 位之后会再出现一次前五个。
+        // 用户要的就是这个（"计算全部，第 5 个后面会重复一次前 5 个"）。
+        //
+        // 但"全部"受一次前向的代价限制：这个模型 3 层 208 维，序列长度是候选数的
+        // 三倍左右，注意力按长度平方涨。实测（engine/build/rerank-cost.txt）桌面
+        // 40 个候选 178 毫秒、100 个 474 毫秒，手机再乘 2~3。所以按 token 预算
+        // 截断，超出的候选**不丢**，按原顺序接在后面。
+        int budget = RERANK_TOKEN_BUDGET - context.length() - 1;
+        int used = 0;
+        List<String> words = new ArrayList<>();
+        List<Integer> slots = new ArrayList<>();
+        for (int i = 0; i < list.size(); i++) {
+            String word = list.get(i).word;
+            if (!isAllHanzi(word)) {
+                continue;
+            }
+            int cost = word.length() + 1;
+            if (!words.isEmpty() && used + cost > budget) {
+                break;
+            }
+            used += cost;
+            words.add(word);
+            slots.add(i);
+        }
+        if (words.size() < 2) {
+            return list;
+        }
         final float[] scores = candidateReranker.score(context.toString(), words);
         Integer[] order = new Integer[words.size()];
         for (int i = 0; i < order.length; i++) {
@@ -1348,9 +1362,23 @@ public final class ImeEngine {
         }
         // 稳定排序：分数一样时保持原来的次序，不制造"每次打同一个字顺序都不一样"
         java.util.Arrays.sort(order, (a, b) -> Float.compare(scores[b], scores[a]));
-        List<Candidate> out = new ArrayList<>(list);
-        for (int k = 0; k < order.length; k++) {
-            out.set(slots.get(k), list.get(slots.get(order[k])));
+
+        boolean[] reranked = new boolean[list.size()];
+        for (int slot : slots) {
+            reranked[slot] = true;
+        }
+        List<Candidate> out = new ArrayList<>(list.size() + RERANK_HEAD_KEEP);
+        int head = Math.min(RERANK_HEAD_KEEP, list.size());
+        out.addAll(list.subList(0, head));
+        for (int idx : order) {
+            out.add(list.get(slots.get(idx)));
+        }
+        // 没参与排序的候选（英文、超出预算的）按原顺序接在最后：重排只改顺序，
+        // 不能把任何一条候选弄丢。
+        for (int i = head; i < list.size(); i++) {
+            if (!reranked[i]) {
+                out.add(list.get(i));
+            }
         }
         return out;
     }
@@ -1371,8 +1399,14 @@ public final class ImeEngine {
     /** 前五个候选由算法定，重排器一条都不碰。 */
     private static final int RERANK_HEAD_KEEP = 5;
 
-    /** 重排只看前 40 个：再往后本来就要翻页，排它既慢又没人看。 */
-    private static final int RERANK_TAIL_LIMIT = 40;
+    /**
+     * 一次重排最多吃多少 token（含上文与分隔符）。
+     *
+     * <p>120 大约对应 35 个二字词。按实测的耗时曲线定的：再往上，手机上的一次
+     * 前向会超过 200 毫秒，而用户要的是"打一个音节就出候选"。超出的候选不丢，
+     * 按原顺序接在重排结果后面。
+     */
+    private static final int RERANK_TOKEN_BUDGET = 120;
 
     /** 给重排器的上文最多几个字（训练时用的是 12 个字的真实上文）。 */
     private static final int RERANK_CONTEXT_LEN = 12;
