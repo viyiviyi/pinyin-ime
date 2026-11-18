@@ -59,6 +59,30 @@ public final class CandidateReranker {
         NATIVE = ok;
     }
 
+    /**
+     * 诊断信息往哪写。
+     *
+     * <p>引擎是纯 Java 模块，不能直接调 {@code android.util.Log}；而 Android 10 之后
+     * stdout/stderr 不再进 logcat，所以自检的结论（包括两条路的耗时）必须由宿主
+     * 注入一个出口。输入法启动时把它接到 Log 上，桌面测试不接，什么也不打。
+     */
+    public interface Logger {
+        void log(String message);
+    }
+
+    private static volatile Logger logger;
+
+    public static void setLogger(Logger sink) {
+        logger = sink;
+    }
+
+    private static void note(String message) {
+        Logger sink = logger;
+        if (sink != null) {
+            sink.log(message);
+        }
+    }
+
     private static native long nativeInit(byte[] model);
     private static native float[] nativeScore(long handle, int[] seq, int[] selPos);
     private static native void nativeRelease(long handle);
@@ -347,11 +371,15 @@ public final class CandidateReranker {
         long t1 = System.nanoTime();
         float[] nativeScores = nativeScore(nativeHandle, trimmed, selPos);
         long t2 = System.nanoTime();
-        System.err.println("重排器前向对比：java " + (t1 - t0) / 1_000_000.0
-                + " 毫秒，native " + (t2 - t1) / 1_000_000.0 + " 毫秒");
+        float diff = 0f;
+        for (int i = 0; i < javaScores.length; i++) {
+            diff = Math.max(diff, Math.abs(javaScores[i] - nativeScores[i]));
+        }
+        note("重排器前向对比：java " + (t1 - t0) / 1_000_000.0
+                + " 毫秒，native " + (t2 - t1) / 1_000_000.0 + " 毫秒，最大误差 " + diff);
         if (nativeScores == null || nativeScores.length != javaScores.length) {
             nativeHandle = 0L;
-            System.err.println("重排器原生前向自检失败（长度不符），回退 Java");
+            note("重排器原生前向自检失败（长度不符），回退 Java");
             return;
         }
         float worst = 0f;
@@ -360,7 +388,7 @@ public final class CandidateReranker {
         }
         if (worst > 0.05f) {
             nativeHandle = 0L;
-            System.err.println("重排器原生前向自检失败（最大误差 " + worst + "），回退 Java");
+            note("重排器原生前向自检失败（最大误差 " + worst + "），回退 Java");
         }
     }
 

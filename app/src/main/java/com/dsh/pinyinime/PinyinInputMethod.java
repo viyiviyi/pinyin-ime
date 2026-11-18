@@ -545,6 +545,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     @Override
     public void onCreate() {
         super.onCreate();
+        // 引擎是纯 Java，打不了 logcat；重排器自检（两条路的耗时、数值误差）
+        // 通过这个出口打出来，`adb logcat -s PinyinIME` 就能看到。
+        CandidateReranker.setLogger(message -> Log.i(TAG, message));
         activeService = new WeakReference<>(this);
         SharedPreferences prefs = prefs();
         theme = ImeTheme.of(prefs.getBoolean(KEY_DARK, false));
