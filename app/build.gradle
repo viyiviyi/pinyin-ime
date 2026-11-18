@@ -16,8 +16,8 @@ android {
         // 版本号规则：前两位（主版本、次版本）不动，每打一次包最后那位小版本 +1。
         // 这样每个 APK 都能对上一个确切的版本，出问题时能问清"你装的是 1.0.几"，
         // 而不是所有人都在跑一个同名却各不相同的东西。
-        versionCode 123
-        versionName '1.0.122'
+        versionCode 124
+        versionName '1.0.123'
 
         // 语音识别用的 sherpa-onnx 只保留 ARM 架构：arm64-v8a 覆盖现在的手机，
         // armeabi-v7a 兜住还在用的 32 位老设备。x86/x86_64 是模拟器架构，
@@ -85,6 +85,11 @@ android {
             all {
                 systemProperty 'robolectric.dependency.repo.url', 'https://maven.aliyun.com/repository/public'
                 systemProperty 'robolectric.dependency.repo.id', 'aliyun'
+                // 每个用例都会新建一个输入法实例、各自读一遍 26MB 的模型与词库，
+                // 282 个用例连着跑时默认堆不够 —— 表现是「引擎加载超时」这种
+                // 与代码无关的偶发失败（单独跑那条必过）。给足堆，别让 GC 抖动
+                // 变成一条假的红色断件。
+                maxHeapSize = '2g'
             }
         }
     }

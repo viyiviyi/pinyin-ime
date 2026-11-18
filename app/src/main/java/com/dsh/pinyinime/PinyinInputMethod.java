@@ -1584,31 +1584,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * <p>同一时刻只有最新那串输入的结果有用，所以每次按键只记一个待办、并且
      * 代次加一；后台任务一开始先比对代次，被取代的直接返回（几微秒），不会
      * 积压成一长串没用的前向。
+     *
+     * <p>候选**只出一次**：停手之后算完完整候选才画。以前是"先画一版不含模型的、
+     * 模型算完再整批替换"，用户会看到候选栏先跳出来再变一遍顺序；候选是给人选
+     * 的，顺序变一次就要重新看一遍，反而更慢。现在宁可等停手那一下。
      */
     private void scheduleCandidates(String input) {
         final int generation = ++candidateGeneration;
         pendingCandidateInput = input;
         pendingCandidateGeneration = generation;
-
-        // ---- 第一段：不含模型的候选，立刻画 ----
-        //
-        // 词库查表 + 组合拼接，实测 0.3~5 毫秒（完整版 10~65 毫秒）。这部分
-        // 只回答"有哪些候选"，不回答"哪个排第一"，所以不等模型也能看。
-        // 打字过程中每按一个字母都刷这一版：键盘跟手，候选栏也不会空着。
-        List<ImeEngine.Candidate> quick;
-        synchronized (candidateLock) {
-            quick = engine.candidatesFast(input, CANDIDATES_REQUESTED);
-        }
-        if (generation == candidateGeneration && activePanel == PANEL_KEYBOARD) {
-            currentCandidates = quick;
-            renderCandidateList(quick);
-        }
-
-        // ---- 第二段：完整候选，等手停下来再算 ----
-        //
-        // 完整版要走拼音模型解码、旧模型打分、顺序精排，一次几十毫秒，连着算
-        // 十次就是纯浪费 —— 中间那些结果在打下一个字母时立刻过期。所以按"停顿"
-        // 触发：每次按键只把计时器往后推，停手才真的算一次，算完整批替换。
         handler.removeCallbacks(candidateDebounceTask);
         handler.postDelayed(candidateDebounceTask, CANDIDATE_DEBOUNCE_MS);
     }
@@ -1622,11 +1606,6 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private final Runnable candidateDebounceTask = () -> {
         String input = pendingCandidateInput;
         if (input == null) {
-            return;
-        }
-        // 模型关掉时不再算完整版：第一段画的词库候选就是最终结果。
-        // 省掉一次几十毫秒的解码，也不会出现"模型把好候选挤下去"。
-        if (!modelEnabled) {
             return;
         }
         final int generation = pendingCandidateGeneration;
@@ -1695,11 +1674,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         candidateGeneration++;
         List<ImeEngine.Candidate> list;
         synchronized (candidateLock) {
-            // 模型关掉时这里也必须走 fast 版：否则"取到候选"这条路径照样会把
-            // 模型结果画出来，开关就成了摆设。
-            list = modelEnabled
-                    ? engine.candidates(input, CANDIDATES_REQUESTED)
-                    : engine.candidatesFast(input, CANDIDATES_REQUESTED);
+            // 模型开关已经在引擎里同步过（setModelEnabled），这里不需要再分岔：
+            // 分岔会让"关掉模型"变成"走另一条入口"，两条路的候选规则迟早会
+            // 对不上。引擎内部会把 skipModel 置上。
+            list = engine.candidates(input, CANDIDATES_REQUESTED);
         }
         currentCandidates = list;
         if (activePanel == PANEL_KEYBOARD) {

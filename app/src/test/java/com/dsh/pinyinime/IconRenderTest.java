@@ -297,12 +297,12 @@ public class IconRenderTest {
     }
 
     private static void waitForEngine(PinyinInputMethod service) throws Exception {
-        // 30 秒，不是 10 秒。模型换成 13.6M 之后，Robolectric 里从 assets 读进来
-        // 要几秒；全量跑测试时机器还被其它用例占着 CPU，10 秒会偶发不够
-        // （实测同一个用例单独跑必过、全量跑偶发「引擎加载超时」）。
-        // 这里等的是"加载完成"这个事件，放宽上限不会掩盖真正的加载失败：
-        // 加载失败会走 loadErrorForTest() 那条分支立刻返回。
-        for (int i = 0; i < 1200; i++) {
+        // 60 秒，不是 10 秒。模型换成 13.6M 之后，Robolectric 里从 assets 读进来
+        // 要几秒；全量跑测试时机器还被其它用例占着 CPU，10 秒会偶发不够，
+        // 30 秒在 282 个用例连着跑时也会偶发不够（实测同一个用例单独跑必过、
+        // 全量跑偶发「引擎加载超时」）。这里等的是"加载完成"这个事件，放宽上限
+        // 不会掩盖真正的加载失败：加载失败会走 loadErrorForTest() 那条分支立刻返回。
+        for (int i = 0; i < 2400; i++) {
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
             if (service.isEngineReadyForTest() || service.loadErrorForTest() != null) {
                 return;

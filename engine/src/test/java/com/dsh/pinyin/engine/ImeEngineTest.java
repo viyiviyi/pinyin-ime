@@ -1126,17 +1126,20 @@ public class ImeEngineTest {
      * 被准入规则挡掉的模型首选，放在第 6 位。
      *
      * <p>用户的要求：「把 AI 输出的最可能的那个、但不在可能出现的候选里面的那个字
-     * 放到大概第 6 个候选」。`mingtian` 有精确的「明天」，解码器给的「命天」本来
-     * 会被"有精确词就不给解码短串"挡掉，现在留一个兜底位置。
+     * 放到大概第 6 个候选」。`mingtianwo` 词库没有整条命中（「明天我」是解码出来的），
+     * 解码器给的「命天我」本来会被"有精确词就不给解码短串"挡掉，现在留一个兜底位。
+     *
+     * <p>换成两个音节时不再跑解码（见 `DECODE_MIN_SYLLABLES` 与 exactCovered）：
+     * 那点时间要留给"算法给候选、模型只排序"，兜底也就只剩三个音节以上才有。
      */
     @Test
     public void 被过滤掉的模型首选放在第六位() throws IOException {
         ImeEngine engine = newEngine();
-        java.util.List<ImeEngine.Candidate> list = engine.candidates("mingtian", 12);
-        assertEquals("第一位仍然是词库里的精确词", "明天", list.get(0).word);
+        java.util.List<ImeEngine.Candidate> list = engine.candidates("mingtianwo", 12);
+        assertEquals("第一位是解码器给的整句", "明天我", list.get(0).word);
         assertTrue("候选得够长才谈得上第六位", list.size() > 5);
-        assertTrue("第六位该是解码器给的那个（命天）", list.get(5).decoded);
-        assertFalse("兜底位不该是精确词本身", list.get(5).word.equals("明天"));
+        assertTrue("第六位该是解码器给的那个（命天我）", list.get(5).decoded);
+        assertFalse("兜底位不该是第一句本身", list.get(5).word.equals("明天我"));
     }
 
     private static java.util.Set<String> wordsOf(List<ImeEngine.Candidate> list) {

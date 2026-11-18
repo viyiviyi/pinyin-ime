@@ -880,16 +880,24 @@ public final class ImeEngine {
         // 这是长句的来源 —— `wysdshzge` 这种情况词级路径给不出一整句，只能给一串
         // 半截候选，用户得逐字选；字格直接把「我要说的是这个」摆出来。
         //
-        // 只在输入够长时启用：一两个字母上字格和词级解释的是同一批单字，而字格
-        // 在首字母串上的信噪比明显更差（见 trie 字段的说明）。
-        // skipModel 时两路解码都不跑：旧的字格解码是 beam 搜索、新的拼音模型是
-        // 整串前向，两者都是这里最贵的部分。它们只影响"长句排得准不准"，
-        // 不影响"有没有候选"—— 那件事词库和组合已经回答了。
+        // **单音节全拼不跑。** 一次解码前向是这条路上唯一贵的部分（桌面 30~94
+        // 毫秒，还要按切法数乘），而打一个音节时词库已经把这个音节底下所有字
+        // 都摆出来了，解码只在重复它们。半个字的差别：切不出来的串（简拼、
+        // 末尾半截、带错）照旧要跑 —— 那些正是词库给不出一整句的情况。
         if (!skipModel) {
-            if (pinyinDecoder != null) {
-                addPinyinDecoded(pool, normalized, input, seed);
-            } else {
-                addDecoded(pool, normalized, seed);
+            boolean fullPinyin = !paths.isEmpty();
+            int syllables = fullPinyin ? paths.get(0).size() : 0;
+            // 两个音节且词库已经整条盖住时也不跑：这时解码能给的只有"被准入
+            // 规则挡掉的那个模型首选"（mingtian → 命天），而用户要的是别让
+            // 常见词等一次前向。词库没盖住的两个音节照跑（yidou 这种）。
+            boolean covered = exactCovered(pool, normalized);
+            if (!fullPinyin || syllables >= DECODE_MIN_SYLLABLES
+                    || (syllables == 2 && !covered)) {
+                if (pinyinDecoder != null) {
+                    addPinyinDecoded(pool, normalized, input, seed);
+                } else {
+                    addDecoded(pool, normalized, seed);
+                }
             }
         }
         tick(4);
@@ -1729,6 +1737,18 @@ public final class ImeEngine {
      * 而字格在这么点信息上的信噪比明显更差。
      */
     private static final int DECODE_MIN_LEN = 2;
+    /**
+     * 能切成完整音节时，至少这么多音节才跑解码。
+     *
+     * <p>一个音节（`ni`、`hao`、`a`）时词库已经把这个音节底下所有字都摆出来了，
+     * 解码只是在重复它，却要一次整串前向。两个音节也一样：日常词（nihao、
+     * mingtian、fugua）词库都有，解码要多花 30~150 毫秒（按切法数乘）却只多给
+     * 几条被准入规则挡掉的短串。三个音节往上，词级路径才越来越凑不出一整句。
+     *
+     * <p>切不出完整音节的串（简拼、末尾半截、带错）不受这条限制：那正是词库
+     * 给不出一整句、只能靠解码猜的情况。
+     */
+    private static final int DECODE_MIN_SYLLABLES = 3;
     /**
      * 一次最多收几条字格整句。
      *
@@ -2599,6 +2619,17 @@ public final class ImeEngine {
      * <p>准入沿用同一条口径：只收"整串都被吃完"的解；词库里已经有这个词时
      * 让词库那条路说了算；分数用模型自己算的，不再拿字频重算。
      */
+    /** 池里有没有"整条精确命中词库"的候选（用来判断解码还有没有必要跑）。 */
+    private static boolean exactCovered(Map<String, Match> pool, String input) {
+        for (Match match : pool.values()) {
+            if (!match.composed && !match.decoded && !match.fuzzy
+                    && match.consumed == input.length()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void addPinyinDecoded(Map<String, Match> pool, String input, String rawInput,
                                   int[] seed) {
         if (input.length() < DECODE_MIN_LEN) {
