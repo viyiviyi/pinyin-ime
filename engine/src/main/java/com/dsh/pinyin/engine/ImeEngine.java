@@ -946,11 +946,16 @@ public final class ImeEngine {
         // 池里有没有"整条精确命中词库"的候选。解码器给的短串只在**没有**的时候
         // 才允许出现（见下面那段准入说明）。
         boolean anyExactForInput = false;
+        boolean exactLearned = false;
+        int strongestExactFreq = 0;
         for (Match match : ordered) {
             if (!match.composed && !match.decoded && !match.fuzzy
                     && match.consumed == normalized.length()) {
                 anyExactForInput = true;
-                break;
+                strongestExactFreq = Math.max(strongestExactFreq, match.freq);
+                if (learning.decayedUse(match.word, now) > 0) {
+                    exactLearned = true;
+                }
             }
         }
         int decodedShortUsed = 0;
@@ -1157,6 +1162,29 @@ public final class ImeEngine {
         } else {
             scored = putLongDecodedBehind(scored);
         }
+        // 两个音节、词库里没有整串精确词时，把第一个音节的单字提前。
+        //
+        // 用户的现场：打「jinwu」想要「金乌」，词库里没有这个词，得先选「金」；
+        // 可「金」排在「进屋」「进」这些词和字后面，要翻。而单打「jin」时它就在
+        // 第二。差别不是词频对不对 —— 「进」本来就比「金」常用 —— 而是"逐字选"
+        // 这个动作在最前面被整串词挡了一道。
+        //
+        // 所以这里只动两音节、且没有整串精确词的输入：把第一音节的两个字提到最前，
+        // 后面的词与纠错词一个不丢，只是让位。有整串精确词时（nihao → 你好）
+        // 一律不动 —— 那种输入用户要的是词，不是字。
+        // 已经排在前三、又是用户学过（选过）的词，一律不让位 —— 用户教过一次的
+        // 结果必须站得住，不能因为出厂词频低又被首音节的字挤下去。
+        boolean learnedNearTop = false;
+        for (int i = 0; i < Math.min(3, scored.size()); i++) {
+            if (learning.decayedUse(scored.get(i).word, now) > 0) {
+                learnedNearTop = true;
+                break;
+            }
+        }
+        if (paths.size() == 1 && paths.get(0).size() == 2 && !exactLearned && !learnedNearTop
+                && (!anyExactForInput || strongestExactFreq < WEAK_EXACT_FREQ)) {
+            scored = putFirstSyllableAhead(scored, normalized);
+        }
         // 兜底位置：模型最可能但被准入规则挡掉的那个解码候选，放到第 6 位。
         //
         // 只放一个，而且只在它确实不在候选里时放。位置固定在第 6 位（下标 5）：
@@ -1200,6 +1228,13 @@ public final class ImeEngine {
             }
             scored = kept;
         }
+        // 单个字母不进候选栏。
+        //
+        // 用户的原话是"把单个字母从候选里面移除去"。英文词表里有 a / i 这类
+        // 单字母词，它们作为"候选"没有任何选择价值 —— 用户要打的就是一个字母时
+        // 会直接按字母键上屏，不会翻候选栏找一个 "a"。留着只会占掉候选位、
+        // 还要在排序里跟汉字抢位置。多字母的英文词（dsh / python）保留。
+        scored = dropSingleLetters(scored);
         // 第 6 位之后交给候选重排器。前五个（词库、词频、用户学习、现有模型分
         // 一起定出来的）一条都不动 —— 它只负责"后面那些谁更靠前"。
         if (candidateReranker != null && scored.size() > RERANK_HEAD_KEEP) {
@@ -1383,6 +1418,55 @@ public final class ImeEngine {
         return out;
     }
 
+    /**
+     * 把第一个音节的单字提到最前（最多两个）。
+     *
+     * <p>只对"两音节、词库没有整串精确词"的输入生效，见调用处的说明。
+     */
+    private List<Candidate> putFirstSyllableAhead(List<Candidate> list, String input) {
+        int first = PinyinSyllables.firstSegmentLength(input);
+        if (first <= 0 || first >= input.length()) {
+            return list;
+        }
+        List<Candidate> ahead = new ArrayList<>(2);
+        List<Candidate> rest = new ArrayList<>(list.size());
+        for (Candidate candidate : list) {
+            boolean firstChar = !candidate.composed && !candidate.decoded
+                    && candidate.consumed == first && candidate.word.length() == 1;
+            if (firstChar && ahead.size() < 2) {
+                ahead.add(candidate);
+            } else {
+                rest.add(candidate);
+            }
+        }
+        if (ahead.isEmpty()) {
+            return list;
+        }
+        List<Candidate> out = new ArrayList<>(list.size());
+        out.addAll(ahead);
+        out.addAll(rest);
+        return out;
+    }
+
+    /** 去掉"长度为 1 的 ASCII 字母"候选（a / i / o 这类），其余原样保留。 */
+    private static List<Candidate> dropSingleLetters(List<Candidate> list) {
+        List<Candidate> out = null;
+        for (int i = 0; i < list.size(); i++) {
+            String word = list.get(i).word;
+            boolean singleLetter = word.length() == 1
+                    && ((word.charAt(0) >= 'a' && word.charAt(0) <= 'z')
+                    || (word.charAt(0) >= 'A' && word.charAt(0) <= 'Z'));
+            if (singleLetter) {
+                if (out == null) {
+                    out = new ArrayList<>(list.subList(0, i));
+                }
+            } else if (out != null) {
+                out.add(list.get(i));
+            }
+        }
+        return out == null ? list : out;
+    }
+
     private static boolean isAllHanzi(String word) {
         if (word == null || word.isEmpty()) {
             return false;
@@ -1395,6 +1479,19 @@ public final class ImeEngine {
         }
         return true;
     }
+
+    /**
+     * 整串精确词的词频低于这个数，就当"它只是个凑巧同音的冷词"。
+     *
+     * <p>用户的现场：打 `jinwu` 想要「金乌」，词库里 jin'wu 只有「进屋」（词频 966），
+     * 于是「金」被这个冷词挡在后面。低于三千的词就当没盖住这一串，让首音节的字
+     * 先出来、冷词跟在后面 —— 它不丢，只是让位。高频词（`nihao` 的「你好」）不受
+     * 影响，用户要的仍然是词。
+     *
+     * <p>**用户教过的词不在此列**：`konge` 打出「空格」并选过之后，它就该排第一，
+     * 不能因为出厂词频低又被「空」挤下去。
+     */
+    private static final int WEAK_EXACT_FREQ = 3000;
 
     /** 前五个候选由算法定，重排器一条都不碰。 */
     private static final int RERANK_HEAD_KEEP = 5;
