@@ -288,7 +288,8 @@ public final class SentenceDecoder {
 
     private final PinyinDict dict;
     private final Vocabulary vocab;
-    private final NeuralRanker ranker;
+    /** 打分器：神经模型或文字链，由 ImeEngine 按设置切换。 */
+    private Predictor predictor;
     /**
      * 用户自己造的词条。它们和内置词条一样参与成词加成 —— 这一条不做，
      * 用户刚一个字一个字打完的短语，回头打首字母时在字格里拿不到任何加成，
@@ -330,11 +331,17 @@ public final class SentenceDecoder {
      */
     private final EnglishDictionary english;
 
-    public SentenceDecoder(PinyinDict dict, Vocabulary vocab, NeuralRanker ranker,
+    /** 切换打分器（神经模型 / 文字链）。解码器本身不持有偏好。 */
+    public void setPredictor(Predictor predictor) {
+        this.predictor = predictor;
+        invalidate();
+    }
+
+    public SentenceDecoder(PinyinDict dict, Vocabulary vocab, Predictor predictor,
                            PinyinTrie trie, EnglishDictionary english) {
         this.dict = dict;
         this.vocab = vocab;
-        this.ranker = ranker;
+        this.predictor = predictor;
         this.trie = trie;
         this.english = english;
     }
@@ -416,7 +423,7 @@ public final class SentenceDecoder {
          * 接一个字"只多算一个节点的 K/V，不必把整段上文重算一遍 —— 窗口这才
          * 放得下最多三句，而不是固定 6 个 token。
          */
-        final NeuralRanker.Context context;
+        final Predictor.Ctx context;
         final boolean allFull;
         /**
          * 当前"正踩着的那个词"的起点（字符下标），没有就是 -1。
@@ -428,7 +435,7 @@ public final class SentenceDecoder {
         final float activeBonus;
 
         Path(Path parent, String segment, float score, float modelSum,
-             NeuralRanker.Context context, boolean allFull, int activeStart, float activeBonus) {
+             Predictor.Ctx context, boolean allFull, int activeStart, float activeBonus) {
             this.parent = parent;
             this.segment = segment;
             this.score = score;
@@ -452,22 +459,22 @@ public final class SentenceDecoder {
         }
 
         /** 带上"这次输入之前说过的话"作为起手上下文。 */
-        static Path seeded(NeuralRanker ranker, int[] seed) {
+        static Path seeded(Predictor predictor, int[] seed) {
             Path path = empty();
             if (seed != null) {
                 for (int token : seed) {
-                    path = path.append(ranker, "", token, 0f, 0f, true, -1, 0f);
+                    path = path.append(predictor, "", token, 0f, 0f, true, -1, 0f);
                 }
             }
             return path;
         }
 
-        Path append(NeuralRanker ranker, String ch, int tokenId, float add, float modelPart,
+        Path append(Predictor predictor, String ch, int tokenId, float add, float modelPart,
                     boolean full, int wordStart, float wordBonus) {
             int start = wordStart >= 0 ? wordStart : activeStart;
             float bonus = wordStart >= 0 ? wordBonus : activeBonus;
             return new Path(this, ch, score + add, modelSum + modelPart,
-                    ranker.extend(context, tokenId), allFull && full, start, bonus);
+                    predictor.extend(context, tokenId), allFull && full, start, bonus);
         }
 
         /**
@@ -475,11 +482,11 @@ public final class SentenceDecoder {
          *
          * 一个词是多个 token，得逐个推进窗口；这是"词作为搜索单元"落地的地方。
          */
-        Path append(NeuralRanker ranker, String text, int[] tokens, float add, float modelPart,
+        Path append(Predictor predictor, String text, int[] tokens, float add, float modelPart,
                     boolean full) {
-            NeuralRanker.Context next = context;
+            Predictor.Ctx next = context;
             for (int token : tokens) {
-                next = ranker.extend(next, token);
+                next = predictor.extend(next, token);
             }
             return new Path(this, text, score + add, modelSum + modelPart, next, allFull && full,
                     activeStart, activeBonus);
@@ -516,7 +523,7 @@ public final class SentenceDecoder {
             beams.add(new ArrayList<>());
             charPool.add(new LinkedHashMap<>());
         }
-        beams.get(0).add(Path.seeded(ranker, seed));
+        beams.get(0).add(Path.seeded(predictor, seed));
 
         // 上文状态自带复用：相同的一串 token 永远拿到同一个 Context 节点，
         // 所以"算过就别再算"由 NeuralRanker 的链保证，这里不必再挂一层以整段
@@ -556,11 +563,11 @@ public final class SentenceDecoder {
             // 路径各来一遍 —— 长输入里它反而占得更多。
             //
             // 缓存按位置分开：candidateTokens 换了位置就变，跨位置复用是错的。
-            Map<NeuralRanker.Context, float[]> scoreCache = new HashMap<>();
+            Map<Predictor.Ctx, float[]> scoreCache = new HashMap<>();
             int deepest = pos + 1;
             for (int b = 0; b < from.size(); b++) {
                 Path path = from.get(b);
-                NeuralRanker.Context ctx = path.context;
+                Predictor.Ctx ctx = path.context;
                 if (debugTiming) {
                     debugPathVisits++;
                 }
@@ -572,7 +579,7 @@ public final class SentenceDecoder {
                 } else {
                     // 这份数组会留在缓存里被后面的路径共享，所以它必须是自己的一份，
                     // 不能是"每次算完就覆写"的复用缓冲。
-                    logProb = new float[ranker.tokenCount()];
+                    logProb = new float[predictor.tokenCount()];
                     long scoreStarted = debugTiming ? System.nanoTime() : 0L;
                     scoreCandidates(ctx, candidateTokens, logProb);
                     if (debugTiming) {
@@ -585,7 +592,7 @@ public final class SentenceDecoder {
                 for (Unit unit : units) {
                     float modelPart = pathWeight * unit.meanLogProb(logProb);
                     float add = modelPart + unit.baseScore;
-                    Path next = base.append(ranker, unit.text, unit.tokens, add, modelPart, unit.full);
+                    Path next = base.append(predictor, unit.text, unit.tokens, add, modelPart, unit.full);
                     beams.get(pos + unit.chars).add(next);
                     if (!unit.word) {
                         recordChar(charPool.get(pos + unit.chars), unit, next.score);
@@ -756,10 +763,10 @@ public final class SentenceDecoder {
     }
 
     /** 在候选集合上做一次 log-softmax，结果写进 out（只写 tokens 里那些位置）。 */
-    private void scoreCandidates(NeuralRanker.Context ctx, int[] tokens, float[] out) {
+    private void scoreCandidates(Predictor.Ctx ctx, int[] tokens, float[] out) {
         float max = Float.NEGATIVE_INFINITY;
         for (int token : tokens) {
-            float value = ranker.score(ctx, token);
+            float value = predictor.score(ctx, token);
             out[token] = value;
             if (value > max) {
                 max = value;

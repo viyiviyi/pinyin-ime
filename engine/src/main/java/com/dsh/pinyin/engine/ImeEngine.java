@@ -254,6 +254,15 @@ public final class ImeEngine {
     private PinyinModel pinyinDecoderForSave;
     /** 候选重排器：只排第 6 位之后，没挂就是 null。 */
     private CandidateReranker candidateReranker;
+    /** 文字链（每个字后面最常接什么字），没挂就是 null。 */
+    private BigramModel bigram;
+    /**
+     * 排序用哪套打分：false = 神经模型（{@link NeuralRanker}），true = 文字链。
+     *
+     * <p>用户要的是"在模型方案上加一个文字链方案，做个开关任选一个"。它只切换
+     * **候选排序**的打分来源；候选怎么产生（词库、组合、字格解码）两边一样。
+     */
+    private boolean bigramRanking;
     /**
      * 运行时注入的领域词条，每项是 {拼音, 词, 词频}。
      *
@@ -385,6 +394,35 @@ public final class ImeEngine {
         return candidateReranker;
     }
 
+    /** 挂上文字链。{@code null} 表示没这份数据。 */
+    public void attachBigram(BigramModel model) {
+        this.bigram = model;
+    }
+
+    public BigramModel bigram() {
+        return bigram;
+    }
+
+    /**
+     * 排序方案：{@code true} 用文字链，{@code false} 用神经模型。
+     *
+     * <p>它同时切换两处：候选排序的打分（{@link #bigramScoreWord}）与字格解码
+     * 里逐字打分用的打分器。两边必须一起换 —— 只换排序的话，长句候选本身
+     * 还是神经模型解出来的，文字链等于没上桌。
+     */
+    public void setBigramRanking(boolean enabled) {
+        this.bigramRanking = enabled;
+        if (decoder != null) {
+            decoder.setPredictor(enabled && bigram != null
+                    ? new BigramPredictor(bigram)
+                    : new NeuralPredictor(ranker));
+        }
+    }
+
+    public boolean isBigramRanking() {
+        return bigramRanking && bigram != null;
+    }
+
     public ImeEngine(PinyinDict dict, Vocabulary vocab, NeuralRanker ranker,
                      AppSlots appSlots, LearningStore learning,
                      EnglishDictionary english, boolean fuzzy) {
@@ -395,7 +433,7 @@ public final class ImeEngine {
         this.learning = learning;
         this.english = english;
         this.segmenter = new PinyinSegmenter(fuzzy);
-        this.decoder = new SentenceDecoder(dict, vocab, ranker, trie, english);
+        this.decoder = new SentenceDecoder(dict, vocab, new NeuralPredictor(ranker), trie, english);
         this.decoder.setUserDictionary(userDict);
         // 把候选池摊平成两个并排的数组：词、它的 log 词频。联想每上屏一次
         // 就要把池子整个扫一遍，逐次查哈希表是不行的。
@@ -969,8 +1007,12 @@ public final class ImeEngine {
         float[] logits = new float[count];
         float maxLogit = Float.NEGATIVE_INFINITY;
         if (!skipModel) {
+            int prevToken = seed.length == 0 ? -1 : seed[seed.length - 1];
+            boolean useBigram = isBigramRanking();
             for (int i = 0; i < count; i++) {
-                logits[i] = scoreWord(ctx, ordered.get(i).word);
+                logits[i] = useBigram
+                        ? bigramScoreWord(prevToken, ordered.get(i).word)
+                        : scoreWord(ctx, ordered.get(i).word);
                 if (logits[i] > maxLogit) {
                     maxLogit = logits[i];
                 }
@@ -2137,6 +2179,27 @@ public final class ImeEngine {
      * 之后像不像话"，不需要逐字精确。真正逐字精确的地方是字格解码，那条路本来
      * 就在按位置推进上下文。
      */
+    /**
+     * 用文字链给一个候选词打分：词内逐字 log P(下一个字 | 上一个字)，第一个字
+     * 从上文的最后一个字接过来。
+     *
+     * <p>返回的是"每字平均对数概率"，和 {@link #scoreWord} 同一口径 —— 调用方
+     * 会把它在候选集合内做 softmax，平均之后长度不同的候选才可比。
+     */
+    private float bigramScoreWord(int prevToken, String word) {
+        int[] tokens = vocab.charsOf(word);
+        if (tokens.length == 0) {
+            return BigramModel.LOG_FLOOR;
+        }
+        float sum = 0f;
+        int prev = prevToken;
+        for (int token : tokens) {
+            sum += bigram.score(prev, token);
+            prev = token;
+        }
+        return sum / tokens.length;
+    }
+
     private float scoreWord(NeuralRanker.Context ctx, String word) {
         int[] tokens = vocab.charsOf(word);
         if (tokens.length == 0) {

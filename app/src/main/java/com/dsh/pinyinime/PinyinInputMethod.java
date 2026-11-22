@@ -43,6 +43,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.dsh.pinyin.engine.AppSlots;
+import com.dsh.pinyin.engine.BigramModel;
 import com.dsh.pinyin.engine.CandidateReranker;
 import com.dsh.pinyin.engine.ImeEngine;
 import com.dsh.pinyin.engine.ModelSerializer;
@@ -159,6 +160,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 在模型效果不如预期时能退回纯词库，而不是被一个不好用的模型绑住。
      */
     private static final String KEY_MODEL_ENABLED = "modelEnabled";
+    /** 排序方案：true = 文字链，false = 神经模型。 */
+    private static final String KEY_BIGRAM_RANKING = "bigramRanking";
     /**
      * 横屏方案一：半屏（默认）还是全屏。
      *
@@ -537,6 +540,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private boolean suggestEnabled = true;
     /** 模型是否参与候选排序。关掉就退回纯词库。 */
     private boolean modelEnabled = true;
+    /** 用文字链排序（设置里那个开关）。 */
+    private boolean bigramRanking;
     /** 此刻摆在候选栏上的联想词。 */
     private List<ImeEngine.Suggestion> currentSuggestions = Collections.emptyList();
 
@@ -556,6 +561,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                         KeyboardMetrics.scaleForStep(KeyboardMetrics.DEFAULT_STEP)));
         suggestEnabled = prefs.getBoolean(KEY_SUGGEST, true);
         modelEnabled = prefs.getBoolean(KEY_MODEL_ENABLED, true);
+        bigramRanking = prefs.getBoolean(KEY_BIGRAM_RANKING, false);
         landscapeFullscreen = prefs.getBoolean(KEY_LANDSCAPE_FULLSCREEN, false);
         landscapeSplit = prefs.getBoolean(KEY_LANDSCAPE_SPLIT, false);
         landscapeFloat = prefs.getBoolean(KEY_LANDSCAPE_FLOAT, false);
@@ -969,6 +975,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     Log.w(TAG, "领域词表加载失败，忽略", e);
                 }
                 loadModelDelta(created);
+                // 文字链：和神经模型二选一，由设置页那个开关决定。
+                try {
+                    loadBigram(created);
+                } catch (Exception e) {
+                    Log.w(TAG, "文字链加载失败，忽略", e);
+                }
+                created.setBigramRanking(bigramRanking);
                 // 候选重排器：只排第 6 位之后，前五个由算法定。读不出来就退回
                 // "完全不重排"，打字照常。
                 try {
@@ -1022,6 +1035,23 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             Log.i(TAG, "在线学习的增量已覆盖 " + applied + " 行");
         } catch (IOException e) {
             Log.w(TAG, "增量模型读不出来，用出厂权重", e);
+        }
+    }
+
+    /**
+     * 加载文字链（{@code bigram.model}，约 505KB）。
+     *
+     * <p>和神经模型是二选一的排序方案，开关在设置页。读不出来就当没有 ——
+     * 那边会退回神经模型。
+     */
+    private void loadBigram(ImeEngine target) {
+        try (InputStream in = getAssets().open("bigram.model")) {
+            target.attachBigram(BigramModel.load(in));
+            Log.i(TAG, "文字链已挂载");
+        } catch (java.io.FileNotFoundException e) {
+            Log.i(TAG, "没有随包的文字链");
+        } catch (IOException e) {
+            Log.w(TAG, "文字链读不出来", e);
         }
     }
 

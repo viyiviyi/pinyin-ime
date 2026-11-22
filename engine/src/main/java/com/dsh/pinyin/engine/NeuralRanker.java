@@ -54,7 +54,7 @@ public final class NeuralRanker {
      * <p>{@link #hidden} 是**这个位置作为预测点**的整层输出，只在真的要用它打分
      * 时才算（见 {@link NeuralRanker#score}）。链中间那些节点通常永远不需要它。
      */
-    public static final class Context {
+    public static final class Context implements Predictor.Ctx {
 
         /** 上一个 token 的上下文；链的开头是 null。 */
         final Context parent;
