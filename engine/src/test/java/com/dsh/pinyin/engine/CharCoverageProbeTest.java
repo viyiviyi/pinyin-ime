@@ -52,6 +52,13 @@ public class CharCoverageProbeTest {
              FileInputStream modelIn = new FileInputStream(MODEL)) {
             engine = ImeEngine.create(dictIn, modelIn, false);
         }
+        // 真机上候选重排器是挂着的，这里也挂上 —— 否则测的排序不是用户看到的。
+        File rerankerFile = new File("../app/src/main/assets/reranker.model");
+        if (rerankerFile.exists()) {
+            try (FileInputStream in = new FileInputStream(rerankerFile)) {
+                engine.attachCandidateReranker(CandidateReranker.load(in));
+            }
+        }
 
         List<String> sentences = sampleSentences();
         Assume.assumeTrue("语料里该抽到句子", sentences.size() > 10);
@@ -71,8 +78,8 @@ public class CharCoverageProbeTest {
                 if (pinyin == null || pinyin.isEmpty()) {
                     continue;
                 }
-                String context = sentence.substring(Math.max(0, i - CONTEXT_CHARS), i);
-                engine.setPrecedingText(context);
+                // 用户的要求：**不带上下文**，每个字单独打。
+                engine.setPrecedingText("");
                 List<ImeEngine.Candidate> list = engine.candidates(pinyin, LIMIT);
                 int rank = -1;
                 for (int k = 0; k < list.size(); k++) {
@@ -94,7 +101,7 @@ public class CharCoverageProbeTest {
                 } else {
                     missing++;
                     if (failures.size() < 60) {
-                        failures.add(ch + "(" + pinyin + ") 上文[" + context + "] 前20："
+                        failures.add(ch + "(" + pinyin + ") 前20："
                                 + words(list));
                     }
                 }
@@ -141,8 +148,8 @@ public class CharCoverageProbeTest {
         StringBuilder report = new StringBuilder();
         report.append("候选字前 20 覆盖率（语料随机抽样）\n");
         report.append("================================\n\n");
-        report.append(String.format(Locale.US, "句子 %d 句，字 %d 个，每个字带前 %d 字上文单独打\n\n",
-                sentences.size(), total, CONTEXT_CHARS));
+        report.append(String.format(Locale.US, "句子 %d 句，字 %d 个，每个字**不带上下文**单独打\n\n",
+                sentences.size(), total));
         report.append(String.format(Locale.US, "  第 1 名    %6d  %5.1f%%\n", top1, pct(top1, total)));
         report.append(String.format(Locale.US, "  前 5 名    %6d  %5.1f%%\n", top5, pct(top5, total)));
         report.append(String.format(Locale.US, "  前 20 名   %6d  %5.1f%%\n", top20, pct(top20, total)));

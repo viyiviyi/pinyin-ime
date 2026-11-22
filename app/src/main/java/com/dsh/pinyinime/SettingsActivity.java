@@ -41,6 +41,7 @@ public class SettingsActivity extends Activity {
     /** 和输入法里那个开关同名，关掉就退回纯词库排序。 */
     private static final String KEY_MODEL_ENABLED = "modelEnabled";
     private static final String KEY_BIGRAM_RANKING = "bigramRanking";
+    private static final String KEY_RERANK = "candidateRerank";
 
     private boolean dark;
 
@@ -144,6 +145,23 @@ public class SettingsActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         bigramParams.topMargin = dp(16);
         root.addView(bigram, bigramParams);
+        Switch rerank = new Switch(this);
+        rerank.setText("模型接管候选顺序（重排器）");
+        rerank.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        rerank.setTextColor(bodyColor());
+        rerank.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_RERANK, false));
+        rerank.setOnCheckedChangeListener((buttonView, checked) ->
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putBoolean(KEY_RERANK, checked).apply());
+        LinearLayout.LayoutParams rerankParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rerankParams.topMargin = dp(16);
+        root.addView(rerank, rerankParams);
+        root.addView(hint("关（默认）：候选顺序全部由词库、词频、用户学习和字频规则决定。"
+                + "开：3M 的重排器按上下文给全部候选排序。实测它会把常用字挤到后面"
+                + "（前 20 覆盖率 98.9% → 69.1%），除非你在特定场景觉得更好，别开。"));
+
         root.addView(hint("从语料里统计的「相邻两个字」链条，505KB、查表即得。"
                 + "它只看前一个字，长句上明显不如模型准（实测「苹果」能救回来，"
                 + "「会议」这类要靠更长的上下文）。开不开随你，改完切一次输入法生效。"));

@@ -162,6 +162,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final String KEY_MODEL_ENABLED = "modelEnabled";
     /** 排序方案：true = 文字链，false = 神经模型。 */
     private static final String KEY_BIGRAM_RANKING = "bigramRanking";
+    /** 候选重排器（模型给全序）。默认关，见 setRerank 的说明。 */
+    private static final String KEY_RERANK = "candidateRerank";
     /**
      * 横屏方案一：半屏（默认）还是全屏。
      *
@@ -542,6 +544,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private boolean modelEnabled = true;
     /** 用文字链排序（设置里那个开关）。 */
     private boolean bigramRanking;
+    /** 候选重排器开关。 */
+    private boolean rerankEnabled;
     /** 此刻摆在候选栏上的联想词。 */
     private List<ImeEngine.Suggestion> currentSuggestions = Collections.emptyList();
 
@@ -562,6 +566,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         suggestEnabled = prefs.getBoolean(KEY_SUGGEST, true);
         modelEnabled = prefs.getBoolean(KEY_MODEL_ENABLED, true);
         bigramRanking = prefs.getBoolean(KEY_BIGRAM_RANKING, false);
+        rerankEnabled = prefs.getBoolean(KEY_RERANK, false);
         landscapeFullscreen = prefs.getBoolean(KEY_LANDSCAPE_FULLSCREEN, false);
         landscapeSplit = prefs.getBoolean(KEY_LANDSCAPE_SPLIT, false);
         landscapeFloat = prefs.getBoolean(KEY_LANDSCAPE_FLOAT, false);
@@ -982,12 +987,19 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                     Log.w(TAG, "文字链加载失败，忽略", e);
                 }
                 created.setBigramRanking(bigramRanking);
-                // 候选重排器：只排第 6 位之后，前五个由算法定。读不出来就退回
-                // "完全不重排"，打字照常。
-                try {
-                    loadCandidateReranker(created);
-                } catch (Exception e) {
-                    Log.w(TAG, "候选重排器加载失败，不重排", e);
+                // 候选重排器：**默认不挂**。
+                //
+                // 实测（engine/build/char-coverage-report.txt，1992 个字、无上下文）：
+                // 不挂时前 20 覆盖率 98.9%、第 1 37.4%；挂上并让它给全序之后掉到
+                // 前 20 69.1%、第 1 29.1% —— 它训练时只看候选词之间的相对次序，
+                // 对"单字/常用字"基本没有判断力，反而把常用字挤到后面。
+                // 所以留成开关，默认关；开了之后它给的是全序（不再重复前五）。
+                if (rerankEnabled) {
+                    try {
+                        loadCandidateReranker(created);
+                    } catch (Exception e) {
+                        Log.w(TAG, "候选重排器加载失败，不重排", e);
+                    }
                 }
             }
 

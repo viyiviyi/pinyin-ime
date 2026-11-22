@@ -1404,9 +1404,11 @@ public final class ImeEngine {
                 context.append(token);
             }
         }
-        // **模型对全部候选排序**，包括前五个：算完把原来那五个摆回最前面，
-        // 后面接模型的完整排序 —— 于是第 6 位之后会再出现一次前五个。
-        // 用户要的就是这个（"计算全部，第 5 个后面会重复一次前 5 个"）。
+        // **模型直接给全序**，包括前五个 —— 不再"前 5 固定、第 6 位后重复一遍"。
+        //
+        // 用户后来的口径是：「这个不是在模型快了后就取消了，而是模型直接算顺序了
+        // 吗」。模型（原生前向）现在一次 20 个候选只要几十毫秒，确实没必要再保留
+        // "算法定前五"的妥协：候选顺序整条由模型给。
         //
         // 但"全部"受一次前向的代价限制：这个模型 3 层 208 维，序列长度是候选数的
         // 三倍左右，注意力按长度平方涨。实测（engine/build/rerank-cost.txt）桌面
@@ -1444,15 +1446,13 @@ public final class ImeEngine {
         for (int slot : slots) {
             reranked[slot] = true;
         }
-        List<Candidate> out = new ArrayList<>(list.size() + RERANK_HEAD_KEEP);
-        int head = Math.min(RERANK_HEAD_KEEP, list.size());
-        out.addAll(list.subList(0, head));
+        List<Candidate> out = new ArrayList<>(list.size());
         for (int idx : order) {
             out.add(list.get(slots.get(idx)));
         }
         // 没参与排序的候选（英文、超出预算的）按原顺序接在最后：重排只改顺序，
         // 不能把任何一条候选弄丢。
-        for (int i = head; i < list.size(); i++) {
+        for (int i = 0; i < list.size(); i++) {
             if (!reranked[i]) {
                 out.add(list.get(i));
             }
