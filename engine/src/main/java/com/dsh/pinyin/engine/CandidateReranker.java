@@ -18,7 +18,7 @@ import java.util.Map;
  *
  * <p>训练目标就是"选哪个"：输入
  * <pre>
- *   [上文汉字…][SEP][候选1的字][END][候选2的字][END]…
+ *   [上文汉字…][SEP][用户敲的拼音字母][SEP][候选1的字][END][候选2的字][END]…
  * </pre>
  * 每个 {@code END} 位置出一个标量，同一批候选做 softmax，正确候选的那一项是目标。
  * 所以模型没有"预测下一个字"这条路可走，学的就是候选之间的相对次序。
@@ -31,14 +31,17 @@ import java.util.Map;
  * 硬对上去还会让 id 错位。所以权重文件里原样带了一份自己的 token 表，这里按它
  * 编码，不碰 {@link Vocabulary}。
  *
- * <p>**已知边界**：输入里没有拼音，所以"打错了一个字母"这种信息它看不到，只能
- * 靠上文和词频。实测它在完整输入上不如词库先验（首位 96.5% → 92.0%），所以
- * 引擎只让它排第 6 位之后，前五个由算法定。
+ * <p>v3 的输入里没有拼音，所以"打错了一个字母"这种信息它看不到，只能靠上文和
+ * 词频，实测不如词库先验。v4 把用户敲的字母喂进去（{@link #score(String, String,
+ * List)}），"这个候选和敲的字母对不对得上"才成为它必须判断的事；训练目标也改成
+ * "正确候选排第一、与它同音的排在其他候选之前"。
  */
 public final class CandidateReranker {
 
     private static final int MAGIC = 0x52524E31; // 'RRN1'
-    private static final int VERSION = 3;
+    /** v3 = 只有 [上文][候选]；v4 = 中间多一段 [拼音]。布局相同，词表在文件里。 */
+    private static final int VERSION_MIN = 3;
+    private static final int VERSION_MAX = 4;
 
     /**
      * 原生前向能不能用。
@@ -162,7 +165,7 @@ public final class CandidateReranker {
             throw new IOException("不是 RRN1 文件");
         }
         int version = buf.getShort() & 0xFFFF;
-        if (version != VERSION) {
+        if (version < VERSION_MIN || version > VERSION_MAX) {
             throw new IOException("不认识的重排器版本 " + version);
         }
         int nTokens = buf.getInt();
@@ -244,6 +247,38 @@ public final class CandidateReranker {
      *         {@link Float#NEGATIVE_INFINITY}，调用方让它留在原位
      */
     public float[] score(String context, List<String> words) {
+        return score(context, null, words);
+    }
+
+    /**
+     * 给一批候选打分（带拼音）。
+     *
+     * @param context 上文（汉字），越靠后的越新
+     * @param pinyin  用户实际敲的那串字母（可以带错）
+     * @param words   候选词
+     * @return 与 words 一一对应的分数；含词表外字符的候选给
+     *         {@link Float#NEGATIVE_INFINITY}，调用方让它留在原位
+     */
+    public float[] score(String context, String pinyin, List<String> words) {
+        return score(context, pinyin, words, null);
+    }
+
+    /** 引擎分 → 档位 token 的公式，和训练脚本的 bucket_of 必须一致。 */
+    private static final float BUCKET_MIN = 1.0f;
+    private static final float BUCKET_WIDTH = 2.0f;
+    private static final int BUCKET_COUNT = 10;
+
+    /**
+     * 给一批候选打分（带拼音和引擎分档位）。
+     *
+     * <p>顺序会被打乱，但"引擎给它的原始分"必须让模型看见：候选词常见不常见，
+     * 词频表最清楚，模型不该从零去学。档位是那个分数的粗粒度表示（10 档），
+     * 一个 token 就能带上。
+     *
+     * @param engineScores 与 words 对齐的引擎原始分；null 表示不带这个信息
+     */
+    public float[] score(String context, String pinyin, List<String> words,
+                         float[] engineScores) {
         if (!nativeChecked) {
             checkNative();
         }
@@ -256,11 +291,16 @@ public final class CandidateReranker {
         if (ctx == null) {
             ctx = new int[0];
         }
-        // 序列：[上文][SEP][候选1][END][候选2][END]…
-        int length = ctx.length + 1;
+        int[] py = encodePinyin(pinyin);
+        // 序列：[上文][SEP][拼音][SEP][候选1][END][候选2][END]…
+        int length = ctx.length + 2 + py.length;
         int[] seq = new int[length + words.size() * 6];
         int at = 0;
         for (int token : ctx) {
+            seq[at++] = token;
+        }
+        seq[at++] = sepId;
+        for (int token : py) {
             seq[at++] = token;
         }
         seq[at++] = sepId;
@@ -268,13 +308,16 @@ public final class CandidateReranker {
         for (int w = 0; w < words.size(); w++) {
             int[] word = encode(words.get(w));
             if (word == null || word.length == 0) {
-                at += 0;
                 ends[w] = -1;
                 continue;
             }
-            if (at + word.length + 1 > seq.length) {
+            if (at + word.length + 2 > seq.length) {
                 seq = java.util.Arrays.copyOf(seq, seq.length * 2);
             }
+            // 每个候选前面挂一个引擎分档位 token。
+            int bucket = engineScores == null ? 0 : bucketOf(engineScores[w]);
+            Integer bucketId = charIds.get(Character.forDigit(bucket, 10));
+            seq[at++] = bucketId == null ? sepId : bucketId;
             for (int token : word) {
                 seq[at++] = token;
             }
@@ -334,19 +377,25 @@ public final class CandidateReranker {
             return;
         }
         List<String> words = java.util.Arrays.asList("你好", "今天", "明天", "我们");
-        StringBuilder context = new StringBuilder("今天天气不错");
-        int length = context.length() + 1;
+        String context = "今天天气不错";
+        int[] ctx = encode(context);
+        if (ctx == null) {
+            ctx = new int[0];
+        }
+        int[] py = encodePinyin("jintiantianqibucuo");
+        int length = ctx.length + 2 + py.length;
         for (String word : words) {
-            length += word.length() + 1;
+            length += word.length() + 2;   // 引擎分档位 + END
         }
         int[] seq = new int[length];
         int[] selPos = new int[words.size()];
         int at = 0;
-        int[] ctx = encode(context.toString());
-        if (ctx != null) {
-            for (int token : ctx) {
-                seq[at++] = token;
-            }
+        for (int token : ctx) {
+            seq[at++] = token;
+        }
+        seq[at++] = sepId;
+        for (int token : py) {
+            seq[at++] = token;
         }
         seq[at++] = sepId;
         for (int w = 0; w < words.size(); w++) {
@@ -355,13 +404,15 @@ public final class CandidateReranker {
                 nativeChecked = true;
                 return;
             }
+            Integer bucketId = charIds.get('0');
+            seq[at++] = bucketId == null ? sepId : bucketId;
             for (int token : word) {
                 seq[at++] = token;
             }
             selPos[w] = at;
             seq[at++] = endId;
         }
-        boolean[] sel = new boolean[length];
+        boolean[] sel = new boolean[at];
         for (int p : selPos) {
             sel[p] = true;
         }
@@ -390,6 +441,38 @@ public final class CandidateReranker {
             nativeHandle = 0L;
             note("重排器原生前向自检失败（最大误差 " + worst + "），回退 Java");
         }
+    }
+
+    private static int bucketOf(float score) {
+        int index = (int) ((score - BUCKET_MIN) / BUCKET_WIDTH);
+        if (index < 0) {
+            index = 0;
+        }
+        if (index >= BUCKET_COUNT) {
+            index = BUCKET_COUNT - 1;
+        }
+        return index;
+    }
+
+    /**
+     * 拼音串编码：表外字符（撇号、数字）直接跳过，不是"整段作废"。
+     *
+     * <p>训练时 {@code build_tokens} 只有 26 个字母和汉字，导出数据里的撇号在
+     * Python 侧被 {@code if c in ids} 过滤掉了 —— 两边必须同一个口径。
+     */
+    private int[] encodePinyin(String pinyin) {
+        if (pinyin == null || pinyin.isEmpty()) {
+            return new int[0];
+        }
+        int[] ids = new int[pinyin.length()];
+        int n = 0;
+        for (int i = 0; i < pinyin.length(); i++) {
+            Integer id = charIds.get(pinyin.charAt(i));
+            if (id != null) {
+                ids[n++] = id;
+            }
+        }
+        return java.util.Arrays.copyOf(ids, n);
     }
 
     /** 把一个字符串编码成 token 下标；含表外字符返回 null。 */

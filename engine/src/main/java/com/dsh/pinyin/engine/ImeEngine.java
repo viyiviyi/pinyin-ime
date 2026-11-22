@@ -888,6 +888,18 @@ public final class ImeEngine {
         }
         tick(1);
 
+        // 超长输入：按最大音节数从长到短查词。
+        //
+        // 用户的口径：「输入很长的内容不是要输入法把所有输入都计算成词，而是最大
+        // 音节数量查词，从多到少查到有词，而不是输入很多查不到就只剩单子」。
+        //
+        // 原来的路是"把整串输入切成几种音节序列，再拿每一种去查词库"——整串必须
+        // 被解释完才轮到候选，一旦最后几个音节没有词，前面那些明明命中的词也
+        // 跟着被当成"没对上整串"。这里单独补一条：从开头按音节往下走，先试能
+        // 取到的最长词（最多六个音节），取不到再退一个音节，第一个查到词的
+        // 长度就是答案。它和词级路径共用同一个候选池，不会重复。
+        List<String> longestPrefixWords = addLongestPrefixWords(pool, normalized);
+
         // 混拼 + 容错 + 半截命中。
         // 音节树会在**每个音节边界**把挂着的词收下来，所以打 nihao 的时候
         // 除了完整的「你好」，也会给出只吃了前两个字母的「你」。
@@ -946,7 +958,12 @@ public final class ImeEngine {
             // 规则挡掉的那个模型首选"（mingtian → 命天），而用户要的是别让
             // 常见词等一次前向。词库没盖住的两个音节照跑（yidou 这种）。
             boolean covered = exactCovered(pool, normalized);
-            if (!fullPinyin || syllables >= DECODE_MIN_SYLLABLES
+            if (fullPinyin && syllables >= LONG_CHAIN_SYLLABLES) {
+                // 长句只走逐字拼接，而且只出一条候选：整串 beam 会给几十条
+                // "看着都像话"的长句，摆满候选栏反而更挑不出来，选错一次还要
+                // 整段删掉。拼接遇到没把握的字就断在前一个字（见 decodeChain）。
+                addChainDecoded(pool, normalized, input, seed);
+            } else if (!fullPinyin || syllables >= DECODE_MIN_SYLLABLES
                     || (syllables == 2 && !covered)) {
                 if (pinyinDecoder != null) {
                     addPinyinDecoded(pool, normalized, input, seed);
@@ -1227,6 +1244,39 @@ public final class ImeEngine {
                 && (!anyExactForInput || strongestExactFreq < WEAK_EXACT_FREQ)) {
             scored = putFirstSyllableAhead(scored, normalized);
         }
+        // 最长音节数命中的词排到前面。
+        //
+        // 用户的口径：「最大音节数量查词，从多到少查到有词」。打 zhegela 时，
+        // 最长能对上的词是「这个」（吃了 zhe'ge 两段）。可排序规则里有一条
+        // "半截候选按吃掉的长度离开头那一段越近越靠前" —— 那条是为逐字挑字
+        // 准备的，多字词套上它就被一堆只吃 zhe 的简拼词压到四十名开外。
+        // 词覆盖的段数越多说明越该先看到，所以这里把这类词直接提到最前
+        // （已经整句解出来的长输入不动，见下面 longSentenceCovered）。
+        boolean longSentenceCovered = false;
+        for (Candidate candidate : scored) {
+            // 整条打完的候选（整句解码、词库/自造词整条命中）本来就该站第一，
+            // 这时把"打到一半"的词提到前面是抢位置：打 mingtianwo 要的是
+            // 「明天我」，不是第一段「明天」。
+            if (candidate.complete
+                    || (candidate.decoded && candidate.consumed == normalized.length())) {
+                longSentenceCovered = true;
+            }
+        }
+        if (!longestPrefixWords.isEmpty() && !longSentenceCovered) {
+            List<Candidate> promoted = new ArrayList<>();
+            List<Candidate> rest = new ArrayList<>(scored.size());
+            for (Candidate candidate : scored) {
+                if (!candidate.complete && longestPrefixWords.contains(candidate.word)) {
+                    promoted.add(candidate);
+                } else {
+                    rest.add(candidate);
+                }
+            }
+            if (!promoted.isEmpty()) {
+                promoted.addAll(rest);
+                scored = promoted;
+            }
+        }
         // 兜底位置：模型最可能但被准入规则挡掉的那个解码候选，放到第 6 位。
         //
         // 只放一个，而且只在它确实不在候选里时放。位置固定在第 6 位（下标 5）：
@@ -1286,8 +1336,39 @@ public final class ImeEngine {
         // 用户的口径是「只在前 5 或 8 个字的上文下重排」，这里取 5 个字。
         if (candidateReranker != null && scored.size() > 2
                 && seed.length >= RERANK_MIN_CONTEXT) {
-            scored = rerankTail(scored, seed);
+            scored = rerankTail(scored, seed, normalized);
         }
+        // 候选按段位整形：前 5 是模型/算法给的最佳候选，5~15 只放单字，
+        // 15~25 可以出词，25 之后又只剩单字。
+        //
+        // 用户的口径是「前5是模型需要处理出来的最佳候选，后面的按常用字词频率
+        // 来，5到15必须是单字，15到25可以有词，25以后只能是单字」。这么分的
+        // 理由是想打字的人：前五个是"一次就选"的位置，需要词；接下来要逐字挑
+        // 的时候，候选栏里混着词反而把字挡住；再往后翻的人又是在找词。
+        // 长句候选只留一条。
+        //
+        // 用户的口径：「长句候选只需要一个」。整串解出来的句子常常有好几条
+        // 只差一个字（明天我要去公司 / 明天我要去工时），摆两三条一模一样长的
+        // 句子，用户反而不知道该点哪个；选错一次还要删一整段。第一条就是模型
+        // 最看好的那条，后面的同长整句一律不留。
+        if (!scored.isEmpty()) {
+            boolean keptSentence = false;
+            List<Candidate> filtered = new ArrayList<>(scored.size());
+            for (Candidate candidate : scored) {
+                boolean fullSentence = (candidate.decoded || candidate.composed)
+                        && candidate.consumed == normalized.length()
+                        && candidate.word.length() > 4;
+                if (fullSentence) {
+                    if (keptSentence) {
+                        continue;
+                    }
+                    keptSentence = true;
+                }
+                filtered.add(candidate);
+            }
+            scored = filtered;
+        }
+        scored = applySegmentRules(scored);
         if (scored.size() > limit) {
             scored = new ArrayList<>(scored.subList(0, limit));
         }
@@ -1401,7 +1482,7 @@ public final class ImeEngine {
      * <p>含非汉字（英文词、中英混排）的候选跳过：重排器的词表里只有汉字和
      * 标点，硬塞进去只会得到没有意义的分数，还把字母当成了别的东西。
      */
-    private List<Candidate> rerankTail(List<Candidate> list, int[] seed) {
+    private List<Candidate> rerankTail(List<Candidate> list, int[] seed, String pinyin) {
         int from = Math.max(0, seed.length - RERANK_CONTEXT_LEN);
         StringBuilder context = new StringBuilder();
         for (int i = from; i < seed.length; i++) {
@@ -1440,7 +1521,15 @@ public final class ImeEngine {
         if (words.size() < 2) {
             return list;
         }
-        final float[] scores = candidateReranker.score(context.toString(), words);
+        // 拼音 + 引擎原分一起喂进去：
+        //   · 拼音让它判断"这个候选和敲的字母对不对得上"；
+        //   · 原分是"这个词有多常见"，词频表最清楚，不该让模型从零学。
+        float[] engineScores = new float[words.size()];
+        for (int i = 0; i < words.size(); i++) {
+            engineScores[i] = list.get(slots.get(i)).score;
+        }
+        final float[] scores = candidateReranker.score(
+                context.toString(), pinyin, words, engineScores);
         Integer[] order = new Integer[words.size()];
         for (int i = 0; i < order.length; i++) {
             order[i] = i;
@@ -1493,6 +1582,60 @@ public final class ImeEngine {
         List<Candidate> out = new ArrayList<>(list.size());
         out.addAll(ahead);
         out.addAll(rest);
+        return out;
+    }
+
+    /** 前段位：这几条是"一次就选"的位置，允许是词。 */
+    private static final int MODEL_HEAD = 5;
+    /** 单字段位的结束下标（不含）：5~15 只放单字。 */
+    private static final int CHAR_SEGMENT_END = 15;
+    /** 可出词段位的结束下标（不含）：15~25 可以出词。 */
+    private static final int WORD_SEGMENT_END = 25;
+
+    /**
+     * 候选按段位整形：前 5 条不动，5~15 只留单字，15~25 可以出词，25 之后
+     * 又只剩单字。
+     *
+     * <p>段位内保持原来的先后次序 —— 排序本身（词频、用户使用、模型）已经定好
+     * 了谁更靠前，这里只负责"这个位置能不能放词"。被单字段位挤出来的词顺延到
+     * 15~25；那里也放不下的词就丢掉，因为用户明确要求 25 之后不许出词。
+     */
+    private static List<Candidate> applySegmentRules(List<Candidate> list) {
+        if (list.size() <= MODEL_HEAD) {
+            return list;
+        }
+        int n = list.size();
+        boolean[] used = new boolean[n];
+        List<Candidate> out = new ArrayList<>(n);
+        for (int i = 0; i < MODEL_HEAD && i < n; i++) {
+            out.add(list.get(i));
+            used[i] = true;
+        }
+        // 5~15：只收单字。
+        for (int i = MODEL_HEAD; i < n && out.size() < CHAR_SEGMENT_END; i++) {
+            Candidate candidate = list.get(i);
+            if (candidate.word.length() == 1) {
+                out.add(candidate);
+                used[i] = true;
+            }
+        }
+        // 15~25：词和字都行，按原来的次序。单字区没填满时不许把词塞进去 ——
+        // 宁可这一版候选少几条，也不能让词占到 5~15 的位置（用户口径是硬性的）。
+        for (int i = MODEL_HEAD; i < n && out.size() < WORD_SEGMENT_END; i++) {
+            if (!used[i]) {
+                if (list.get(i).word.length() > 1 && out.size() < CHAR_SEGMENT_END) {
+                    continue;
+                }
+                out.add(list.get(i));
+                used[i] = true;
+            }
+        }
+        // 25 之后：只收单字。
+        for (int i = MODEL_HEAD; i < n; i++) {
+            if (!used[i] && list.get(i).word.length() == 1) {
+                out.add(list.get(i));
+            }
+        }
         return out;
     }
 
@@ -1920,6 +2063,11 @@ public final class ImeEngine {
         //   · 一律"吃得少的排前面" —— 反过来把 `luoxygwqf` 的「落」挤出去，
         //     `l` 开头的单字有一千多个，全排在吃掉 3 个字母的「落」前面。
         // 按"离第一段有多远"排，两头都顾上：两种情况下的正确答案都是距离 0。
+        // 只对**单字**按"吃掉的长度"排。多字词不吃这一条：打 zhegela 时
+        // 「这个」靠 zhe'ge 两段精确命中进来（consumed=5），按旧规则它离第一段
+        // （zhe，3 个字母）差 2，直接被一堆只吃 3 个字母的简拼词压到 40 名开外，
+        // 用户就永远看不到它 —— 而"打到哪一段为止"是逐字挑字的判断依据，
+        // 选词看的是词本身常不常用。实测「这个」从榜外回到第 4 位。
         if (!a.complete && !b.complete && a.consumed != b.consumed) {
             int da = Math.abs(a.consumed - firstSegment);
             int db = Math.abs(b.consumed - firstSegment);
@@ -2022,6 +2170,14 @@ public final class ImeEngine {
      * 给不出一整句、只能靠解码猜的情况。
      */
     private static final int DECODE_MIN_SYLLABLES = 3;
+    /**
+     * 音节数到这里的输入算"长句"，解码改成逐字拼接、只出一条候选。
+     *
+     * <p>六个音节往上，整串 beam 给出的几十条完整解里，用户真正想要的那条常常
+     * 不在第一屏，而每一条都是一整句 —— 选错一次就要删一大段。逐字拼接在第一个
+     * 没把握的位置就停，宁可只给半句。见 {@link PinyinDecoder#decodeChain}。
+     */
+    private static final int LONG_CHAIN_SYLLABLES = 6;
     /**
      * 一次最多收几条字格整句。
      *
@@ -2492,6 +2648,96 @@ public final class ImeEngine {
 
     // ------------------------------------------------------------ 组合 ----
 
+    /** 按"最长音节数"查词时，最多看几个音节（词库最长的词六个字）。 */
+    private static final int LONGEST_LOOKUP_SYLLABLES = 6;
+    /** 最长匹配一次最多收几条词，免得一个常见前缀把池子填满。 */
+    private static final int LONGEST_LOOKUP_LIMIT = 8;
+    /** 枚举音节前缀时的总条数上限，防"xi+an"这种歧义把组合数炸开。 */
+    private static final int LONGEST_LOOKUP_PREFIXES = 200;
+
+    /**
+     * 从输入开头按音节往下走，用**能取到的最长词**填候选。
+     *
+     * <p>只认完整音节：超长输入基本都是全拼，简拼有音节树那条路。走到一个长度
+     * 查到词就收工 —— 更短的前缀多半已经被词级路径收过，这里再补一遍只会重复。
+     */
+    private List<String> addLongestPrefixWords(Map<String, Match> pool, String input) {
+        List<String> added = new ArrayList<>();
+        if (input.length() < 4) {
+            return added;
+        }
+        List<List<String>> prefixes = new ArrayList<>();
+        collectSyllablePrefixes(input, 0, new ArrayList<>(), prefixes);
+        if (prefixes.isEmpty()) {
+            return added;
+        }
+        // 覆盖的字母多的先试：音节数一样时，"ming'tian"（7 个字母）比
+        // "ming'ti"（6 个）走得远，先试它才轮到「明天」而不是「命题」。
+        prefixes.sort((a, b) -> {
+            int la = 0;
+            for (String syllable : a) {
+                la += syllable.length();
+            }
+            int lb = 0;
+            for (String syllable : b) {
+                lb += syllable.length();
+            }
+            if (la != lb) {
+                return Integer.compare(lb, la);
+            }
+            return Integer.compare(b.size(), a.size());
+        });
+        for (List<String> syllables : prefixes) {
+            if (syllables.size() < 2) {
+                continue;
+            }
+            List<PinyinDict.Entry> exact = dict.exact(String.join("'", syllables));
+            if (exact.isEmpty()) {
+                continue;
+            }
+            int consumed = 0;
+            for (String syllable : syllables) {
+                consumed += syllable.length();
+            }
+            for (int i = 0; i < exact.size() && i < LONGEST_LOOKUP_LIMIT; i++) {
+                addToPool(pool, exact.get(i), 1.0f, consumed >= input.length(), consumed);
+                added.add(exact.get(i).word);
+            }
+            return added;
+        }
+        return added;
+    }
+
+    /**
+     * 从 {@code pos} 起枚举"每一段都是完整音节"的前缀，按音节列表交出来。
+     *
+     * <p>只往下走最多 {@link #LONGEST_LOOKUP_SYLLABLES} 个音节，总条数也有上限：
+     * {@code xian} 既能切 xian 也能切 xi+an，长输入里这种歧义是乘起来的。
+     */
+    private static void collectSyllablePrefixes(String s, int pos, List<String> syllables,
+                                                List<List<String>> out) {
+        if (out.size() >= LONGEST_LOOKUP_PREFIXES) {
+            return;
+        }
+        if (!syllables.isEmpty()) {
+            out.add(new ArrayList<>(syllables));
+        }
+        if (syllables.size() >= LONGEST_LOOKUP_SYLLABLES || pos >= s.length()) {
+            return;
+        }
+        int maxLen = Math.min(6, s.length() - pos);
+        for (int len = 1; len <= maxLen; len++) {
+            String segment = s.substring(pos, pos + len);
+            if (!PinyinSyllables.isValid(segment)) {
+                continue;
+            }
+            syllables.add(segment);
+            collectSyllablePrefixes(s, pos + len, syllables, out);
+            syllables.remove(syllables.size() - 1);
+        }
+    }
+
+
     /**
      * 把一条切法里的音节**串成若干个词**，拼满整串输入。
      *
@@ -2901,6 +3147,61 @@ public final class ImeEngine {
             }
         }
         return false;
+    }
+
+    /**
+     * 长句：逐字拼接出一条候选，遇到没把握的字就断在前一个字。
+     *
+     * <p>这是用户明确要的口径 —— 长句不要给一堆"可能对"的完整句，而是给一条
+     * 有把握的前缀。候选只收一条，剩下那半句用户可以接着打。
+     *
+     * <p>{@code consumed} 必须是断点处的字符数，不能用整串长度：选中它上屏之后，
+     * 后面没解出来的字母要留在输入框里继续拼。
+     */
+    private void addChainDecoded(Map<String, Match> pool, String input, String rawInput,
+                                 int[] seed) {
+        String text;
+        int consumed;
+        float score;
+        float average;
+        boolean complete;
+        if (pinyinDecoder != null) {
+            // 带拼音输入的模型：一次前向拿到每位分布，逐位往下拼。
+            PinyinDecoder.Result item = pinyinDecoder.decodeChain(input, seed);
+            if (item == null || item.text.isEmpty()) {
+                return;
+            }
+            text = item.text;
+            consumed = item.consumed > 0
+                    ? Math.min(item.consumed, input.length()) : input.length();
+            score = item.score;
+            average = item.average;
+            complete = consumed == input.length();
+        } else {
+            // 主语言模型这条路（生产环境走的就是它）：逐位打分，逐位往下拼。
+            SentenceDecoder.Candidate item =
+                    decoder.decodeChain(input, seed, SentenceDecoder.CHAIN_MAX_MODEL_GAP);
+            if (item == null || item.text.isEmpty()) {
+                return;
+            }
+            text = item.text;
+            consumed = Math.min(item.consumed, input.length());
+            score = item.score;
+            average = item.modelAverage;
+            complete = item.complete;
+        }
+        Match existing = pool.get(text);
+        if (existing != null && !existing.composed) {
+            // 词库里真有这个词，词库那条路说了算。
+            return;
+        }
+        // 拼接出来的整句是"拼的"，不是词库词，和组合候选同一档。
+        Match match = new Match(text, rawInput, 1, COMPOSE_QUALITY,
+                complete, false, consumed, score);
+        match.composed = true;
+        match.decoded = true;
+        match.modelAverage = average;
+        pool.put(text, match);
     }
 
     /**

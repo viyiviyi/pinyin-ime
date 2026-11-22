@@ -1132,14 +1132,45 @@ public class ImeEngineTest {
      * <p>换成两个音节时不再跑解码（见 `DECODE_MIN_SYLLABLES` 与 exactCovered）：
      * 那点时间要留给"算法给候选、模型只排序"，兜底也就只剩三个音节以上才有。
      */
+    /**
+     * 候选栏的段位约束（用户口径）：
+     * 前 5 条是给"一次就选"的，什么都可以；5~15 必须是单字；15~25 可以出词；
+     * 25 之后又只剩单字。
+     */
+    @Test
+    public void 候选按段位约束单字与词() throws IOException {
+        ImeEngine engine = newEngine();
+        for (String input : new String[]{"shi", "nihao", "mingtianwo", "jintiantianqi"}) {
+            java.util.List<ImeEngine.Candidate> list = engine.candidates(input, 80);
+            for (int i = 5; i < Math.min(15, list.size()); i++) {
+                assertEquals(input + " 的第 " + (i + 1) + " 位必须是单字，实际："
+                        + list.get(i).word, 1, list.get(i).word.length());
+            }
+            for (int i = 25; i < list.size(); i++) {
+                assertEquals(input + " 的第 " + (i + 1) + " 位只能是单字，实际："
+                        + list.get(i).word, 1, list.get(i).word.length());
+            }
+        }
+    }
+
+
     @Test
     public void 被过滤掉的模型首选放在第六位() throws IOException {
         ImeEngine engine = newEngine();
-        java.util.List<ImeEngine.Candidate> list = engine.candidates("mingtianwo", 12);
+        java.util.List<ImeEngine.Candidate> list = engine.candidates("mingtianwo", 30);
         assertEquals("第一位是解码器给的整句", "明天我", list.get(0).word);
-        assertTrue("候选得够长才谈得上第六位", list.size() > 5);
-        assertTrue("第六位该是解码器给的那个（命天我）", list.get(5).decoded);
-        assertFalse("兜底位不该是第一句本身", list.get(5).word.equals("明天我"));
+        assertTrue("候选得够长才谈得上兜底位", list.size() > 15);
+        // 候选按段位整形之后，5~15 只放单字。解码候选是三字词，要么在前五
+        // （模型/算法给的最佳候选），要么落到 15~25（可出词的段位），不能占到单字区。
+        boolean fallbackVisible = false;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).decoded && !list.get(i).word.equals("明天我")) {
+                assertTrue("解码候选落在第 " + (i + 1) + " 位，越过了段位约束：" + list.get(i).word,
+                        i < 5 || (i >= 15 && i < 25));
+                fallbackVisible = true;
+            }
+        }
+        assertTrue("兜底候选得在候选里，实际：" + wordsOf(list), fallbackVisible);
     }
 
     private static java.util.Set<String> wordsOf(List<ImeEngine.Candidate> list) {

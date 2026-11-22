@@ -35,10 +35,8 @@ def main():
 
     words_list = pp.read_dict(tr.DICT_PATH)
     cfg = pp.load_config(words_list)
-    tokens = pp.build_vocab(words_list, cfg)
+    tokens, sep_id, end_id, _pad, chars = tr.build_tokens(words_list, cfg)
     ids = {t: i for i, t in enumerate(tokens)}
-    sep_id, end_id = len(tokens) - 3, len(tokens) - 2
-    chars = cfg['CHARS']
 
     raw = tr.load_rows(data_path)
     # 每种输入形态挑一条，覆盖"完整/漏/多/打错/简拼"
@@ -53,13 +51,18 @@ def main():
 
     def encode(g):
         ctx = [ids[c] for c in g['context'][-16:] if c in ids]
-        cands, keep = [], []
-        for w in g['words'][:40]:
+        pinyin = [ids[c] for c in g['pinyin'][:32] if c in ids]
+        cands, keep, engine_scores = [], [], []
+        for i, w in enumerate(g['words'][:40]):
             if not w or any(c not in ids for c in w) or len(w) > 4:
                 continue
-            cands.append([ids[c] for c in w])
+            bucket = ids.get(tr.bucket_of(g['scores'][i]))
+            if bucket is None:
+                continue
+            cands.append([bucket] + [ids[c] for c in w])
             keep.append(w)
-        return ctx, cands, keep
+            engine_scores.append(g['scores'][i])
+        return ctx, pinyin, cands, keep, engine_scores
 
     model = tr.Reranker(chars, 208, 4, 3, 832, float(cfg['ROPE_BASE']))
     tr.load_exported(model_path, model)
@@ -71,16 +74,19 @@ def main():
             g = picked.get(kind)
             if g is None:
                 continue
-            ctx, cands, keep = encode(g)
+            ctx, pinyin, cands, keep, engine_scores = encode(g)
             if len(cands) < 3:
                 continue
-            encoded = [(ctx, cands, 0)]
-            idx, valid, sel, _t = tr.load_make_batch(encoded, [0], sep_id, end_id, 'cpu')
+            encoded = [(ctx, pinyin, cands, 0, [True])]
+            idx, valid, sel, _t, _h = tr.load_make_batch(
+                encoded, [0], sep_id, end_id, 'cpu')
             scores, _ = model(idx, valid, sel)
             lines.append('\t'.join([
                 g['context'],
+                g['pinyin'],
                 '|'.join(keep),
                 ','.join('%.5f' % float(s) for s in scores),
+                ','.join('%.4f' % v for v in engine_scores),
             ]))
 
     io.open(out_path, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')

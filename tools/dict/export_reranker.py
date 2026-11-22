@@ -11,7 +11,7 @@
 所以这里把训练用的词表**原样写进文件**，Java 侧按它建映射，彻底不依赖
 {@code Vocabulary}。文件里 token 都是单字符，6999 个约 20KB，可以忽略。
 
-格式（v3）：
+格式（v4，与 v3 同一布局，区别是词表里含 26 个拼音字母）：
   magic 'RRN1' (4) | version=3 (>H) | nTokens (>i) | dim (>i) | heads (>i)
   | layers (>i) | ffn (>i) | sepId (>i) | endId (>i)
   | tokenCount (>i) | 每个 token: >H 长度 + UTF-8 字节
@@ -56,14 +56,15 @@ def main():
 
     words = pp.read_dict(tr.DICT_PATH)
     cfg = pp.load_config(words)
-    tokens = pp.build_vocab(words, cfg)
+    # 词表必须和训练时一模一样：v4 里还含 26 个拼音字母（输入带拼音）。
+    tokens, _sep, _end, _pad, _chars = tr.build_tokens(words, cfg)
     if len(tokens) != n_tokens:
         raise SystemExit('词表长度对不上：文件 %d，当前 %d' % (n_tokens, len(tokens)))
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with io.open(args.out, 'wb') as f:
         f.write(b'RRN1')
-        f.write(struct.pack('>H', 3))
+        f.write(struct.pack('>H', 4))
         f.write(struct.pack('>6i', n_tokens, dim, heads, layers, ffn, sep_id))
         f.write(struct.pack('>i', end_id))
         f.write(struct.pack('>i', len(tokens)))

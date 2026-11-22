@@ -62,21 +62,29 @@ public class CandidateRerankerParityTest {
         double worst = 0;
         for (String line : lines) {
             String[] parts = line.split("\t");
-            assertTrue("每行三个字段，实际：" + line, parts.length == 3);
+            assertTrue("每行五个字段（上文\\t拼音\\t候选\\t分数\\t引擎分），实际：" + line,
+                    parts.length == 5);
             String context = parts[0];
+            String pinyin = parts[1];
             List<String> words = new ArrayList<>();
-            for (String word : parts[1].split("\\|")) {
+            for (String word : parts[2].split("\\|")) {
                 words.add(word);
             }
-            String[] raw = parts[2].split(",");
+            String[] raw = parts[3].split(",");
             assertEquals("候选数与分数数该一致", words.size(), raw.length);
 
-            float[] scores = reranker.score(context, words);
+            String[] rawEngine = parts[4].split(",");
+            float[] engineScores = new float[rawEngine.length];
+            for (int i = 0; i < rawEngine.length; i++) {
+                engineScores[i] = Float.parseFloat(rawEngine[i]);
+            }
+            assertEquals("引擎分数目要与候选一致", words.size(), engineScores.length);
+            float[] scores = reranker.score(context, pinyin, words, engineScores);
             assertEquals(words.size(), scores.length);
             for (int i = 0; i < scores.length; i++) {
                 float expected = Float.parseFloat(raw[i]);
                 worst = Math.max(worst, Math.abs(scores[i] - expected));
-                assertEquals("第 " + i + " 个候选（" + parts[1].split("\\|")[i] + "）",
+                assertEquals("第 " + i + " 个候选（" + parts[2].split("\\|")[i] + "）",
                         expected, scores[i], 0.02f);
             }
         }

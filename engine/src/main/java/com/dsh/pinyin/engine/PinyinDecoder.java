@@ -75,13 +75,38 @@ public final class PinyinDecoder {
         /** 模型的平均对数概率（每音节一份），越高越像话。 */
         public final float average;
         public final float score;
+        /**
+         * 这条候选吃掉了输入里的多少个字符。
+         *
+         * <p>逐字拼接（{@link #decodeChain}）会在概率不够时提前断开，于是它只
+         * 解释了输入的一段。取候选上屏时要用这个长度把剩下的字母留住。
+         * 整串解（{@link #decode}）永远是整串，记 -1 表示"吃完了"。
+         */
+        public final int consumed;
 
         Result(String text, float average, float score) {
+            this(text, average, score, -1);
+        }
+
+        Result(String text, float average, float score, int consumed) {
             this.text = text;
             this.average = average;
             this.score = score;
+            this.consumed = consumed;
         }
     }
+
+    /**
+     * 逐字拼接时，下一个字的最低概率。
+     *
+     * <p>用户的口径：「当模型推测的下一个字概率高到一定程度时才选中拼进候选，
+     * 如果概率不够长句中断在前一个」。比起"整串解出来再排序"，这样做的好处是
+     * 不会把一串概率都很低的猜测硬拼成一句看着像话的长句 —— 那种候选上屏一次
+     * 就要整段删掉，比只给半句更难受。
+     *
+     * <p>取值在 0.3 附近：常见字的 top1 一般 0.5~0.9，输错的音节会掉到 0.2 以下。
+     */
+    public static final float CHAIN_MIN_PROB = 0.30f;
 
     private final PinyinModel model;
     private final PinyinDict dict;
@@ -396,6 +421,87 @@ public final class PinyinDecoder {
             out = new ArrayList<>(out.subList(0, limit));
         }
         return out;
+    }
+
+    /**
+     * 长句的逐字拼接：一次前向，然后从头往下走，每一位只取模型最看好的那个字。
+     *
+     * <p>和 {@link #decode} 的差别是**不要一串候选**。整串 beam 会给出几十条
+     * "看着都像话"的长句，把它们全摆进候选栏，用户反而更挑不出来；而长句一旦
+     * 上屏选错，代价是整段删掉。所以这里只在**每个位置都足够有把握**时继续往下
+     * 拼，第一个没把握的位置就断开，只交出一条候选。
+     *
+     * <p>断开之后 {@link Result#consumed} 记的是已经吃掉的字符数：界面上选中它
+     * 上屏，剩下的字母要留在输入框里接着打，不能一起吞掉。
+     *
+     * @param input         用户敲的字母串（可以带撇号）
+     * @param contextTokens 已经上屏的汉字
+     * @return 一条拼接结果；连第一个字都没把握时返回 {@code null}
+     */
+    public Result decodeChain(String input, int[] contextTokens) {
+        if (input == null || input.isEmpty()) {
+            return null;
+        }
+        String cleaned = input.replace("'", "").toLowerCase(java.util.Locale.ROOT);
+        if (cleaned.isEmpty()) {
+            return null;
+        }
+        List<Split> segmentations = splits(cleaned, 1);
+        if (segmentations.isEmpty()) {
+            return null;
+        }
+        Split split = segmentations.get(0);
+        int count = split.typed.size();
+        if (count == 0) {
+            return null;
+        }
+        int[][] ids = new int[count][];
+        int[][] allowed = new int[count][];
+        for (int i = 0; i < count; i++) {
+            ids[i] = vocab.charsOf(split.typed.get(i));
+            boolean partial = split.partialTail && i == count - 1;
+            allowed[i] = (partial || split.isAbbrev(i))
+                    ? allowedForPrefix(split.typed.get(i))
+                    : allowedFor(split.syllables.get(i));
+        }
+        float[][] raw = model.forward(contextTokens, ids, allowed);
+
+        StringBuilder text = new StringBuilder();
+        float sum = 0f;
+        int used = 0;
+        int consumed = 0;
+        for (int s = 0; s < count; s++) {
+            float[] row = raw[s];
+            if (row == null || row.length == 0) {
+                break;
+            }
+            int best = 0;
+            for (int i = 1; i < row.length; i++) {
+                if (row[i] > row[best]) {
+                    best = i;
+                }
+            }
+            // softmax 只在这一位允许的字里做：模型输出的就是这批字上的 logits，
+            // 直接 exp(best) / Σexp 才是"这个位置有把握到什么程度"。
+            double sumExp = 0.0;
+            for (float value : row) {
+                sumExp += Math.exp(value - row[best]);
+            }
+            float probability = (float) (1.0 / sumExp);
+            String character = vocab.tokenOf(allowed[s][best]);
+            // 概率不够，或者这一位给不出单个汉字（标点、占位符），就断在前一个字。
+            if (probability < CHAIN_MIN_PROB || character == null || character.length() != 1) {
+                break;
+            }
+            text.append(character);
+            sum += row[best];
+            used++;
+            consumed += split.typed.get(s).length();
+        }
+        if (used == 0) {
+            return null;
+        }
+        return new Result(text.toString(), sum / used, sum, consumed);
     }
 
     /** 诊断用：拿到某个音节允许的字 token。 */

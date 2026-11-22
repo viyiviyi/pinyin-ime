@@ -367,8 +367,120 @@ public final class SentenceDecoder {
         return result;
     }
 
-    /** 上下文变了（上屏了新词），缓存作废。 */
-    public void invalidate() {
+    /**
+     * 逐字拼接时，被选中的那个字（词）比模型最看好的候选差多少就停下。
+     *
+     * <p>用户的口径是「当模型推测的下一个字概率高到一定程度时才选中拼进候选，
+     * 如果概率不够，长句中断在前一个字」。比"绝对概率"更适合这个模型的是
+     * **和本位置最优候选的差**：模型是文本模型，看不到拼音，它给单个字的概率
+     * 很平，绝对数值会随"这个读音底下有多少个同音字"整体下沉；而"这个选择比
+     * 模型最想要的那个差多少倍"才是稳定的把握度量。
+     *
+     * <p>2.5 大约等于"差 12 倍"。实测四条长句（今天天气不错、我们明天去公司、
+     * 我们的家乡在那里吗、明天我要去公司）在这个值上都能拼完整；再收紧到 1.5
+     * 就会在「公司」「那里吗」之前断掉。
+     */
+    public static final float CHAIN_MAX_MODEL_GAP = 2.5f;
+
+    /**
+     * 长句的逐字拼接：一条路径走到底，某个字没把握就停在前一个字。
+     *
+     * <p>和 {@link #decode} 的分工很明确：{@code decode} 是 beam 搜索，给出几十条
+     * "看着都像话"的完整解，用户反而挑不出来，选错一次要删一整句；这里只给一条，
+     * 而且是一条**有把握的前缀** —— 不够有把握的部分宁可不给。
+     *
+     * <p>每一步的候选和 beam 一样，字、词都在里面：只用单字会打不出「明天」这种
+     * 词，而上文模型对单字几乎没有分辨力。选哪个按"模型分 + 词频/成词"排，
+     * 是否继续往下走则只看模型分的差距。
+     *
+     * <p>返回值里的 {@code consumed} 是断点处的字符数，选中它上屏后剩下的字母
+     * 要留着接着打。
+     *
+     * @param input   用户敲的字母串（可带撇号）
+     * @param seed    已经上屏的汉字
+     * @param maxGap  允许的模型分差距（越大越敢猜）
+     * @return 拼接结果；连第一个字都没把握时返回 {@code null}
+     */
+    public Candidate decodeChain(String input, int[] seed, float maxGap) {
+        if (input == null || input.isEmpty()) {
+            return null;
+        }
+        Path path = Path.seeded(predictor, seed);
+        StringBuilder text = new StringBuilder();
+        float[] logProb = new float[predictor.tokenCount()];
+        // 整串能切成完整音节（也就是用户打的是全拼）时，只许用完整音节/词做单元。
+        // 不这么限定的话，贪心会拿"一个字母一个字"的半截单元去接：`m` 底下有「没」
+        // 这种超高频字，它比「ming → 明」分高得多，长句于是从第一个字就歪掉。
+        // beam 里有同一个约束（见 run() 的 requireFullSyllables）。
+        boolean requireFull = PinyinSyllables.canSplitIntoFullSyllables(
+                input.replace("'", "").replace(" ", ""));
+        // 和 run() 一样，长输入把模型分打个折：整句对数概率累加会放大微小偏差。
+        float pathWeight = modelWeight * LONG_INPUT_MODEL_SCALE;
+        float sum = 0f;
+        int used = 0;
+        int consumed = 0;
+        int pos = 0;
+        int n = input.length();
+        while (pos < n) {
+            if (input.charAt(pos) == '\'') {
+                pos += 1;
+                consumed += 1;
+                continue;
+            }
+            List<Unit> units = collectUnits(input, pos, n);
+            if (requireFull) {
+                List<Unit> fullOnly = new ArrayList<>();
+                for (Unit unit : units) {
+                    if (unit.full || unit.word) {
+                        fullOnly.add(unit);
+                    }
+                }
+                units = fullOnly;
+            }
+            if (units.isEmpty()) {
+                break;
+            }
+            int[] tokens = distinctTokens(units);
+            scoreCandidates(path.context, tokens, logProb);
+            float bestMixed = Float.NEGATIVE_INFINITY;
+            float bestModel = 0f;
+            Unit bestUnit = null;
+            float modelFavorite = Float.NEGATIVE_INFINITY;
+            for (Unit unit : units) {
+                float modelPart = unit.meanLogProb(logProb);
+                if (modelPart > modelFavorite) {
+                    modelFavorite = modelPart;
+                }
+                float mixed = pathWeight * modelPart + unit.baseScore;
+                if (mixed > bestMixed) {
+                    bestMixed = mixed;
+                    bestModel = modelPart;
+                    bestUnit = unit;
+                }
+            }
+            if (bestUnit == null) {
+                break;
+            }
+            // 这一步选的东西模型是不是还认账：差得太多就停在前一个字。
+            if (bestModel < modelFavorite - maxGap) {
+                break;
+            }
+            text.append(bestUnit.text);
+            sum += bestModel;
+            used += 1;
+            pos += bestUnit.chars;
+            consumed += bestUnit.chars;
+            path = path.append(predictor, bestUnit.text, bestUnit.tokens,
+                    bestModel, bestModel, bestUnit.full);
+        }
+        if (used == 0) {
+            return null;
+        }
+        return new Candidate(text.toString(), consumed, sum, consumed >= n,
+                path.allFull, sum / used);
+    }
+
+    /** 上下文变了（上屏了新词），缓存作废。 */    public void invalidate() {
         cacheKey = null;
         cache = Collections.emptyList();
     }

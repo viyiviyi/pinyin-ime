@@ -91,7 +91,8 @@ static int parse_model(const uint8_t *data, size_t length, Reranker *m) {
         return -1;
     }
     uint16_t version = (uint16_t) ((data[4] << 8) | data[5]);
-    if (version != 3) {
+    /* v3 与 v4 的布局相同：v4 的词表里多了 26 个拼音字母。 */
+    if (version != 3 && version != 4) {
         return -1;
     }
     m->dim = read_i32_be(data + 10);

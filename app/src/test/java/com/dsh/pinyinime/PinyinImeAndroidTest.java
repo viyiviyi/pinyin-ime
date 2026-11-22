@@ -1117,8 +1117,16 @@ public class PinyinImeAndroidTest {
             for (char c : "zhegela".toCharArray()) {
                 service.onLetter(c);
             }
-            selectFromCandidates(service, "这个");
-            selectFromCandidates(service, "啦");
+            // 词条建出来之后，「这个啦」会整条出现在候选里（那时它已经是个词了）。
+            // 整条能选就整条选 —— 那正是用户会走的更快的一条路；还没有这个词条时，
+            // 走"一次输入、分两次选"把词攒出来。
+            List<String> candidates = service.currentCandidatesForTest();
+            if (candidates.contains("这个")) {
+                selectFromCandidates(service, "这个");
+                selectFromCandidates(service, "啦");
+            } else {
+                selectFromCandidates(service, "这个啦");
+            }
         }
 
         ImeEngine engine = PinyinInputMethod.activeEngine();

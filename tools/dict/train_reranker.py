@@ -10,10 +10,19 @@
 
 输入序列：
 
-  [上文汉字...][SEP] [候选1的字][END] [候选2的字][END] ...
+  [上文汉字...][SEP] [用户敲的拼音字母][SEP] [候选1的字][END] [候选2的字][END] ...
 
-每个 [END] 位置输出一个标量，对同一批候选做 softmax，正确候选的那一项
-作为目标。这样"上下文决定选哪个"是任务本身，模型没有别的路可走。
+每个 [END] 位置输出一个标量，对同一批候选做 logistic。训练目标两条：
+
+  1. 正确候选排第一（交叉熵）；
+  2. 与正确候选**同音**的那些排在其他候选前面（组对比）。
+
+为什么要带拼音：上一版只有 [上文][候选词]，模型看不到"用户敲了什么"，
+于是"输对"和"输错"在它眼里没有区别，只能退化成按词频排。带上拼音之后，
+"这个候选和敲的字母对不对得上"成了它必须判断的事。
+
+为什么要打乱候选：导出时把候选顺序打乱，模型不能靠"谁排在前面"作弊；
+它的全部依据只能是上文和拼音。
 
 用法：
   python tools/dict/train_reranker.py --data engine/build/rerank-data.csv \
@@ -53,6 +62,21 @@ from collections import defaultdict
 
 import numpy as np
 import torch
+
+BUCKET_MIN = 1.0
+BUCKET_WIDTH = 2.0
+BUCKET_COUNT = 10
+
+
+def bucket_of(score):
+    """引擎分 → 档位字符（0~9）。和 Java 侧同一个公式，两边必须一致。"""
+    index = int((score - BUCKET_MIN) / BUCKET_WIDTH)
+    if index < 0:
+        index = 0
+    if index >= BUCKET_COUNT:
+        index = BUCKET_COUNT - 1
+    return str(index)
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -136,12 +160,31 @@ class Reranker(torch.nn.Module):
         return (h[sel] @ self.score_w), sel
 
 
+def build_tokens(words, cfg):
+    """给重排器用的词表：字符表 + 26 个拼音字母 + 三个专用标记。
+
+    字母必须进词表：这一版模型的输入带着"用户到底敲了什么"，那是判断
+    "输对/输错"的唯一依据。放在专用标记之前，字符那一段的 id 保持不变。
+    """
+    base = pp.build_vocab(words, cfg)
+    specials = base[-3:]
+    letters = list('abcdefghijklmnopqrstuvwxyz')
+    # 10 个引擎分档位（'0'~'9'）。候选顺序会被打乱，但"引擎给它的分"不能丢：
+    # 没有这个信息，模型只能从语料里重新学"哪个词常见"，那件事它学不过词频表。
+    buckets = list('0123456789')
+    tokens = base[:-3] + letters + buckets + specials
+    sep_id = len(tokens) - 3
+    end_id = len(tokens) - 2
+    pad_id = len(tokens) - 1
+    return tokens, sep_id, end_id, pad_id, len(tokens) + 1
+
+
 def load_make_batch(encoded, picks, sep_id, end_id, device, max_len=None):
-    """按 picks 拼一批序列：[上文][SEP][候选1][END][候选2][END]…"""
-    seqs, cand_pos, targets = [], [], []
+    """按 picks 拼一批序列：[上文][SEP][拼音][SEP][候选1][END][候选2][END]…"""
+    seqs, cand_pos, targets, homos = [], [], [], []
     for i in picks:
-        ctx, cands, correct = encoded[i]
-        seq = list(ctx) + [sep_id]
+        ctx, pinyin, cands, correct, homo = encoded[i]
+        seq = list(ctx) + [sep_id] + list(pinyin) + [sep_id]
         ends = []
         for cand in cands:
             seq.extend(cand)
@@ -150,6 +193,7 @@ def load_make_batch(encoded, picks, sep_id, end_id, device, max_len=None):
         seqs.append(seq)
         cand_pos.append(ends)
         targets.append(correct)
+        homos.append(homo)
     L = max(len(s) for s in seqs) if max_len is None else max_len
     idx = np.zeros((len(seqs), L), dtype=np.int64)
     valid = np.zeros((len(seqs), L), dtype=bool)
@@ -162,7 +206,7 @@ def load_make_batch(encoded, picks, sep_id, end_id, device, max_len=None):
     return (torch.from_numpy(idx).to(device),
             torch.from_numpy(valid).to(device),
             torch.from_numpy(sel).to(device),
-            targets)
+            targets, homos)
 
 
 def load_exported(path, model):
@@ -227,7 +271,8 @@ def augment_context(ctx, rng):
 def load_rows(path):
     """读导出数据，按 sample 分组。每组 = (上文, [候选...], 正确下标)。"""
     groups = defaultdict(lambda: {'kind': '', 'pinyin': '', 'context': '',
-                                  'words': [], 'correct': -1})
+                                  'words': [], 'homo': [], 'scores': [],
+                                  'rank': [], 'correct': -1})
     with io.open(path, encoding='utf-8', newline='') as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -237,6 +282,15 @@ def load_rows(path):
             g['pinyin'] = row['pinyin']
             g['context'] = row['context']
             g['words'].append(row['word'])
+            g['homo'].append(row.get('homo') == '1')
+            try:
+                g['scores'].append(float(row.get('score') or 0.0))
+            except ValueError:
+                g['scores'].append(0.0)
+            try:
+                g['rank'].append(int(row.get('rank') or 0))
+            except ValueError:
+                g['rank'].append(len(g['words']) - 1)
             if row['correct'] == '1':
                 g['correct'] = len(g['words']) - 1
     return [g for g in groups.values() if g['correct'] >= 0 and len(g['words']) >= 2]
@@ -263,6 +317,11 @@ def main():
                              '重排要解决的是"好候选排在后面"，前 40 已经覆盖大部分场景')
     parser.add_argument('--max-context', type=int, default=16)
     parser.add_argument('--max-word', type=int, default=4)
+    parser.add_argument('--max-pinyin', type=int, default=32,
+                        help='拼音串最多喂几个字母')
+    parser.add_argument('--homo-weight', type=float, default=0.5,
+                        help='同音组对比损失的权重：目标排第一之外，还要让同音的'
+                             '候选整体排在其他候选前面')
     parser.add_argument('--dim', type=int, default=208)
     parser.add_argument('--heads', type=int, default=4)
     parser.add_argument('--layers', type=int, default=3)
@@ -279,14 +338,10 @@ def main():
     print('== 1/5 读词表 ==')
     words = pp.read_dict(DICT_PATH)
     cfg = pp.load_config(words)
-    tokens = pp.build_vocab(words, cfg)
+    tokens, sep_id, end_id, pad_id, chars = build_tokens(words, cfg)
     ids = {t: i for i, t in enumerate(tokens)}
-    # 三个专用标记：分隔符、候选结束、填充
-    sep_id = len(tokens) - 3
-    end_id = len(tokens) - 2
-    pad_id = len(tokens) - 1
-    chars = cfg['CHARS']
-    print('  字表 %d，分隔 %d，候选结束 %d' % (chars, sep_id, end_id))
+    print('  字表 %d（含 26 个拼音字母），分隔 %d，候选结束 %d'
+          % (chars, sep_id, end_id))
 
     print('== 2/5 读数据 ==')
     groups = load_rows(args.data)
@@ -297,25 +352,42 @@ def main():
     # 只留候选里全是字表内单字的（有英文候选就跳过，这个模型只管中文）
     def encode(g):
         ctx = [ids[c] for c in g['context'][-args.max_context:] if c in ids]
-        cands = []
-        for w in g['words'][:args.max_candidates]:
+        # 拼音只留字母和撇号：那是用户真正敲的东西，手误也照原样留着。
+        pinyin = [ids[c] for c in g['pinyin'][:args.max_pinyin] if c in ids]
+        cands, homo, scores = [], [], []
+        correct = -1
+        for i, w in enumerate(g['words'][:args.max_candidates]):
             if not w or any(c not in ids for c in w) or len(w) > args.max_word:
                 continue
-            cands.append([ids[c] for c in w])
+            bucket = ids.get(bucket_of(g['scores'][i]))
+            if bucket is None:
+                continue
+            cands.append([bucket] + [ids[c] for c in w])
+            homo.append(g['homo'][i])
+            scores.append(g['rank'][i])
+            if i == g['correct']:
+                correct = len(cands) - 1
         # 正确候选必须还在筛选后的列表里
-        if g['correct'] >= len(cands):
+        if correct < 0 or len(cands) < 2:
             return None
-        return ctx, cands, g['correct']
+        return ctx, pinyin, cands, correct, homo, scores
 
     encoded = []
+    base_scores = []
     keys = []
     for g in groups:
         item = encode(g)
-        if item is not None and len(item[1]) >= 2:
-            encoded.append(item)
+        if item is not None and len(item[2]) >= 2:
+            encoded.append(item[:5])
+            base_scores.append(item[5])
             keys.append(g['words'][g['correct']])
-    print('  编码后 %d 条，平均候选 %.1f 个'
-          % (len(encoded), np.mean([len(c) for _x, c, _y in encoded])))
+    print('  编码后 %d 条，平均候选 %.1f 个，平均拼音 %d 个字母'
+          % (len(encoded), np.mean([len(c) for _x, _p, c, _y, _h in encoded]),
+             np.mean([len(p) for _x, p, _c, _y, _h in encoded])))
+    contrast = sum(1 for e in encoded
+                   if any(e[4]) and not all(e[4]))
+    print('  带同音对比的样本 %d 条（%.1f%%）'
+          % (contrast, 100.0 * contrast / max(1, len(encoded))))
 
     # **按词划分训练/验证。** 同一个词会导出五种输入形态（完整、漏、多、打错、
     # 简拼），按样本随机分会把同一个词的不同形态同时塞进两边，验证分数虚高。
@@ -330,7 +402,7 @@ def main():
           % (len(train_idx), len(uniq) - n_val, len(val_idx), n_val))
 
     print('== 3/5 建模型 ==')
-    model = Reranker(cfg['CHARS'], args.dim, args.heads, args.layers, args.ffn,
+    model = Reranker(chars, args.dim, args.heads, args.layers, args.ffn,
                      float(cfg['ROPE_BASE'])).to(device)
     if args.eval_only:
         load_exported(args.model, model)
@@ -347,20 +419,28 @@ def main():
         if augmented is not None and rng_ is not None:
             items = [augmented[i] if rng_.random() < args.augment else encoded[i]
                      for i in picks]
-            idx, valid, sel, targets = load_make_batch(items, list(range(len(items))),
-                                                       sep_id, end_id, device)
+            idx, valid, sel, targets, homos = load_make_batch(
+                items, list(range(len(items))), sep_id, end_id, device)
         else:
-            idx, valid, sel, targets = make_batch(picks)
+            idx, valid, sel, targets, homos = make_batch(picks)
         scores, _ = model(idx, valid, sel)
-        # 每条样本的候选数不同，按候选分组做 softmax
-        counts = [len(c) for c in [encoded[i][1] for i in picks]]
+        # 每条样本的候选数不同，按候选分组算损失
+        counts = [len(e[2]) for e in [encoded[i] for i in picks]]
         losses = []
         at = 0
-        for n, t in zip(counts, targets):
+        for n, t, homo in zip(counts, targets, homos):
             chunk = scores[at:at + n]
-            losses.append(torch.nn.functional.cross_entropy(chunk[None], 
-                                                            torch.tensor([t], device=device)))
             at += n
+            loss = torch.nn.functional.cross_entropy(
+                chunk[None], torch.tensor([t], device=device))
+            # 同音组对比：把"同音的那一批"当成一个整体，要求它排在其他候选前面。
+            # 这是用户要的第二条 —— 目标排第一，同音的排在其他候选之前。
+            mask = torch.tensor(homo[:n], dtype=torch.bool, device=device)
+            if mask.any() and (~mask).any():
+                lse_all = torch.logsumexp(chunk, 0)
+                lse_homo = torch.logsumexp(chunk[mask], 0)
+                loss = loss + args.homo_weight * (lse_all - lse_homo)
+            losses.append(loss)
         return torch.stack(losses).mean()
 
     def lr_at(step):
@@ -372,8 +452,8 @@ def main():
     augmented = None
     if not args.eval_only and args.augment > 0:
         aug_rng = np.random.default_rng(args.seed + 7)
-        augmented = [(augment_context(ctx, aug_rng), cands, correct)
-                     for ctx, cands, correct in encoded]
+        augmented = [(augment_context(ctx, aug_rng), pinyin, cands, correct, homo)
+                     for ctx, pinyin, cands, correct, homo in encoded]
         print('  上文增强：每批 %.0f%% 的样本用截短/打乱/丢字后的上文'
               % (args.augment * 100))
 
@@ -422,51 +502,77 @@ def main():
     print('== 排序质量 ==')
     model.eval()
     stats = {}
+    bylen = {}
     with torch.no_grad():
         for at in range(0, len(val_idx), 16):
             picks = val_idx[at:at + 16]
-            idx, valid, sel, targets = make_batch(list(picks))
+            idx, valid, sel, targets, homos = make_batch(list(picks))
             scores, _ = model(idx, valid, sel)
             offset = 0
-            for n, t, i in zip([len(encoded[j][1]) for j in picks], targets, picks):
+            for n, t, homo, i in zip([len(encoded[j][2]) for j in picks],
+                                     targets, homos, picks):
                 chunk = scores[offset:offset + n]
                 offset += n
                 order = torch.argsort(chunk, descending=True)
                 rank = int((order == t).nonzero()[0])
+                # 基线：引擎原来的排位（导出时记下的 rank，打乱前的顺序）。
+                base_rank = base_scores[i][t]
                 kind = groups[i]['kind']
                 s = stats.setdefault(kind, {'n': 0, 'base1': 0, 'base3': 0,
-                                            're1': 0, 're3': 0})
+                                            're1': 0, 're3': 0,
+                                            'homo_n': 0, 'homo1': 0})
                 s['n'] += 1
-                s['base1'] += 1 if t == 0 else 0
-                s['base3'] += 1 if t < 3 else 0
+                s['base1'] += 1 if base_rank == 0 else 0
+                s['base3'] += 1 if base_rank < 3 else 0
                 s['re1'] += 1 if rank == 0 else 0
                 s['re3'] += 1 if rank < 3 else 0
-    print('  形态        样本   原第1   重排后第1   原前3   重排后前3')
+                # 同音对比样本：目标排第一才算真的会靠上下文消歧。
+                if any(homo) and not all(homo):
+                    s['homo_n'] += 1
+                    s['homo1'] += 1 if rank == 0 else 0
+                # 按目标词长度分开看：单字靠上下文选字，词靠成词先验，两者不是一回事。
+                length = len(groups[i]['words'][groups[i]['correct']])
+                b = bylen.setdefault(length, {'n': 0, 'base1': 0, 're1': 0})
+                b['n'] += 1
+                b['base1'] += 1 if base_rank == 0 else 0
+                b['re1'] += 1 if rank == 0 else 0
+    print('  目标长度  样本   引擎第1   重排后第1')
+    for length in sorted(bylen):
+        b = bylen[length]
+        print('  %-8d %5d  %7.1f%%  %8.1f%%'
+              % (length, b['n'], 100.0 * b['base1'] / b['n'],
+                 100.0 * b['re1'] / b['n']))
+    print()
+    print('  形态        样本   引擎第1   重排后第1   引擎前3   重排后前3   同音消歧')
     order_of_kinds = ['完整', '漏字母', '多字母', '打错字母', '全简拼']
     keys = [k for k in order_of_kinds if k in stats] + \
            [k for k in stats if k not in order_of_kinds]
-    total = {'n': 0, 'base1': 0, 'base3': 0, 're1': 0, 're3': 0}
+    total = {'n': 0, 'base1': 0, 'base3': 0, 're1': 0, 're3': 0,
+             'homo_n': 0, 'homo1': 0}
     for k in keys:
         s = stats[k]
-        print('  %-10s %5d  %6.1f%%  %8.1f%%  %6.1f%%  %8.1f%%'
+        print('  %-10s %5d  %7.1f%%  %8.1f%%  %7.1f%%  %8.1f%%   %6s'
               % (k, s['n'], 100.0 * s['base1'] / s['n'], 100.0 * s['re1'] / s['n'],
-                 100.0 * s['base3'] / s['n'], 100.0 * s['re3'] / s['n']))
-        for f in total:
+                 100.0 * s['base3'] / s['n'], 100.0 * s['re3'] / s['n'],
+                 '%.1f%%' % (100.0 * s['homo1'] / s['homo_n']) if s['homo_n'] else '-'))
+        for f in ('n', 'base1', 'base3', 're1', 're3', 'homo_n', 'homo1'):
             total[f] += s[f]
     n = total['n']
-    print('  %-10s %5d  %6.1f%%  %8.1f%%  %6.1f%%  %8.1f%%'
+    print('  %-10s %5d  %7.1f%%  %8.1f%%  %7.1f%%  %8.1f%%   %6s'
           % ('合计', n, 100.0 * total['base1'] / n, 100.0 * total['re1'] / n,
-             100.0 * total['base3'] / n, 100.0 * total['re3'] / n))
+             100.0 * total['base3'] / n, 100.0 * total['re3'] / n,
+             '%.1f%%' % (100.0 * total['homo1'] / total['homo_n'])
+             if total['homo_n'] else '-'))
 
     # 耗时：手机上重排要挤进"停手 160 毫秒出候选"这个窗口，先量桌面 CPU。
     # 手机大约是这个数的 2~3 倍。
-    cpu = Reranker(cfg['CHARS'], args.dim, args.heads, args.layers, args.ffn,
+    cpu = Reranker(chars, args.dim, args.heads, args.layers, args.ffn,
                    float(cfg['ROPE_BASE']))
     cpu.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
     cpu.eval()
-    probe = sorted(val_idx, key=lambda i: -sum(len(c) for c in encoded[i][1]))[:1]
+    probe = sorted(val_idx, key=lambda i: -sum(len(c) for c in encoded[i][2]))[:1]
     with torch.no_grad():
-        idx, valid, sel, _t = load_make_batch(encoded, probe, sep_id, end_id, 'cpu')
+        idx, valid, sel, _t, _h = load_make_batch(encoded, probe, sep_id, end_id, 'cpu')
         cpu(idx, valid, sel)
         t0 = time.time()
         for _ in range(10):
