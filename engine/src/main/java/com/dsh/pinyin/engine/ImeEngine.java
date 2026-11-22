@@ -1279,7 +1279,13 @@ public final class ImeEngine {
         scored = dropSingleLetters(scored);
         // 第 6 位之后交给候选重排器。前五个（词库、词频、用户学习、现有模型分
         // 一起定出来的）一条都不动 —— 它只负责"后面那些谁更靠前"。
-        if (candidateReranker != null && scored.size() > RERANK_HEAD_KEEP) {
+        // 重排器只在"有够长上文"时才生效。
+        //
+        // 实测（1992 个字、无上下文）：让它排序会把前 20 覆盖率从 98.9% 拖到
+        // 69.1% —— 没有上文时它没有任何判断依据，只能按词的常见程度瞎排。
+        // 用户的口径是「只在前 5 或 8 个字的上文下重排」，这里取 5 个字。
+        if (candidateReranker != null && scored.size() > 2
+                && seed.length >= RERANK_MIN_CONTEXT) {
             scored = rerankTail(scored, seed);
         }
         if (scored.size() > limit) {
@@ -1534,6 +1540,9 @@ public final class ImeEngine {
      * 不能因为出厂词频低又被「空」挤下去。
      */
     private static final int WEAK_EXACT_FREQ = 3000;
+
+    /** 重排器至少要看到这么多字的上文才启用（否则它没有判断依据）。 */
+    private static final int RERANK_MIN_CONTEXT = 5;
 
     /** 前五个候选由算法定，重排器一条都不碰。 */
     private static final int RERANK_HEAD_KEEP = 5;

@@ -202,6 +202,28 @@ def load_exported(path, model):
     return model
 
 
+def augment_context(ctx, rng):
+    """把一段上文弄"不连续"：截短、打乱前半、随机丢字。
+
+    真实输入的上文从来不是整齐的：切到别的窗口再回来、引用半句、从句子中间开始。
+    模型只在"完整连续的 12 个字"上训练，遇到这些就会退化成看词频。
+    """
+    if len(ctx) < 6:
+        return ctx
+    pick = rng.random()
+    if pick < 0.35:
+        keep = int(rng.integers(2, len(ctx) + 1))
+        return ctx[-keep:]
+    if pick < 0.65:
+        half = len(ctx) // 2
+        head = list(ctx[:half])
+        rng.shuffle(head)
+        return head + ctx[half:]
+    if pick < 0.85:
+        return [c for c in ctx if rng.random() > 0.3]
+    return ctx
+
+
 def load_rows(path):
     """读导出数据，按 sample 分组。每组 = (上文, [候选...], 正确下标)。"""
     groups = defaultdict(lambda: {'kind': '', 'pinyin': '', 'context': '',
@@ -228,6 +250,11 @@ def main():
                         help='--eval-only 时要读回的模型文件')
     parser.add_argument('--eval-only', action='store_true',
                         help='不训练，直接读回模型文件做评估')
+    parser.add_argument('--augment', type=float, default=0.5,
+                        help='训练时多大比例的样本用"打乱过的上文"。0 表示关掉。'
+                             '真实输入的上文经常不连续（切窗口、换句、引用），'
+                             '所以训练时把上文截短、打乱前段、随机丢字，'
+                             '让模型学会在不完整的上文上判断。')
     parser.add_argument('--steps', type=int, default=20000)
     parser.add_argument('--batch', type=int, default=16)
     parser.add_argument('--lr', type=float, default=1e-3)
@@ -317,7 +344,13 @@ def main():
         return load_make_batch(encoded, picks, sep_id, end_id, device)
 
     def loss_of(picks, rng_):
-        idx, valid, sel, targets = make_batch(picks)
+        if augmented is not None and rng_ is not None:
+            items = [augmented[i] if rng_.random() < args.augment else encoded[i]
+                     for i in picks]
+            idx, valid, sel, targets = load_make_batch(items, list(range(len(items))),
+                                                       sep_id, end_id, device)
+        else:
+            idx, valid, sel, targets = make_batch(picks)
         scores, _ = model(idx, valid, sel)
         # 每条样本的候选数不同，按候选分组做 softmax
         counts = [len(c) for c in [encoded[i][1] for i in picks]]
@@ -335,6 +368,14 @@ def main():
             return args.lr * (step + 1) / 300
         t = min(1.0, max(0.0, (step - 300) / max(1, args.steps - 300)))
         return args.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * t)))
+
+    augmented = None
+    if not args.eval_only and args.augment > 0:
+        aug_rng = np.random.default_rng(args.seed + 7)
+        augmented = [(augment_context(ctx, aug_rng), cands, correct)
+                     for ctx, cands, correct in encoded]
+        print('  上文增强：每批 %.0f%% 的样本用截短/打乱/丢字后的上文'
+              % (args.augment * 100))
 
     if args.eval_only:
         print('== 4/5 跳过训练，直接评估 ==')
