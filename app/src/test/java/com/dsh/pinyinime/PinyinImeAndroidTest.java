@@ -10,6 +10,7 @@ import static org.junit.Assume.assumeTrue;
 import static org.robolectric.Shadows.shadowOf;
 
 import android.app.Application;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Rect;
@@ -106,6 +107,46 @@ public class PinyinImeAndroidTest {
         }
         assertTrue("wrzs 应该出「无人值守」，实际：" + service.currentCandidatesForTest(),
                 service.currentCandidatesForTest().contains("无人值守"));
+    }
+
+    /**
+     * 设置页里拨开关，**不切输入法**，正在跑的这一份要立刻跟着变。
+     *
+     * 走的是设置页真正调的那条路（{@link PinyinInputMethod#applyLiveSettings()}），
+     * 不是测试专用的 setter —— 要守的就是"不用重启"这件事本身。
+     */
+    @Test
+    public void 设置页拨模型开关立刻生效不用切输入法() throws Exception {
+        PinyinInputMethod service = startService();
+        waitFor(service::isEngineReadyForTest, 60_000);
+        String longInput = "mingtianwoyaoqugongsi";
+
+        // 设置页写偏好 + 叫一下，输入法这边马上就该按新值来
+        app().getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                .putBoolean("modelEnabled", false).apply();
+        PinyinInputMethod.applyLiveSettings();
+        assertFalse("拨完开关该立刻关掉模型", service.modelEnabledForTest());
+        assertFalse("引擎那层也得跟着关",
+                service.engineForTest().isModelEnabled());
+
+        clearComposing(service);
+        for (char c : longInput.toCharArray()) {
+            service.onLetter(c);
+        }
+        assertFalse("模型关掉之后不该再有整句解码候选",
+                service.visibleCandidatesForTest().contains("明天我要去公司"));
+
+        // 再拨回去
+        app().getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+                .putBoolean("modelEnabled", true).apply();
+        PinyinInputMethod.applyLiveSettings();
+        assertTrue("拨回来该立刻重新打开", service.modelEnabledForTest());
+        clearComposing(service);
+        for (char c : longInput.toCharArray()) {
+            service.onLetter(c);
+        }
+        assertTrue("重新打开模型后该恢复整句候选",
+                service.visibleCandidatesForTest().contains("明天我要去公司"));
     }
 
     @Test
@@ -1215,6 +1256,43 @@ public class PinyinImeAndroidTest {
     }
 
     @Test
+    public void 上滑阈值按灵敏度下调后要推到键高的四成二才算() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+        float rowHeight = view.getMeasuredHeight() / 4f;   // 字母页四行
+
+        // 键高的 38%：老阈值（35%）会判成上滑，新阈值（42%）不该 ——
+        // 抬手指时质心往上跳的那一点正好是这个量级，用户就是被这个坑到的
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+        swipeUpBy(view, view.centerXForTest("a"), view.centerYForTest("a"), rowHeight * 0.38f);
+        assertEquals("键高的 38% 还不该算上滑，实际：" + events, "letter:a", events.get(0));
+
+        events.clear();
+        swipeUpBy(view, view.centerXForTest("a"), view.centerYForTest("a"), rowHeight * 0.50f);
+        assertEquals("键高一半应该照样算上滑，实际：" + events, "swipe:～", events.get(0));
+    }
+
+    @Test
+    public void 上滑阈值跟着键高走而不是固定一个像素数() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+
+        float low = view.swipeThresholdForTest();
+        assertEquals("阈值该是键高的四成二", view.rowHeightForTest() * 0.42f, low, 0.01f);
+
+        // 键盘调高一档，阈值必须跟着长 —— 不然就是"锁死在一个固定高度"
+        view.setHeightScale(1.3f);
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        float high = view.swipeThresholdForTest();
+        assertEquals("键高乘 1.3，阈值也得乘 1.3", low * 1.3f, high, 0.5f);
+    }
+
+    @Test
     public void 没有上滑动作的键推上去不会触发上滑() {
         KeyboardView view = new KeyboardView(app());
         view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
@@ -2154,12 +2232,13 @@ public class PinyinImeAndroidTest {
         long t = SystemClock.uptimeMillis();
         view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_DOWN,
                 new int[]{0}, new float[]{kx}, new float[]{ky}));
-        // 手指 0 把 k 往上推出去（k 的上滑是「（」）
+        // 手指 0 把 k 往上推出去（k 的上滑是「（」）。推得要够过阈值 ——
+        // 阈值是键高的 42%，60 像素已经不够了
         view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_MOVE,
-                new int[]{0}, new float[]{kx}, new float[]{ky - 60}));
+                new int[]{0}, new float[]{kx}, new float[]{ky - 100}));
         // 手指 1 这时按下来，把上面那根结算掉
         view.dispatchTouchEvent(multiTouch(pointerAction(MotionEvent.ACTION_POINTER_DOWN, 1),
-                new int[]{0, 1}, new float[]{kx, ex}, new float[]{ky - 60, ey}));
+                new int[]{0, 1}, new float[]{kx, ex}, new float[]{ky - 100, ey}));
         view.dispatchTouchEvent(multiTouch(MotionEvent.ACTION_UP,
                 new int[]{1}, new float[]{ex}, new float[]{ey}));
 
@@ -2885,6 +2964,14 @@ public class PinyinImeAndroidTest {
         // 往上推大半个键高 —— 这会儿手指其实已经跑出按键的上下范围了
         view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, x, y - 120, 0));
         view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, x, y - 120, 0));
+    }
+
+    /** 往上推指定距离。用来测滑动阈值本身，别处一律用 {@link #swipeUp}。 */
+    private static void swipeUpBy(View view, float x, float y, float distance) {
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, x, y - distance, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, x, y - distance, 0));
     }
 
     /** 往下拉，出这个键的第二层字符（下滑）。 */

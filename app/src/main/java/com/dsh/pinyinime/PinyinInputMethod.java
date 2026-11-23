@@ -303,6 +303,67 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return activeService.get();
     }
 
+    /**
+     * 设置页改完开关后叫一下：正在跑的输入法立刻按新设置重来，**不用切换输入法**。
+     *
+     * 以前这几个开关是 {@code onCreate} 里读一次的，改完得切走再切回来才生效 ——
+     * 用户明确说不要那样。没有活着的输入法时什么也不做，下次启动自然会读到新设置。
+     */
+    static void applyLiveSettings() {
+        PinyinInputMethod ime = activeService();
+        if (ime != null) {
+            ime.reloadSettings();
+        }
+    }
+
+    /** 重读那几个能在运行中切换的开关，并马上应用。 */
+    private void reloadSettings() {
+        SharedPreferences prefs = prefs();
+        modelEnabled = prefs.getBoolean(KEY_MODEL_ENABLED, true);
+        bigramRanking = prefs.getBoolean(KEY_BIGRAM_RANKING, false);
+        rerankEnabled = prefs.getBoolean(KEY_RERANK, false);
+        ImeEngine current = engine;
+        if (current == null) {
+            // 引擎还在后台加载，它加载时读的就是刚存下去的值
+            return;
+        }
+        current.setModelEnabled(modelEnabled);
+        current.setBigramRanking(bigramRanking);
+        applyRerank(current);
+        refreshCandidates();
+    }
+
+    /**
+     * 按开关挂上或摘掉候选重排器。
+     *
+     * 模型文件是启动时**按开关决定挂不挂**的，所以运行中打开开关得当场读一次；
+     * 读文件放在候选线程上，读完回主线程挂上，别让设置页卡一下。
+     */
+    private void applyRerank(ImeEngine target) {
+        if (!rerankEnabled) {
+            target.attachCandidateReranker(null);
+            return;
+        }
+        if (target.candidateReranker() != null) {
+            return;
+        }
+        candidateExecutor().execute(() -> {
+            CandidateReranker loaded = null;
+            try (InputStream in = getAssets().open("reranker.model")) {
+                loaded = CandidateReranker.load(in);
+            } catch (Exception e) {
+                Log.w(TAG, "候选重排器加载失败，不重排", e);
+            }
+            final CandidateReranker ready = loaded;
+            handler.post(() -> {
+                if (ready != null && engine == target && rerankEnabled) {
+                    target.attachCandidateReranker(ready);
+                    refreshCandidates();
+                }
+            });
+        });
+    }
+
     private ImeEngine engine;
     private boolean engineReady;
     private String loadError;
@@ -478,7 +539,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private boolean ctrlLocked;
     private boolean altLocked;
     private boolean shiftLocked;
-    /** 修饰键上滑的判定阈值（像素）：手指往上挪过这么多才算上滑。 */
+    /**
+     * 候选条横向拖动的判定阈值（像素）：手指横着挪过这么多才算"滑动光标"，
+     * 否则当点击。**不再是**按键上滑的阈值 —— 那个现在按按键自己的高度算
+     * （见 {@link #swipeSlopFor}）。
+     */
     private float swipeUpSlop;
     /** 光标面板里的"选择"：打开后方向键会按住 shift，用来划选文字。 */
     private boolean selectMode;
@@ -3821,10 +3886,24 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 后续的 MOVE / UP 根本收不到，认不出上滑；返回 true 又会把点击吃掉。
      * 所以这一段整个接管：DOWN 记位置，MOVE 看有没有往上走，UP 决定是哪种。
      */
+    /**
+     * 上滑判定的距离：按**按下去那个按钮自己的高度**算一个比例，和键盘上的下滑
+     * 用的是同一个比例。
+     *
+     * 原来这里是死值 {@code dp(14)}：不管按钮多高、什么机型，都只推 14dp 就触发。
+     * 按钮越高，14dp 相对就越小，抬手指时质心抖一下就能踩中 —— 用户说的
+     * "会被锁到附近的一个固定高度"就是这个。
+     */
+    private float swipeSlopFor(View v) {
+        return Math.max(dp(10), v.getHeight() * KeyboardView.SWIPE_THRESHOLD_RATIO);
+    }
+
     private final class SwipeUpTouch implements View.OnTouchListener {
         private final Runnable tap;
         private final Runnable swipeUp;
         private float downY;
+        /** 这一次按下要推出多远才算上滑。按下时按**这个按钮自己的高度**算。 */
+        private float slop;
         private boolean swiped;
 
         SwipeUpTouch(Runnable tap, Runnable swipeUp) {
@@ -3837,10 +3916,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downY = event.getY();
+                    slop = swipeSlopFor(v);
                     swiped = false;
                     return true;
                 case MotionEvent.ACTION_MOVE:
-                    if (downY - event.getY() > swipeUpSlop) {
+                    if (downY - event.getY() > slop) {
                         swiped = true;
                     }
                     return true;
@@ -5499,11 +5579,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         long t = SystemClock.uptimeMillis();
         float x = found.getWidth() / 2f;
         float y = found.getHeight() / 2f;
+        float slop = swipeSlopFor(found) + 1;
         found.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
         found.dispatchTouchEvent(MotionEvent.obtain(t, t + 10, MotionEvent.ACTION_MOVE,
-                x, y - swipeUpSlop - 1, 0));
+                x, y - slop, 0));
         found.dispatchTouchEvent(MotionEvent.obtain(t, t + 20, MotionEvent.ACTION_UP,
-                x, y - swipeUpSlop - 1, 0));
+                x, y - slop, 0));
     }
 
     /** 键盘区里所有按键的文字，测试用来确认面板内容。 */
@@ -5739,12 +5820,13 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             long t = SystemClock.uptimeMillis();
             float x = Math.max(1f, child.getWidth() / 2f);
             float y = Math.max(1f, child.getHeight() / 2f);
+            float slop = swipeSlopFor(child) + 1;
             child.dispatchTouchEvent(MotionEvent.obtain(
                     t, t, MotionEvent.ACTION_DOWN, x, y, 0));
             child.dispatchTouchEvent(MotionEvent.obtain(
-                    t, t + 10, MotionEvent.ACTION_MOVE, x, y - swipeUpSlop - 1, 0));
+                    t, t + 10, MotionEvent.ACTION_MOVE, x, y - slop, 0));
             child.dispatchTouchEvent(MotionEvent.obtain(
-                    t, t + 20, MotionEvent.ACTION_UP, x, y - swipeUpSlop - 1, 0));
+                    t, t + 20, MotionEvent.ACTION_UP, x, y - slop, 0));
             return;
         }
     }

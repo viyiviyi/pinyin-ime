@@ -91,6 +91,17 @@ public class KeyboardView extends View {
     private static final int SWIPE_UP = 1;
     private static final int SWIPE_DOWN = 2;
 
+    /**
+     * 判成上滑 / 下滑要推出的距离，按**键高的比例**算。
+     *
+     * 原来是 0.35。用户反馈打字时手指抬起较慢也会被判成上滑，于是意外打出一串
+     * 符号（抬手指的时候触摸质心会往上跳一点，这一跳越过阈值就锁成上滑了）。
+     * 把比例提到 0.42，相当于灵敏度下调两成：手抖那一下够不着了，真的要滑还是一样滑。
+     *
+     * 语音时"上滑取消"用的也是这个阈值，跟着一起变。
+     */
+    static final float SWIPE_THRESHOLD_RATIO = 0.42f;
+
     /** 切到数字页 / 符号页 / 字母页。 */
     private static final int CODE_PAGE_NUMBERS = -6;
     private static final int CODE_PAGE_SYMBOLS = -7;
@@ -805,6 +816,11 @@ public class KeyboardView extends View {
         return rowGap;
     }
 
+    /** 判成上滑 / 下滑要推出的距离（像素），测试用。 */
+    float swipeThresholdForTest() {
+        return swipeThreshold;
+    }
+
     /** 按键之间的横向空隙（行间距的参照物），测试用。 */
     float keyGapForTest() {
         return keyGap;
@@ -847,7 +863,7 @@ public class KeyboardView extends View {
         rowHeight = rowHeightForWidth(width, rows);
         keyGap = rowHeight * 0.09f;
         rowGap = keyGap * rowGapScale;
-        swipeThreshold = rowHeight * 0.35f;
+        swipeThreshold = rowHeight * SWIPE_THRESHOLD_RATIO;
         int height = Math.round(rowHeight * rows);
         setMeasuredDimension(width, height);
         layoutKeys(width, height);
@@ -861,7 +877,7 @@ public class KeyboardView extends View {
             rowHeight = h / (float) rows;
             keyGap = rowHeight * 0.09f;
             rowGap = keyGap * rowGapScale;
-            swipeThreshold = rowHeight * 0.35f;
+            swipeThreshold = rowHeight * SWIPE_THRESHOLD_RATIO;
         }
         updateSideInsets();
         layoutKeys(w, h);

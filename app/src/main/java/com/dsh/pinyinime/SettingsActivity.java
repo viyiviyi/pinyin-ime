@@ -114,7 +114,8 @@ public class SettingsActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         switchParams.topMargin = dp(8);
         root.addView(fuzzy, switchParams);
-        root.addView(hint("改完开关后，重新切一次输入法即可生效。"));
+        root.addView(hint("模糊音这一项要重新切一次输入法才生效（引擎是按它建的）。"
+                + "下面几个开关改完立刻生效，不用切换输入法。"));
 
         Switch model = new Switch(this);
         model.setText("使用模型（关掉只用词库，候选立刻出）");
@@ -122,9 +123,11 @@ public class SettingsActivity extends Activity {
         model.setTextColor(bodyColor());
         model.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean(KEY_MODEL_ENABLED, true));
-        model.setOnCheckedChangeListener((buttonView, checked) ->
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putBoolean(KEY_MODEL_ENABLED, checked).apply());
+        model.setOnCheckedChangeListener((buttonView, checked) -> {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_MODEL_ENABLED, checked).apply();
+            PinyinInputMethod.applyLiveSettings();
+        });
         LinearLayout.LayoutParams modelParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         modelParams.topMargin = dp(16);
@@ -138,9 +141,11 @@ public class SettingsActivity extends Activity {
         bigram.setTextColor(bodyColor());
         bigram.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean(KEY_BIGRAM_RANKING, false));
-        bigram.setOnCheckedChangeListener((buttonView, checked) ->
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putBoolean(KEY_BIGRAM_RANKING, checked).apply());
+        bigram.setOnCheckedChangeListener((buttonView, checked) -> {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_BIGRAM_RANKING, checked).apply();
+            PinyinInputMethod.applyLiveSettings();
+        });
         LinearLayout.LayoutParams bigramParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         bigramParams.topMargin = dp(16);
@@ -151,9 +156,11 @@ public class SettingsActivity extends Activity {
         rerank.setTextColor(bodyColor());
         rerank.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean(KEY_RERANK, false));
-        rerank.setOnCheckedChangeListener((buttonView, checked) ->
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putBoolean(KEY_RERANK, checked).apply());
+        rerank.setOnCheckedChangeListener((buttonView, checked) -> {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_RERANK, checked).apply();
+            PinyinInputMethod.applyLiveSettings();
+        });
         LinearLayout.LayoutParams rerankParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         rerankParams.topMargin = dp(16);
@@ -164,7 +171,7 @@ public class SettingsActivity extends Activity {
 
         root.addView(hint("从语料里统计的「相邻两个字」链条，505KB、查表即得。"
                 + "它只看前一个字，长句上明显不如模型准（实测「苹果」能救回来，"
-                + "「会议」这类要靠更长的上下文）。开不开随你，改完切一次输入法生效。"));
+                + "「会议」这类要靠更长的上下文）。开不开随你，改完立刻生效。"));
 
         root.addView(section("学习到的内容"));
         statsView = body("");
