@@ -81,4 +81,40 @@ public class BackspaceUnitTest {
         assertEquals(1, BackspaceUnit.countBefore(null));
         assertEquals(1, BackspaceUnit.countBefore(""));
     }
+
+    // ------------------------------------------------ 向前删（Del，删右边） ----
+    //
+    // 镜像的一组：光标右边是表情时，KEYCODE_FORWARD_DEL 同样只删一个 char，
+    // 会把代理对劈成两半，所以 Del 也要先数字形单元。
+
+    @Test
+    public void 向前删时开头那个字占几个char() {
+        assertEquals(1, BackspaceUnit.countAfter("abc"));
+        assertEquals(1, BackspaceUnit.countAfter("我很好"));
+        assertEquals(2, BackspaceUnit.countAfter(GRIN));
+        assertEquals(2, BackspaceUnit.countAfter(GRIN + "好"));
+        assertEquals(3, BackspaceUnit.countAfter(KEYCAP_ONE));
+        // 👍 是代理对（2 个 char）+ 肤色修饰（也是代理对，2 个 char）
+        assertEquals(4, BackspaceUnit.countAfter(THUMB_MEDIUM));
+    }
+
+    @Test
+    public void 向前删时家庭表情整串一起删() {
+        assertEquals(FAMILY.length(), BackspaceUnit.countAfter(FAMILY));
+        assertEquals(FAMILY.length(), BackspaceUnit.countAfter(FAMILY + "我"));
+    }
+
+    @Test
+    public void 向前删时国旗成对() {
+        assertEquals(4, BackspaceUnit.countAfter(CHINA_FLAG));
+        assertEquals(4, BackspaceUnit.countAfter(CHINA_FLAG + "好"));
+        // 一落单的 🇺 + 一面旗：开头那个落单的只删它自己
+        assertEquals(2, BackspaceUnit.countAfter("\uD83C\uDDFA" + CHINA_FLAG));
+    }
+
+    @Test
+    public void 向前删读不到文本时按一个算() {
+        assertEquals(1, BackspaceUnit.countAfter(null));
+        assertEquals(1, BackspaceUnit.countAfter(""));
+    }
 }

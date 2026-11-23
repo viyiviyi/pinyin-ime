@@ -2815,7 +2815,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         LinearLayout left = panelColumn();
         addWithWeight(left, panelKey("Home", v -> sendKey(KeyEvent.KEYCODE_MOVE_HOME)), 1f);
         addWithWeight(left, panelKey("End", v -> sendKey(KeyEvent.KEYCODE_MOVE_END)), 1f);
-        addWithWeight(left, panelKey("Del", v -> sendKey(KeyEvent.KEYCODE_FORWARD_DEL)), 1f);
+        addWithWeight(left, panelKey("Del", v -> deleteForward()), 1f);
         TextView selectKey = panelKey("选择", v -> toggleSelectMode());
         selectKey.setTag("selectMode");
         styleSelectKey(selectKey);
@@ -2823,14 +2823,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
         // 中：3×3
         //
-        //   上排  撤回(图标)   ↑   退格(图标)
+        //   上排  撤回(文字)   ↑   全选
         //   中排     ←         ↓      →
         //   下排  空格(图标)  Tab  回车(图标)
         //
-        // 上排两个角原来是 Tab 和「撤回」，这一版换成图标：撤回挪到左边，原来的
-        // 位置让给退格（面板里删字比 Tab 实在得多，Tab 挪到下排去了）。下排原来
-        // 空格和回车中间是留白的，现在 Tab 摆进来 —— 用户要求"tab 按键放在空格
-        // 和回车中间"。
+        // 上排两个角原来是 Tab 和「撤回」，后来换成图标；这一版按用户要求又改了两处：
+        // 撤回回退成**文字**（图标那个弯箭头他认不出来），右角从「退格」换成「全选」——
+        // 退格搬去右列第四格，和原来摆在那儿「全选」对调。"删字键盘上也有，全选只有
+        // 这一处"这个理由仍然成立，只是用户更习惯删字键在右下角那一列。
         //
         // **有选中内容时**，空格和回车改成"给选中的每一行行首加缩进"，键的左上角
         // 标上「缩进」两个字：那会儿用户要的不是打一个空格，而是整段往右推。
@@ -2838,11 +2838,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         LinearLayout center = panelColumn();
         LinearLayout arrowTop = new LinearLayout(this);
         arrowTop.setOrientation(LinearLayout.HORIZONTAL);
-        addWithWeight(arrowTop, iconPanelKey(ImeIcons.UNDO, "撤回", null, null,
-                new SwipeUpTouch(this::undo, this::redo)), 1f);
+        addWithWeight(arrowTop, undoKey(), 1f);
         addWithWeight(arrowTop, arrowKey("↑", KeyEvent.KEYCODE_DPAD_UP), 1f);
-        addWithWeight(arrowTop, iconPanelKey(ImeIcons.BACKSPACE, "退格", null,
-                v -> sendKey(KeyEvent.KEYCODE_DEL), null), 1f);
+        addWithWeight(arrowTop, panelKey("全选", v -> contextMenu(android.R.id.selectAll)), 1f);
 
         LinearLayout arrowMiddle = new LinearLayout(this);
         arrowMiddle.setOrientation(LinearLayout.HORIZONTAL);
@@ -2871,14 +2869,18 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         addWithWeight(center, arrowMiddle, 1f);
         addWithWeight(center, arrowBottom, 1f);
 
-        // 右：剪贴板四个动作，从上到下 粘贴 / 复制 / 剪切 / 全选。
+        // 右：剪贴板四个动作，从上到下 粘贴 / 复制 / 剪切 / 退格。
         //
         // 「替换」从这一列搬去了标题栏（用户要求），「粘贴」从标题栏搬回这一列。
+        // 第四格原来是「全选」，现在和九宫格上排右角的「退格」对调（用户要求）。
+        // 退格走 {@link #onBackspace()}，不是直接发 KEYCODE_DEL —— 那条路上才有
+        // "按字形单元删"（见 {@link BackspaceUnit}），表情才能一次删干净。
         LinearLayout right = panelColumn();
         addWithWeight(right, panelKey("粘贴", v -> contextMenu(android.R.id.paste)), 1f);
         addWithWeight(right, panelKey("复制", v -> contextMenu(android.R.id.copy)), 1f);
         addWithWeight(right, panelKey("剪切", v -> contextMenu(android.R.id.cut)), 1f);
-        addWithWeight(right, panelKey("全选", v -> contextMenu(android.R.id.selectAll)), 1f);
+        addWithWeight(right, iconPanelKey(ImeIcons.BACKSPACE, "退格", null,
+                v -> onBackspace(), null), 1f);
 
         // 中列宽得多：这一列里横着要摆下三个格子（上排 Tab ↑ 删除、下排 空格 回车），
         // 左右两列只摆一个。中列窄了，四个角上的字就会挤成两行。
@@ -4349,6 +4351,27 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 约 11 个 char）。读多了没意义，而且某些输入框对长度敏感。
      */
     private static final int BACKSPACE_LOOKBACK = 16;
+
+    /**
+     * 向前删一次（Del，删光标**右边**）：有选区删选区，没有就删右边那"一个字形单元"。
+     *
+     * <p>和退格同一个道理：{@code KEYCODE_FORWARD_DEL} 在编辑器里也是按 char 删的，
+     * 光标右边是表情时会把代理对劈成两半。所以先读光标后面一小段，数清楚开头
+     * 那一个字形单元占几个 char，再用 {@code deleteSurroundingText(0, count)}。
+     */
+    private void deleteForward() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        CharSequence selected = ic.getSelectedText(0);
+        if (selected != null && selected.length() > 0) {
+            ic.commitText("", 1);
+            return;
+        }
+        CharSequence after = ic.getTextAfterCursor(BACKSPACE_LOOKBACK, 0);
+        ic.deleteSurroundingText(0, BackspaceUnit.countAfter(after));
+    }
 
     @Override
     public void onSpace() {

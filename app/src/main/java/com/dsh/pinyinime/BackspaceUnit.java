@@ -112,6 +112,62 @@ final class BackspaceUnit {
         return Math.max(end - i, 1);
     }
 
+    /**
+     * 光标后面这一段文本，一次**向前删**（Del，删光标右边）该删掉开头几个 char。
+     *
+     * <p>和 {@link #countBefore} 是镜像关系：那边从末尾往回数，这边从开头往后数。
+     * 表情在右边的时候同样不能只删一个 char，否则代理对会被劈成两半。
+     *
+     * @param after 光标后的文本（可以只有开头十几个字）
+     * @return 至少 1；读不到文本时也返回 1
+     */
+    static int countAfter(CharSequence after) {
+        if (after == null || after.length() == 0) {
+            return 1;
+        }
+        // 1. 国旗：开头连着的区域指示符两两成对，落单的那个只删它自己
+        int regionals = 0;
+        int scan = 0;
+        while (scan < after.length() && regionals < 8) {
+            int codePoint = Character.codePointAt(after, scan);
+            if (!isRegionalIndicator(codePoint)) {
+                break;
+            }
+            scan += Character.charCount(codePoint);
+            regionals++;
+        }
+        if (regionals > 0) {
+            int take = (regionals % 2 == 1) ? 1 : 2;
+            return take * 2;
+        }
+
+        // 2. 主体字符
+        int i = Character.charCount(Character.codePointAt(after, 0));
+        // 3. 组合 emoji：零宽连接符后面的「主体 + 修饰符」也属于同一个字形单元
+        while (i < after.length() && Character.codePointAt(after, i) == ZWJ) {
+            i += 1;
+            while (i < after.length()) {
+                int codePoint = Character.codePointAt(after, i);
+                if (!isTrailingModifier(codePoint)) {
+                    break;
+                }
+                i += Character.charCount(codePoint);
+            }
+            if (i < after.length()) {
+                i += Character.charCount(Character.codePointAt(after, i));
+            }
+        }
+        // 4. 主体后面挂的修饰符（肤色、变体选择符、键帽）一起删
+        while (i < after.length()) {
+            int codePoint = Character.codePointAt(after, i);
+            if (!isTrailingModifier(codePoint)) {
+                break;
+            }
+            i += Character.charCount(codePoint);
+        }
+        return Math.max(i, 1);
+    }
+
     private static boolean isRegionalIndicator(int codePoint) {
         return codePoint >= REGIONAL_FIRST && codePoint <= REGIONAL_LAST;
     }

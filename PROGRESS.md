@@ -16,8 +16,8 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.134**（`versionCode 135`） |
-| 测试 | **494 个**（engine 209 + Android 层 285），全绿 |
+| 当前版本 | **1.0.135**（`versionCode 136`） |
+| 测试 | **500 个**（engine 209 + Android 层 291），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
@@ -253,6 +253,28 @@ Jev 是决策模型：一次前向在「选项」位置上给出分布和**校�
   `DecisionHead.java`（7.6KB 源码），不需要额外的模型文件，也不增加 APK 体积。
 - **没做**：自动上屏没有接进界面。这是体验上的大改变（错一次要退格重来），
   等用户拍板阈值和开关。
+
+### 1.0.135：光标面板退格与全选对调、撤回改文字、面板退格也能一次删掉表情
+
+1. **「退格」和「全选」对调**：九宫格上排右角原来是退格图标，右列第四格是全选。
+   用户要求换位置（他习惯删字键在右边那一列），换完是
+   `撤回 / ↑ / 全选`（中列上排）和 `粘贴 / 复制 / 剪切 / 退格`（右列）。
+   四条位置断言跟着改：四角改成 撤回/全选/空格/回车，并新增"退格在右列最下一格"。
+2. **撤回键从图标换成文字**：`ImeIcons.UNDO` 画的那个弯箭头用户认不出来，改成
+   直接写「撤回」两个字。上滑重做不变（用的就是一直没人调用的 `undoKey()`）。
+3. **面板里的退格一次删掉一个表情**（用户报的"删除按钮不能删除表情"）。根因不是
+   删除算法，而是**面板里的退格走的是另一条路**：它直接 `sendKey(KEYCODE_DEL)`，
+   绕开了主键盘 `onBackspace()` 那段按字形单元删的逻辑（`BackspaceUnit` +
+   `deleteSurroundingText`），于是代理对只删掉一半，屏幕上看着像没删。
+   现在面板的退格也走 `onBackspace()`。补了一条用真 EditText 的断言：
+   打 👨‍👩‍👧 之后点面板的退格，一次删干净。
+   同一类的另一个洞顺手补了：左列的「Del」删的是光标**右边**，原来直接发
+   `KEYCODE_FORWARD_DEL`，右边是表情时一样会劈成两半。现在走 `deleteForward()`，
+   按 `BackspaceUnit.countAfter`（`countBefore` 的镜像）数出开头那个字形单元再删。
+
+踩坑记一笔：新测试第一版把 Unicode 转义写成了 `"\\uD83D..."`（字面反斜杠 + u），
+测的其实是那串 ASCII，于是"只删了一个 char"——**先用日志把 `getTextBeforeCursor`
+的返回值和算出来的 count 打出来**才看清，不然会误以为是删除逻辑坏了。
 
 ### 1.0.134：滑动灵敏度下调两成；滑动阈值不再有固定像素数；设置页开关改完立刻生效
 

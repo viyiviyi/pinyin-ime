@@ -3846,6 +3846,59 @@ public class PinyinImeAndroidTest {
     }
 
     /**
+     * 光标面板里那个退格，也要一次删掉一整个表情。
+     *
+     * <p>这条是用户报的：「删除按钮不能删除表情」。主键盘的退格走
+     * {@code onBackspace()}，那里已经按字形单元删了（见上两条）；面板里的退格
+     * 原来直接 {@code sendKey(KEYCODE_DEL)}，绕过了那一段，于是只删掉代理对的一半，
+     * 屏幕上看着像没删，或者留个方块。现在面板也走 {@code onBackspace()}。
+     */
+    @Test
+    public void 光标面板的退格也一次删掉一整个表情() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText editor = new EditText(app());
+        String family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67";
+        String text = "好" + family;
+        editor.setText(text);
+        editor.setSelection(text.length());
+
+        InputConnection ic = editor.onCreateInputConnection(new EditorInfo());
+        assertNotNull(ic);
+        attachInputConnection(service, ic);
+
+        service.clickToolForTest("光标");
+        service.clickInKeyboardAreaForTest("退格");
+
+        assertEquals("面板里的退格该和键盘上那个一样，一次删掉整个表情", "好",
+                editor.getText().toString());
+    }
+
+    /**
+     * 光标面板的「Del」（删右边）同样一次删掉一个表情。
+     *
+     * <p>和退格是镜像的毛病：光标右边是 😀 时 {@code KEYCODE_FORWARD_DEL} 只删一个
+     * char，留下一个孤立代理位。这条和上面那条一起守着"面板里的删除键不劈表情"。
+     */
+    @Test
+    public void 光标面板的Del也一次删掉右边一整个表情() throws Exception {
+        PinyinInputMethod service = startService();
+        EditText editor = new EditText(app());
+        String text = "\uD83D\uDE00我";
+        editor.setText(text);
+        // 光标停在表情前面，Del 删的是右边
+        editor.setSelection(0);
+
+        InputConnection ic = editor.onCreateInputConnection(new EditorInfo());
+        assertNotNull(ic);
+        attachInputConnection(service, ic);
+
+        service.clickToolForTest("光标");
+        service.clickInKeyboardAreaForTest("Del");
+
+        assertEquals("Del 该把右边整个表情删掉", "我", editor.getText().toString());
+    }
+
+    /**
      * 光标面板的标题也在顶栏上，面板自己不再顶一行。
      *
      * 这一页原来是唯一没有标题的（键盘区全是一眼认得出来的方向键和编辑键，
@@ -3919,9 +3972,9 @@ public class PinyinImeAndroidTest {
         assertEquals("cursor", service.activePanelForTest());
 
         List<String> labels = service.keyboardAreaLabelsForTest();
-        // 左边一组编辑键；中间九宫格（上排 撤回/↑/退格，下排 空格/Tab/回车，
+        // 左边一组编辑键；中间九宫格（上排 撤回/↑/全选，下排 空格/Tab/回车，
         // 这几个是图标键，标签挂在 contentDescription 上）；右边一组剪贴操作
-        // （粘贴/复制/剪切/全选 ——「替换」搬到顶栏去了）
+        // （粘贴/复制/剪切/退格 ——「替换」搬到顶栏去了，「全选」和退格对调过）
         for (String expected : new String[]{"Home", "End", "Del", "选择",
                 "撤回", "↑", "退格", "←", "↓", "→", "空格", "Tab", "回车",
                 "粘贴", "复制", "剪切", "全选"}) {
@@ -3978,7 +4031,7 @@ public class PinyinImeAndroidTest {
         // 余数必然落在后面那一两格上（量出来 53 / 54 / 54）。1dp 是整数分配的余数，
         // 不是"某几个格子被摆窄了"—— 那一次踩的坑是 59 对 54，差在有没有算外边距。
         int arrowHeight = sizes.get("↑")[1];
-        for (String corner : new String[]{"撤回", "退格", "空格", "回车"}) {
+        for (String corner : new String[]{"撤回", "全选", "空格", "回车"}) {
             int[] size = sizes.get(corner);
             assertNotNull("四个角该有「" + corner + "」，实际：" + sizes.keySet(), size);
             assertTrue("四角的「" + corner + "」该和方向键一样高，实际 " + size[1]
@@ -3992,7 +4045,7 @@ public class PinyinImeAndroidTest {
         // 文字键：够高能点，也别宽得把中间挤没
         for (String label : new String[]{
                 "Home", "End", "Del", "选择", "Tab",
-                "粘贴", "复制", "剪切", "全选"}) {
+                "粘贴", "复制", "剪切"}) {
             int[] size = sizes.get(label);
             assertNotNull("该有「" + label + "」，实际：" + sizes.keySet(), size);
             assertTrue("文字键「" + label + "」该有 34dp 高，实际 " + size[1] + "dp",
@@ -4036,17 +4089,15 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 四个角：左上 Tab、右上撤回、左下空格、右下回车。
+     * 四个角：左上撤回、右上全选、左下空格、右下回车。
      *
      * 这四个键不是随手挑的：光标面板是**整块顶掉键盘**的一页，键盘一没，空格、回车
      * 就全按不到了，Tab 也只剩上面工具排上那一小格。它们摆进九宫格空出来的四个角，
      * 既补上键盘的缺，又不跟方向键抢正中间那一行。
      *
-     * 右上角原来是「删除」，现在换成「撤回」：删字键盘上那个退格键就能做，而撤回
-     * 没有别处可去。
-     *
-     * 1.0.87 起四个角换成图标：左上**撤回**、右上**退格**、左下**空格**、
-     * 右下**回车**（Tab 挪到下排、夹在空格和回车中间）。
+     * 右上角原来是「删除」，后来换成「撤回」，1.0.87 换成图标版「退格」；
+     * 现在按用户要求把那个「退格」和右列第四格的「全选」对调了 —— 他习惯删字键在
+     * 右边那一列，全选跟方向键挤在九宫格里反而不常用。
      */
     @Test
     public void 光标面板的四个角摆着键盘顶掉之后的四个键() throws Exception {
@@ -4055,14 +4106,14 @@ public class PinyinImeAndroidTest {
         layoutKeyboardArea(service);
 
         java.util.Map<String, int[]> bounds = service.keyboardAreaBoundsForTest();
-        for (String corner : new String[]{"撤回", "退格", "空格", "回车"}) {
+        for (String corner : new String[]{"撤回", "全选", "空格", "回车"}) {
             assertNotNull("四个角该有「" + corner + "」，实际：" + bounds.keySet(), bounds.get(corner));
         }
 
         int upY = centerY(bounds.get("↑"));
         int downY = centerY(bounds.get("↓"));
         // 上排两角和 ↑ 同一排，下排两角在 ↓ 下面那一排
-        for (String top : new String[]{"撤回", "退格"}) {
+        for (String top : new String[]{"撤回", "全选"}) {
             assertEquals("「" + top + "」该和 ↑ 同一排", upY, centerY(bounds.get(top)));
         }
         for (String bottom : new String[]{"空格", "回车"}) {
@@ -4072,9 +4123,15 @@ public class PinyinImeAndroidTest {
         }
         // 左角在中间那一列的左边，右角在右边
         assertTrue("撤回该在 ↑ 左边", centerX(bounds.get("撤回")) < centerX(bounds.get("↑")));
-        assertTrue("退格该在 ↑ 右边", centerX(bounds.get("退格")) > centerX(bounds.get("↑")));
+        assertTrue("全选该在 ↑ 右边", centerX(bounds.get("全选")) > centerX(bounds.get("↑")));
         assertTrue("空格该在 ↓ 左边", centerX(bounds.get("空格")) < centerX(bounds.get("↓")));
         assertTrue("回车该在 ↓ 右边", centerX(bounds.get("回车")) > centerX(bounds.get("↓")));
+        // 退格挪到了右列（原来摆全选那一格）：在回车的右边，而且比回车更高
+        assertTrue("退格该在右列，即回车的右边，实际 " + centerX(bounds.get("退格"))
+                        + " / 回车 " + centerX(bounds.get("回车")),
+                centerX(bounds.get("退格")) > centerX(bounds.get("回车")));
+        assertTrue("退格该在右列最下面一格，即比 ↓ 更靠下，实际 " + centerY(bounds.get("退格")),
+                centerY(bounds.get("退格")) > downY);
         // Tab 夹在空格和回车中间（用户明确要求）
         int tabX = centerX(bounds.get("Tab"));
         assertTrue("Tab 该在空格右边", tabX > centerX(bounds.get("空格")));
@@ -4290,7 +4347,8 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 1.0.87 起：右列四个是 粘贴/复制/剪切/全选，「替换」搬到顶栏了。
+     * 右列四个是 粘贴/复制/剪切/退格（「全选」和九宫格右角的退格对调过），
+     * 「替换」搬到顶栏了。
      */
     @Test
     public void 光标面板右列是剪贴四键_替换搬到顶栏() throws Exception {
@@ -4298,10 +4356,11 @@ public class PinyinImeAndroidTest {
         service.clickToolForTest("光标");
 
         List<String> labels = service.keyboardAreaLabelsForTest();
-        for (String expected : new String[]{"粘贴", "复制", "剪切", "全选"}) {
+        for (String expected : new String[]{"粘贴", "复制", "剪切", "退格"}) {
             assertTrue("光标面板右列该有「" + expected + "」：" + labels,
                     labels.contains(expected));
         }
+        assertTrue("「全选」该在九宫格右角：" + labels, labels.contains("全选"));
         assertFalse("「替换」搬到顶栏去了，不该再占键盘区一格：" + labels,
                 labels.contains("替换"));
 
