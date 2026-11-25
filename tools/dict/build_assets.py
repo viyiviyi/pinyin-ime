@@ -49,7 +49,12 @@ HAN = re.compile(r'[\u4e00-\u9fff]')
 # 词条最长几个字。CC-CEDICT 里有长到十九个字的条目，那种当词组看没有意义；
 # 保留到 6 是为了收下成语和「中华人民共和国」这类固定说法，再长的一次打不完。
 MAX_WORD_LEN = 6
-# 词库保留的词数上限
+# 词库保留的词数上限。
+#
+# 这个数只决定"常规词"收多少条；网络用语不走这条线（见下面的硬保底），
+# 否则怎么调档位都会被截掉 —— 候选池里词频上千的词有十几万条。
+# 保持 60000 还有一个理由：上限一抬，多出来的全是「赫哲语」「趋力」这种
+# 平时不会打的生僻词，它们会和常用词抢同一个拼音的候选位置。
 MAX_WORDS = 60000
 # 核心词表的保底词频
 CORE_FLOOR = 350
@@ -392,6 +397,35 @@ def load_core_words():
     return core
 
 
+def load_slang_words():
+    """
+    读网络用语词表，返回 [(词, 词频), ...]。
+
+    格式 `词<TAB>词频`，`#` 开头是注释。词频已经按档给好（见
+    build_slang_asset.py）：高频档 900、其余 300，都在两字词词频中位数
+    （一千出头）以下 —— 同音时排得上第一屏，但压不过日常词。
+    """
+    path = os.path.join(HERE, 'slang_words.txt')
+    out = []
+    if not os.path.exists(path):
+        return out
+    with io.open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.split('#')[0].strip()
+            if not line:
+                continue
+            parts = line.split('\t')
+            word = parts[0].strip()
+            if not (2 <= len(word) <= 4) or not all(HAN.match(c) for c in word):
+                continue
+            try:
+                freq = int(parts[1]) if len(parts) > 1 else 300
+            except ValueError:
+                freq = 300
+            out.append((word, max(1, freq)))
+    return out
+
+
 # --------------------------------------------------------- 拼音生成 ----
 def readings_of(word, char_readings):
     """给出一个词的所有可能拼音组合（多音字笛卡尔积，做了数量上限）。"""
@@ -548,11 +582,23 @@ def main():
         added += 1
     print('  核心词表：%d 个（补进词典里没有的 %d 个）' % (len(core_words), added))
 
+    # 网络用语：词典和通用词频表都偏书面，破防、绝绝子、显眼包这类基本收不到
+    # （实测抽样 46 个常见网络用语，词库里缺 14 个）。词表见 build_slang_asset.py。
+    #
+    # **不并进 word_freq**，单独放一张表，等截断之后再按字表过滤着补进去。
+    # 并进去的话它们会参与排序，把截断线附近的正词挤掉 —— 实测挤掉了带「淂」的
+    # 那条词，字表就少一个字，模型当场对不上。词典里已有的词条一律不覆盖。
+    slang = load_slang_words()
+    print('  网络用语词表：%d 条' % len(slang))
+
     # 按词频排序后截断。词频相同按词条本身排，保证每次构建结果一致。
     ranked = sorted(word_freq.items(), key=lambda kv: (-kv[1], kv[0]))
     if len(ranked) > MAX_WORDS:
         print('  超过上限，按词频截断：%d → %d' % (len(ranked), MAX_WORDS))
         ranked = ranked[:MAX_WORDS]
+
+    # 网络用语是**特意要的词**，不受词数上限管（理由见 slang 的合并处）。
+    # 但补回来的时候必须**按字过滤**，见下面 char_freq 之后那段。
 
     entries = []
     seen = set()
@@ -642,6 +688,43 @@ def main():
             bump(ch, CORE_FLOOR)
 
     char_count = 0
+
+    # 网络用语补回（截断之后，见上面 ranked 那一段）。**只补字表里已有的字**。
+    #
+    # 为什么卡这一条：模型的 token 表是拿词库里的字排出来的（Vocabulary.build），
+    # 往词库里塞一个从来没出现过的字（「又双叒叕」的叒、叕，「侘」这类），
+    # 字表就整体错位 —— 模型文件是按旧字表训练的，加载时 vocabHash 一对不上就直接
+    # 报错「改过词库但没重训模型」（实测加完网络用语，跑测试当场红在这里）。
+    # 重训代价太大，而这些生僻字对输入法本来就没什么用，所以带生字的词条直接不收。
+    slang_universe = set(char_freq)
+    for word, _ in ranked:
+        slang_universe.update(word)
+    # 已经在词库里的（词频表里排得上号的）不动；被截断线卡在外面的才补。
+    # 注意判据是"**写进去了**没有"，不是"词频表里有没有" —— CC-CEDICT 收了
+    # 「不明觉厉」「尬聊」这类词，但词频是 UNSEEN_FREQ（5），排在六万名以外，
+    # 早就被截掉了。按"词频表里有就跳过"来写的话，最该补的那批正好一条都补不上
+    # （实测就是这么漏的）。
+    rescued = skipped = 0
+    kept_words = set(word for word, _ in ranked)
+    for word, value in slang:
+        if word in kept_words:
+            continue
+        pinyins = word_pinyin.get(word) or readings_of(word, readings)
+        if not pinyins:
+            continue
+        if any(ch not in slang_universe for ch in word):
+            skipped += 1
+            continue
+        for pinyin in pinyins:
+            key = (pinyin, word)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append((pinyin, word, value))
+            rescued += 1
+    if slang:
+        print('  网络用语补回：%d 条（含生僻字跳过 %d 条）' % (rescued, skipped))
+
     for ch, freq in sorted(char_freq.items(), key=lambda item: -item[1]):
         for pinyin in readings[ch]:
             key = (pinyin, ch)

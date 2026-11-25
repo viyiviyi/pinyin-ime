@@ -102,6 +102,7 @@ pinyin-ime/
 |---|---|---|
 | 词条 + 拼音 | [CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cc-cedict)，12.5 万条 | CC BY-SA 4.0 |
 | 词频 | [rime-essay](https://github.com/rime/rime-essay)，44 万条 | LGPL-3.0 |
+| 网络用语 | [chinese-meme-dict](https://github.com/re-skylar/chinese-meme-dict)，1.08 万条，取其中纯汉字 2~4 字的词条 | CC BY 4.0（作者 sky + 楠） |
 | 汉字注音 | Unihan（kMandarin 主音） | Unicode License |
 | 预训练句子语料 | 中文维基百科 20231101 分片，23 万条 / 9350 万字符 | CC BY-SA 3.0 + GFDL |
 | 预训练口语句 | [Tatoeba](https://tatoeba.org/) 中文句子，7.9 万句 | CC BY 2.0 FR |
@@ -112,7 +113,7 @@ pinyin-ime/
 原始文件放在 `tools/dict/data/`，**不打进 APK**；进 APK 的是它们加工出来的
 `assets/pinyin.dict`、`assets/english-words.txt` 和 `assets/pinyin.model`。
 按 CC BY-SA 4.0 的要求，词库文件同样是 CC BY-SA 4.0；模型是从 CC BY-SA 3.0 的
-维基语料上训出来的，按同样条件署名。
+维基语料上训出来的，按同样条件署名。网络用语那一份按 CC BY 4.0 署名（见上表）。
 
 > **维基和 Tatoeba 是繁简混排的**（「曼聯」和「曼联」并存），合成语料时先做繁→简
 > 归一（映射从 CC-CEDICT 的繁简对照里抽），否则同一个字会拿到两个 token，字表被
@@ -2082,11 +2083,11 @@ JVM 实测（`RuntimeMemoryTest`，每次跑测试都会重新生成 `engine/bui
 
 | 部分 | 常驻 |
 |---|---|
-| 词库（67,066 条） | 26.1 MB |
+| 词库（72,817 条） | 29.3 MB |
 | 字表（7000 字） | 1.0 MB |
-| 模型权重（1,976,416 × float32） | 8.7 MB |
-| 音节树、候选池、各种索引 | 9.8 MB |
-| **合计** | **≈ 45.6 MB** |
+| 模型权重（4,472,416 × float32） | 20.5 MB |
+| 音节树、候选池、各种索引 | 11.8 MB |
+| **合计** | **≈ 61.1 MB** |
 
 模型小了六成，常驻跟着掉了 11 MB。**没有在线训练也就没有梯度缓冲**：以前那几块
 （合计约 2 KB）也没了。实测连着上屏 400 次，堆占用比刚加载多 **6.4 MB**，涨的

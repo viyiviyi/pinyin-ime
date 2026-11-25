@@ -30,15 +30,30 @@ Rime 输入法方案的"八股文"词频表，44 万行，每行 `词<TAB>频次
 
 只取词频数值，用来给 CC-CEDICT 的词条排序。
 
+网络用语（slang_words.txt，由 build_slang_asset.py 生成）
+--------------------------------------------------------
+中文网络梗词库，10808 条（词条 + 解释 + 出处）。
+仓库：https://github.com/re-skylar/chinese-meme-dict
+下载：curl -L https://raw.githubusercontent.com/re-skylar/chinese-meme-dict/main/data/memes.json \
+        -o tools-cache/slang-src/memes.json
+许可：Creative Commons Attribution 4.0 International (CC BY 4.0)
+      https://creativecommons.org/licenses/by/4.0/
+版权：sky（整理）+ 楠（分词），见该仓库 ATTRIBUTION.md
+
+只取**纯汉字、2~4 字**的词条（带字母/数字的如 yyds、栓Q 目前打不出来，
+5 字以上基本是句子），再加 build_slang_asset.py 里人工补的少量早期网络用语。
+生成：python tools/dict/build_slang_asset.py
+
 为什么不用《新华字典》《现代汉语词典》《成语词典》
 ------------------------------------------------
 那几部词典都是在版作品（商务印书馆等），数据不能内置进 APK 再分发。
-CC-CEDICT 和 rime-essay 的许可都允许再分发，代价是必须署名并附上许可声明 ——
-见仓库根目录 README 的"第三方数据与许可"一节。
+CC-CEDICT、rime-essay、chinese-meme-dict 的许可都允许再分发，代价是必须署名并附上
+许可声明 —— 见仓库根目录 README 的"第三方数据与许可"一节。
 
 怎么更新
 --------
-重新下载覆盖这两个文件，然后：
+重新下载覆盖这三个文件，然后：
 
+    python tools/dict/build_slang_asset.py
     python tools/dict/build_assets.py
     python tools/dict/pretrain.py
