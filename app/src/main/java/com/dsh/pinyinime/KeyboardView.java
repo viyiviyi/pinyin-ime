@@ -175,9 +175,17 @@ public class KeyboardView extends View {
          * 上滑需要换成别的字符。
          */
         final String englishLabel;
+        /**
+         * 英文模式下下滑换用的内容；null 表示"就出 {@link #downLabel}"。
+         *
+         * <p>只有 m 用得上：中文模式下滑给一个反引号（写 Markdown 的行内代码），
+         * 英文模式给三个（代码块的围栏）。这两个不是"同一个字符的两种宽度"，
+         * 宽度规则表达不出来，所以单开一个口子。
+         */
+        final String downEnglish;
 
         KeySpec(String label, String swipeLabel, String downLabel, float weight, int code,
-                int swipeCode, String englishLabel, int quoteKind) {
+                int swipeCode, String englishLabel, int quoteKind, String downEnglish) {
             this.label = label;
             this.swipeLabel = swipeLabel;
             this.downLabel = downLabel;
@@ -186,6 +194,13 @@ public class KeyboardView extends View {
             this.swipeCode = swipeCode;
             this.englishLabel = englishLabel;
             this.quoteKind = quoteKind;
+            this.downEnglish = downEnglish;
+        }
+
+        KeySpec(String label, String swipeLabel, String downLabel, float weight, int code,
+                int swipeCode, String englishLabel, int quoteKind) {
+            this(label, swipeLabel, downLabel, weight, code, swipeCode, englishLabel, quoteKind,
+                    null);
         }
 
         KeySpec(String label, String swipeLabel, String downLabel, float weight, int code,
@@ -227,13 +242,23 @@ public class KeyboardView extends View {
          */
         KeySpec withDown(String down) {
             return new KeySpec(label, swipeLabel, down, weight, code, swipeCode, englishLabel,
-                    quoteKind);
+                    quoteKind, downEnglish);
+        }
+
+        /**
+         * 照抄一份，加一个下滑字符，并指定它在英文模式下的输出。
+         *
+         * 用于"两个模式下的下滑压根不是同一个字符"的键（见 {@link #downEnglish}）。
+         */
+        KeySpec withDown(String down, String downInEnglish) {
+            return new KeySpec(label, swipeLabel, down, weight, code, swipeCode, englishLabel,
+                    quoteKind, downInEnglish);
         }
 
         /** 照抄一份，标记成引号键（值为 {@link #QUOTE_SINGLE} 或 {@link #QUOTE_DOUBLE}）。 */
         KeySpec withQuote(int kind) {
             return new KeySpec(label, swipeLabel, downLabel, weight, code, swipeCode,
-                    englishLabel, kind);
+                    englishLabel, kind, downEnglish);
         }
 
         /**
@@ -244,7 +269,7 @@ public class KeyboardView extends View {
          */
         KeySpec withWeight(float newWeight) {
             return new KeySpec(label, swipeLabel, downLabel, newWeight, code, swipeCode,
-                    englishLabel, quoteKind);
+                    englishLabel, quoteKind, downEnglish);
         }
     }
 
@@ -324,8 +349,11 @@ public class KeyboardView extends View {
                             .withQuote(QUOTE_DOUBLE),
                     new KeySpec("b", "：", 'b').withDown("："),
                     new KeySpec("n", "；", 'n').withDown("；"),
-                    // 顿号没有半角对应，也就没有"另一个宽度"可给，所以它没有下滑
-                    new KeySpec("m", "、", 'm'),
+                    // m 的下滑是反引号：中文模式给一个（写 Markdown 的行内代码），
+                    // 英文模式给三个（代码块的围栏）。顿号没有半角形，本来这里
+                    // 空着，正好给写代码的人用 —— 这也是唯一一个"两个模式下滑
+                    // 不是同一个字符"的键，见 KeySpec.downEnglish。
+                    new KeySpec("m", "、", 'm').withDown("`", "```"),
                     new KeySpec("⌫", 1.6f, CODE_BACKSPACE),
             },
             {
@@ -1371,9 +1399,12 @@ public class KeyboardView extends View {
             return english ? quoteOutputOf(key.spec.quoteKind)
                     : asciiQuote(key.spec.quoteKind);
         }
+        if (english && key.spec != null && key.spec.downEnglish != null) {
+            // 两个模式下的下滑压根不是同一个字符（目前只有 m 的反引号）
+            return key.spec.downEnglish;
+        }
         return english ? key.downLabel : toHalfWidth(key.downLabel);
     }
-
     // ------------------------------------------------------------ 引号 ----
 
     /**

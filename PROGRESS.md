@@ -16,8 +16,8 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.136**（`versionCode 137`） |
-| 测试 | **500 个**（engine 209 + Android 层 291），全绿 |
+| 当前版本 | **1.0.137**（`versionCode 138`） |
+| 测试 | **501 个**（engine 209 + Android 层 292），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
@@ -253,6 +253,20 @@ Jev 是决策模型：一次前向在「选项」位置上给出分布和**校�
   `DecisionHead.java`（7.6KB 源码），不需要额外的模型文件，也不增加 APK 体积。
 - **没做**：自动上屏没有接进界面。这是体验上的大改变（错一次要退格重来），
   等用户拍板阈值和开关。
+
+### 1.0.137：m 键下滑给反引号（中文一个、英文三个）
+
+用户要求：「m键在中文模式下滑输入`，英文模式下滑输入3个`」。
+
+1. 主键盘的 `m` 原来只有上滑（「、」），下滑空着。现在下滑补上：
+   **中文模式一个反引号**（写 Markdown 的行内代码）、**英文模式三个**（代码块围栏）。
+2. 这是唯一一个"两个模式的下滑压根不是同一个字符"的键，宽度规则（中文取半角、
+   英文取全角）表达不出来，所以给 `KeySpec` 加了 `downEnglish` 字段和
+   `withDown(down, downInEnglish)`，`swipeDownOutputOf` 在英文模式下优先用它。
+   其余键的 `downEnglish` 都是 null，行为不变。
+3. 键角提示跟着它走：`drawSwipeHints` 用的就是 `swipeDownOutputOf`，英文模式下
+   m 的右下角直接显示三个反引号（提示字号对三个字符会自动缩一号）。
+4. 补了一条真滑一次的断言：中文 `swipe:\``、英文 `swipe:\`\`\``。
 
 ### 1.0.136：网络用语词库接入默认词库
 

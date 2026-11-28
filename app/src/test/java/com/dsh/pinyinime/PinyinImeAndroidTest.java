@@ -1735,6 +1735,32 @@ public class PinyinImeAndroidTest {
      * 以前这里配的是半角「!」，而「!」没有全角对应可转，于是中文模式下滑出来还是
      * 半角 —— 整个字母排上找不到一个「！」，只能去符号页翻。
      */
+    /**
+     * m 的下滑，两个模式给的**不是同一个字符**：中文一个反引号（Markdown 行内代码），
+     * 英文三个（代码块围栏）。它不是"同一个字符的另一个宽度"，所以不走宽度规则，
+     * 而是 KeySpec.downEnglish 这个口子。
+     */
+    @Test
+    public void m键下滑给反引号() {
+        KeyboardView view = newKeyboard();
+        assertEquals("中文模式 m 下滑该是一个反引号", "`", view.shownSwipeDownForTest("m"));
+
+        view.setEnglish(true);
+        assertEquals("英文模式 m 下滑该是三个反引号", "```", view.shownSwipeDownForTest("m"));
+
+        // 真滑一次，确认送出去的就是这两个
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        view.setEnglish(false);
+        swipeDown(view, view.centerXForTest("m"), view.centerYForTest("m"));
+        assertEquals("swipe:`", events.get(0));
+
+        view.setEnglish(true);
+        swipeDown(view, view.centerXForTest("m"), view.centerYForTest("m"));
+        assertEquals("swipe:```", events.get(1));
+    }
+
     @Test
     public void 中文模式能打出全角感叹号() {
         KeyboardView view = newKeyboard();
