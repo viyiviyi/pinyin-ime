@@ -1793,8 +1793,8 @@ public class KeyboardView extends View {
      *
      * 顺序不能反，而且要用 downKey（这根手指按下时那个键）而不是它现在所在的键：
      * 手指一滑就会跑出按键的上下范围，如果拿"当前位置的键"去判，那多半已经是别的行
-     * 甚至 null 了，滑动永远判不出来。横向也得还在这个键的范围内 —— 往旁边拖是
-     * "改主意"，不是滑动。
+     * 甚至 null 了，滑动永远判不出来。横向也得还在这个键的范围内 —— 往旁边拖不算
+     * 滑动，那次按下也就作废（见 {@link #settleFinger}）。
      */
     private void trackFinger(Finger finger, float x, float y) {
         Key down = finger.downKey;
@@ -1890,12 +1890,21 @@ public class KeyboardView extends View {
                 flipQuote(quoted);
             }
         } else if (!finger.repeated) {
-            // 普通按下：出这根手指最后落在的那个键。
-            // 横向或纵向挪到别的键都是"改主意了"，挪到哪个键就出哪个 ——
-            // 滑动在上面已经拦掉了，走不到这里。
+            // 普通按下：只出**按下时那个键**。
+            //
+            // 用户的口径：滑动开始的那个键如果没有任何滑动动作被触发，那也不能去
+            // 触发手指最后停在哪儿的那个键 —— 手指在键盘上滑过去、停在别的键上
+            // 松手，那是一次误触，不该凭空多打一个字。以前这里出的是 pressedKey
+            // （"改主意"），真实体验就是滑走之后多出一个字。
+            //
+            // 落在键与键之间的缝里（pressedKey 为 null）仍然算按下那个键：快速连点
+            // 时手指落点本来就散，缝里抬手不该白点。
             //
             // 长按连发过的就不再补这一下，否则每次松手都会多删一个。
-            fire(finger.pressedKey == null ? down : finger.pressedKey);
+            if (finger.pressedKey != null && finger.pressedKey != down) {
+                return;
+            }
+            fire(down);
         }
     }
 

@@ -242,8 +242,15 @@ public class PinyinImeAndroidTest {
         assertEquals("space", events.get(2));
     }
 
+    /**
+     * 手指滑到别的键上再松手，**什么都不该出**。
+     *
+     * 以前这里是"改主意"：按下 q、划到空格上松手，就按空格。用户的真实体验是
+     * 误触 —— 手指在键盘上蹭过去，停在别的键上抬手，就凭空多打一个字。他的口径是：
+     * 滑动开始那个键没有滑动动作被触发，那也不能触发最后停的那个键。
+     */
     @Test
-    public void 手指划到别的键上松开会按那个键() {
+    public void 手指划到别的键上松手什么都不出() {
         KeyboardView view = new KeyboardView(app());
         view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
@@ -252,7 +259,7 @@ public class PinyinImeAndroidTest {
         List<String> events = new ArrayList<>();
         view.setListener(new RecordingListener(events));
 
-        // 在 q 上按下，划到空格上再松开：这是"改主意",应该按空格
+        // 在 q 上按下，划到空格上再松开：q 没有"往上滑到空格"这种动作，这一下作废
         float qx = view.centerXForTest("q");
         float qy = view.centerYForTest("q");
         float sx = view.centerXForTest("空格");
@@ -261,7 +268,38 @@ public class PinyinImeAndroidTest {
         view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, qx, qy, 0));
         view.dispatchTouchEvent(MotionEvent.obtain(t, t + 30, MotionEvent.ACTION_MOVE, sx, sy, 0));
         view.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, sx, sy, 0));
-        assertEquals("space", events.get(0));
+        assertTrue("滑到别的键上松手不该出字，实际：" + events, events.isEmpty());
+
+        // 同一排横着滑也一样：a 按下、滑到 s 松手，不出 s
+        float ax = view.centerXForTest("a");
+        float ay = view.centerYForTest("a");
+        float dx = view.centerXForTest("s");
+        float dy = view.centerYForTest("s");
+        long t2 = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t2, t2, MotionEvent.ACTION_DOWN, ax, ay, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t2, t2 + 30, MotionEvent.ACTION_MOVE, dx, dy, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t2, t2 + 60, MotionEvent.ACTION_UP, dx, dy, 0));
+        assertTrue("横着划到隔壁键上也不该出字，实际：" + events, events.isEmpty());
+    }
+
+    /** 在键里按下、手指原地抖一下（没挪出这个键），照常出这个键。 */
+    @Test
+    public void 键内抖动仍然出这个键() {
+        KeyboardView view = new KeyboardView(app());
+        view.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, 1080, view.getMeasuredHeight());
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+
+        float x = view.centerXForTest("g");
+        float y = view.centerYForTest("g");
+        long t = SystemClock.uptimeMillis();
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 20, MotionEvent.ACTION_MOVE, x + 4, y + 3, 0));
+        view.dispatchTouchEvent(MotionEvent.obtain(t, t + 40, MotionEvent.ACTION_UP, x + 4, y + 3, 0));
+        assertEquals("letter:g", events.get(0));
     }
 
     @Test
