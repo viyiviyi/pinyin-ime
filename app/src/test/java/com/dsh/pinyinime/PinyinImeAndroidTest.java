@@ -6493,21 +6493,23 @@ public class PinyinImeAndroidTest {
     }
 
     /**
-     * 符号页底下那三个键换成表情入口，回到字母页换回修饰键。
+     * 符号页底下把 Alt / Shift 换成表情入口，**最左边的 Ctrl 不动**。
      *
-     * 用户的口径是"符号键盘界面下方的 ctrl、alt、shift 换成 Emoji、颜文字、表情包"。
-     * 实现上六个键都常驻同一条里，靠可见性切换 —— 这条钉的就是切换真的发生了。
+     * 用户的口径是"符号键盘界面下方的 ctrl、alt、shift 换成 Emoji、颜文字、表情包"，
+     * 下一轮改成"不要表情包功能，且符号界面最左边的 ctrl 键保持不变"。所以现在
+     * 符号页是 Ctrl / Emoji / 颜文字 / 剪贴板 / 粘贴，回到字母页恢复成
+     * Ctrl / Alt / Shift / 剪贴板 / 粘贴。
      */
     @Test
-    public void 符号页底部三个键换成表情入口() throws Exception {
+    public void 符号页底部只换掉Alt和Shift() throws Exception {
         PinyinInputMethod service = startService();
 
         assertEquals("字母页该是修饰键", java.util.Arrays.asList("Ctrl", "Alt", "Shift", "剪贴板", "粘贴"),
                 service.visibleModifiersForTest());
 
         service.keyboardForTest().setPage(KeyboardView.PAGE_GRID);
-        assertEquals("符号页该换成三个表情入口",
-                java.util.Arrays.asList("Emoji", "颜文字", "表情包", "剪贴板", "粘贴"),
+        assertEquals("符号页：Ctrl 留着，Alt/Shift 换成两个表情入口",
+                java.util.Arrays.asList("Ctrl", "Emoji", "颜文字", "剪贴板", "粘贴"),
                 service.visibleModifiersForTest());
 
         service.keyboardForTest().setPage(KeyboardView.PAGE_LETTERS);
@@ -6516,9 +6518,9 @@ public class PinyinImeAndroidTest {
                 service.visibleModifiersForTest());
     }
 
-    /** 三个表情入口各开各的面板，面板标题也跟着换。 */
+    /** 两个表情入口各开各的面板。表情包那个面板已经按用户要求删掉了。 */
     @Test
-    public void 三个表情入口各开一个面板() throws Exception {
+    public void 两个表情入口各开一个面板() throws Exception {
         PinyinInputMethod service = startService();
         service.keyboardForTest().setPage(KeyboardView.PAGE_GRID);
 
@@ -6531,11 +6533,10 @@ public class PinyinImeAndroidTest {
         bar.findViewWithTag("panelKaomoji").performClick();
         assertEquals("kaomoji", service.activePanelForTest());
 
-        bar.findViewWithTag("panelSticker").performClick();
-        assertEquals("sticker", service.activePanelForTest());
+        assertNull("表情包入口该已经删掉", bar.findViewWithTag("panelSticker"));
     }
 
-    /** Emoji 面板里真有格子，末尾那个「＋」在颜文字 / 表情包面板里都在。 */
+    /** Emoji 面板里真有格子，颜文字面板末尾那个「＋」在。 */
     @Test
     public void 表情面板里有内容() throws Exception {
         PinyinInputMethod service = startService();
@@ -6550,9 +6551,6 @@ public class PinyinImeAndroidTest {
         bar.findViewWithTag("panelKaomoji").performClick();
         assertNotNull("颜文字面板该有格子", service.findInKeyboardAreaForTest("kaomojiItem"));
         assertNotNull("颜文字面板末尾该有「＋」", service.findInKeyboardAreaForTest("kaomojiAdd"));
-
-        bar.findViewWithTag("panelSticker").performClick();
-        assertNotNull("表情包面板末尾该有「＋」", service.findInKeyboardAreaForTest("stickerAdd"));
     }
 
     /** 逗号下滑：中文模式半角逗号，英文模式全角逗号。 */

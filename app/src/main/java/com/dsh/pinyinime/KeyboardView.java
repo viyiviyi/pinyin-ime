@@ -2333,9 +2333,10 @@ public class KeyboardView extends View {
     /**
      * 换页之后通知外面。
      *
-     * 输入法要靠它把底部那三个修饰键换成 Emoji / 颜文字 / 表情包（用户的口径：
-     * 符号页下方不要 Ctrl/Alt/Shift）。做成一个可空的回调而不是往 Listener 接口里
-     * 加方法 —— 那个接口有十几个实现（大量测试各建各的），加一次方法就得改一遍。
+     * 输入法要靠它把底部那三格换成 Emoji / 颜文字（用户的口径：符号页下方
+     * Alt/Shift 让位给表情入口，最左边的 Ctrl 不动）。做成一个可空的回调而不是往
+     * Listener 接口里加方法 —— 那个接口有十几个实现（大量测试各建各的），加一次
+     * 方法就得改一遍。
      */
     private Runnable pageChangedListener;
 

@@ -16,8 +16,8 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.139**（`versionCode 140`） |
-| 测试 | **511 个**（engine 209 + Android 层 302），全绿 |
+| 当前版本 | **1.0.140**（`versionCode 141`） |
+| 测试 | **509 个**（engine 209 + Android 层 300），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
@@ -253,6 +253,21 @@ Jev 是决策模型：一次前向在「选项」位置上给出分布和**校�
   `DecisionHead.java`（7.6KB 源码），不需要额外的模型文件，也不增加 APK 体积。
 - **没做**：自动上屏没有接进界面。这是体验上的大改变（错一次要退格重来），
   等用户拍板阈值和开关。
+
+### 1.0.140：删掉表情包面板，符号页最左边的 Ctrl 保持不动
+
+用户：「那不要这个表情包功能，且在符号界面最左边的 ctrl 键保持不变。」
+
+1. **表情包整块删掉**：面板、`StickerPickActivity`、`StickerProvider`（连同清单里的
+   activity/provider 声明）、`EmojiStore` 里那套图片读写、`commitContent` 插入
+   （以及"不支持就放剪贴板"的退路）、相册选图、缩略图解码 —— 全部移除。
+   Emoji / 颜文字两个面板保留。
+2. **修饰键条在符号页现在是 `Ctrl / Emoji / 颜文字 / 剪贴板 / 粘贴`**：只把 Alt、Shift
+   两格让出来，Ctrl 常显。回字母页恢复成 `Ctrl / Alt / Shift / 剪贴板 / 粘贴`。
+   实现上是把 `ctrlKeyView` 的可见性固定为显示，只切 alt/shift 与两个表情键。
+3. 测试跟着改：原来断言符号页是「Emoji/颜文字/表情包」的那条改成「Ctrl/Emoji/颜文字」，
+   并加了一条「表情包入口该已经删掉」（`panelSticker` 找不到）；`EmojiStoreTest` 里
+   表情包的三条断言删掉。净减 2 个测试。
 
 ### 1.0.139：逗号下滑、候选栏上箭头、符号页补齐、符号页下方换成表情面板
 
