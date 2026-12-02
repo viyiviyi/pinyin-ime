@@ -16,8 +16,8 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.138**（`versionCode 139`） |
-| 测试 | **502 个**（engine 209 + Android 层 293），全绿 |
+| 当前版本 | **1.0.139**（`versionCode 140`） |
+| 测试 | **511 个**（engine 209 + Android 层 302），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
 | 最新提交 | 见 `git log -1`，tag 跟版本号同名 |
@@ -253,6 +253,41 @@ Jev 是决策模型：一次前向在「选项」位置上给出分布和**校�
   `DecisionHead.java`（7.6KB 源码），不需要额外的模型文件，也不增加 APK 体积。
 - **没做**：自动上屏没有接进界面。这是体验上的大改变（错一次要退格重来），
   等用户拍板阈值和开关。
+
+### 1.0.139：逗号下滑、候选栏上箭头、符号页补齐、符号页下方换成表情面板
+
+用户四条：逗号下滑缺半角符号；候选栏左右箭头中间加上箭头；符号页符号不完整；
+符号页下方的 Ctrl/Alt/Shift 换成 Emoji / 颜文字 / 表情包（后两个可自己添加）。
+
+1. **逗号下滑**补上它的半角形：中文模式出 `,`、英文模式出 `，`。右下角的提示
+   跟着出现（它和上滑的「123」不是同一个字符的两种宽度，属于"猜不出来"那一类）。
+2. **候选栏 ← ↑ →**：↑ 发 DPAD_UP，和左右箭头共用 `sendCursorKey` —— 修饰键
+   点亮时同样带 metaState、按住同样连发。原来那个按 ±1 走的 `moveCursor(int)` 换成
+   直接收键码，省得再猜方向。
+3. **符号页补齐**：九类全部加厚（英文 32 个维持原样），从每类二十个变成 30~50 个：
+   中文补到全套全角标点，括号补到各宽度成对，数学补集合/几何/逻辑，箭头补双向和
+   长箭头，序号补到 ⑳ / ⒑ / ㈩，特殊补星形、天气、音乐。加断言守住"每类 >= 30"。
+4. **符号页下方换成三个表情入口**：六个键常驻修饰键条，靠可见性切换 —— 字母页是
+   Ctrl/Alt/Shift，符号页换成 Emoji/颜文字/表情包（`refreshModifierKeys`，由
+   `KeyboardView.setOnPageChanged` 这个可空回调触发；没往 Listener 接口里加方法，
+   那个接口有十几个测试实现，加一次方法就得全改）。测试辅助方法改成"只数露着的"。
+5. **三个面板**：
+   - Emoji：内置 200 个，点一下上屏，面板不关（连着挑几个是常态）。
+   - 颜文字：内置 42 条 + 自己加的，末尾一格「＋」进 `KaomojiEditActivity`（独立
+     Activity，因为输入法窗口里的 EditText 拿不到焦点、画不出系统光标）。
+   - 表情包：从相册选图（`StickerPickActivity`），复制进 filesDir/stickers，缩略图按
+     2 的幂抽采样解码（一屏几十张直接 decode 会 OOM）。点击用
+     `InputConnection.commitContent` + 自建 `StickerProvider`（exported=false，
+     靠那一次 URI 授权放行）；输入框不认图片时退成"放到剪贴板"并提示。
+   - 数据都在 `EmojiStore`（一行一条的自拼转义格式，没引 JSON 库）。
+6. 从选图 / 加颜文字那两个界面回来时靠 `onWindowShown` 重铺一次面板 —— 那两个界面
+   写库之后就关掉，不往回传结果。
+
+**没做**：长按删除已加的表情包/颜文字（用户只提了"可以自己添加"，删除留到下一轮，
+免得再引一套确认弹窗——输入法窗口里不能用普通 AlertDialog）。
+
+**没验真机**：手机当时在锁屏，UI 没法点。结构靠 Robolectric 断言（302 个 Android
+测试全绿），真机需要解锁后再看这三个面板。
 
 ### 1.0.138：滑走之后松手不再触发停下的那个键
 

@@ -1,16 +1,21 @@
 package com.dsh.pinyinime;
 
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
+import android.net.Uri;
+import android.os.Build;
 import android.inputmethodservice.InputMethodService;
 import android.os.Handler;
 import android.os.Looper;
@@ -30,6 +35,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputContentInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -217,6 +223,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final int PANEL_SETTINGS = 1;
     private static final int PANEL_CURSOR = 2;
     private static final int PANEL_CLIPBOARD = 3;
+    private static final int PANEL_EMOJI = 4;
+    private static final int PANEL_KAOMOJI = 5;
+    private static final int PANEL_STICKER = 6;
 
     /** 候选栏上给实际候选词打的标记，用来和工具按钮区分开。 */
     private static final String TAG_CANDIDATE = "candidate";
@@ -427,6 +436,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private ModifierKeyView clipboardKeyView;
     /** 底部那一条最右边那个"粘贴"键。作用在输入框上，和剪贴板面板里那个同义。 */
     private ModifierKeyView pasteKeyView;
+    /**
+     * 符号页时代替 Ctrl / Alt / Shift 的三个表情入口。
+     *
+     * 六个键都常驻在修饰键条里，靠 {@link #refreshModifierKeys} 按当前键盘页切换
+     * 显示哪三个 —— 换视图比重建控件省事，也不会把"点亮"状态搞丢。
+     */
+    private ModifierKeyView emojiKeyView;
+    private ModifierKeyView kaomojiKeyView;
+    private ModifierKeyView stickerKeyView;
 
     /**
      * 替换浮层：两个输入框（查找 / 替换为）加底下那排 返回、替换。
@@ -834,6 +852,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         keyboardArea.setOrientation(LinearLayout.VERTICAL);
         keyboard = new KeyboardView(this);
         keyboard.setListener(this);
+        // 换页（字母 ↔ 数字符号）时把底部那三个键换掉：符号页要表情入口
+        keyboard.setOnPageChanged(this::refreshModifierKeys);
         keyboard.setTheme(theme);
         keyboard.setHeightScale(keyboardHeight);
         keyboardArea.addView(keyboard, new LinearLayout.LayoutParams(
@@ -868,8 +888,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         addWithWeight(modifierBar, ctrlKeyView, 1f);
         addWithWeight(modifierBar, altKeyView, 1f);
         addWithWeight(modifierBar, shiftKeyView, 1f);
+        // 符号页专用那三个：用户的要求是"符号页下方把 Ctrl/Alt/Shift 换成表情入口"。
+        // 三个都常驻、默认藏起来，由 refreshModifierKeys 按键盘页切换 —— 位置紧跟在
+        // 那三个修饰键后面，这样隐藏之后它们正好顶在最左边，顺序和用户看到的
+        // 「Ctrl Alt Shift」一一对应。
+        emojiKeyView = modifierKey("Emoji", "panelEmoji", -1);
+        emojiKeyView.setOnClickListener(v -> showPanel(PANEL_EMOJI));
+        addWithWeight(modifierBar, emojiKeyView, 1f);
+        kaomojiKeyView = modifierKey("颜文字", "panelKaomoji", -1);
+        kaomojiKeyView.setOnClickListener(v -> showPanel(PANEL_KAOMOJI));
+        addWithWeight(modifierBar, kaomojiKeyView, 1f);
+        stickerKeyView = modifierKey("表情包", "panelSticker", -1);
+        stickerKeyView.setOnClickListener(v -> showPanel(PANEL_STICKER));
+        addWithWeight(modifierBar, stickerKeyView, 1f);
         addWithWeight(modifierBar, clipboardKeyView, 1f);
         addWithWeight(modifierBar, pasteKeyView, 1f);
+        refreshModifierKeys();
         // 每个键左右留条缝，不然圆角背景会连成一条
         for (int i = 0; i < modifierBar.getChildCount(); i++) {
             View child = modifierBar.getChildAt(i);
@@ -943,6 +977,21 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 切到别的输入法也算"这一轮结束"，学到的东西得跟着落盘
         saveModelDelta();
         super.onFinishInput();
+    }
+
+    /**
+     * 输入法窗口重新露出来的时候。
+     *
+     * <p>唯一要管的事：从「选图当表情包」「添加颜文字」那两个界面回来之后，面板上
+     * 还是旧内容 —— 那两个界面把数据写进了 EmojiStore 然后自己关掉，不会往回传结果。
+     * 这里整块重铺一次，新加的东西才看得见。
+     */
+    @Override
+    public void onWindowShown() {
+        super.onWindowShown();
+        if (activePanel == PANEL_STICKER || activePanel == PANEL_KAOMOJI) {
+            showPanel(activePanel);
+        }
     }
 
     @Override
@@ -1786,6 +1835,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             case PANEL_CLIPBOARD:
                 // 标题跟着视图走：翻的是收藏还是历史，一眼看得出来
                 return clipboardShowingFavorites ? "收藏" : "剪贴板";
+            case PANEL_EMOJI:
+                return "Emoji";
+            case PANEL_KAOMOJI:
+                return "颜文字";
+            case PANEL_STICKER:
+                return "表情包";
             default:
                 return "";
         }
@@ -1951,8 +2006,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 光标是**开面板**的开关，和它们不是一类，摆在一排的最后（"收起键盘"前面）。
         // 开面板的和不开面板的混在一起，最容易点错的就是"想挪光标却开了面板"。
         addToolButton(toolButton("Tab", v -> sendKey(KeyEvent.KEYCODE_TAB)));
-        addToolButton(arrowToolButton("←", -1));
-        addToolButton(arrowToolButton("→", 1));
+        addToolButton(arrowToolButton("←", KeyEvent.KEYCODE_DPAD_LEFT));
+        // 上箭头夹在左右中间：三个方向键是一组，拆开摆用户就得转头找
+        addToolButton(arrowToolButton("↑", KeyEvent.KEYCODE_DPAD_UP));
+        addToolButton(arrowToolButton("→", KeyEvent.KEYCODE_DPAD_RIGHT));
         addToolButton(iconToolButton(ImeIcons.CURSOR, "光标",
                 v -> showPanel(PANEL_CURSOR)));
         addToolButton(iconToolButton(ImeIcons.HIDE_KEYBOARD, "收起键盘",
@@ -2140,9 +2197,14 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 整段接管，DOWN 就立刻触发一次，行为上仍然等于"点一下移一格"。
      * contentDescription 照旧由 {@link #toolButton} 设好，无障碍和测试都靠它认键。
      */
-    private View arrowToolButton(String label, int direction) {
+    /**
+     * 候选栏上的方向键：← ↑ →。
+     *
+     * @param keyCode 要发给输入框的方向键（DPAD_LEFT / DPAD_UP / DPAD_RIGHT）
+     */
+    private View arrowToolButton(String label, int keyCode) {
         View view = toolButton(label, null);
-        view.setOnTouchListener(new RepeatTouch(() -> moveCursor(direction)));
+        view.setOnTouchListener(new RepeatTouch(() -> sendCursorKey(keyCode)));
         return view;
     }
 
@@ -2360,6 +2422,15 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 break;
             case PANEL_CLIPBOARD:
                 content = buildClipboardPanel();
+                break;
+            case PANEL_EMOJI:
+                content = buildEmojiPanel();
+                break;
+            case PANEL_KAOMOJI:
+                content = buildKaomojiPanel();
+                break;
+            case PANEL_STICKER:
+                content = buildStickerPanel();
                 break;
             default:
                 content = keyboard;
@@ -3502,6 +3573,220 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         return wrapToKeyboardHeight(panel);
     }
 
+    // ------------------------------------------------------ 表情面板 ----
+
+    /**
+     * Emoji 面板：内置的一组，点一下上屏。
+     *
+     * <p>面板**不关**：连着挑几个表情是常态，每挑一个就退回键盘会烦死人。
+     */
+    private View buildEmojiPanel() {
+        List<View> cells = new ArrayList<>();
+        for (String emoji : EmojiStore.emoji()) {
+            TextView cell = panelCell(emoji, 20);
+            cell.setTag("emojiItem");
+            cell.setContentDescription(emoji);
+            cell.setOnClickListener(v -> commitText(emoji));
+            cells.add(cell);
+        }
+        return panelWithGrid(cells, 8);
+    }
+
+    /**
+     * 颜文字面板：内置的 + 自己加的，末尾一格「＋」去添加。
+     *
+     * <p>自己加的那几条排在后面 —— 内置的是"随时找得到的一组"，用户加的是补充。
+     */
+    private View buildKaomojiPanel() {
+        List<View> cells = new ArrayList<>();
+        for (String text : EmojiStore.kaomoji(this)) {
+            TextView cell = panelCell(text, 13);
+            cell.setTag("kaomojiItem");
+            cell.setContentDescription(text);
+            cell.setOnClickListener(v -> commitText(text));
+            cells.add(cell);
+        }
+        TextView add = panelCell("＋", 18);
+        add.setTag("kaomojiAdd");
+        add.setContentDescription("添加颜文字");
+        add.setOnClickListener(v -> KaomojiEditActivity.launch(this));
+        cells.add(add);
+        return panelWithGrid(cells, 5);
+    }
+
+    /**
+     * 表情包面板：私有目录里的图片缩略图，末尾一格「＋」去相册挑。
+     *
+     * <p>插图和文字走的是两条路：文字用 commitText，图片要 commitContent（见
+     * {@link #insertSticker}）。
+     */
+    private View buildStickerPanel() {
+        List<View> cells = new ArrayList<>();
+        for (File file : EmojiStore.stickers(this)) {
+            View cell = stickerCell(file);
+            cells.add(cell);
+        }
+        TextView add = panelCell("＋", 18);
+        add.setTag("stickerAdd");
+        add.setContentDescription("添加表情包");
+        add.setOnClickListener(v -> {
+            Intent intent = new Intent(this, StickerPickActivity.class);
+            // 调用方是服务，不是 Activity
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        });
+        cells.add(add);
+        return panelWithGrid(cells, 5);
+    }
+
+    /** 一格表情包：缩略图铺满，圆角裁切。 */
+    private View stickerCell(File file) {
+        ImageView image = new ImageView(this);
+        image.setTag("stickerItem");
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        image.setContentDescription("表情包");
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelKey);
+        bg.setCornerRadius(dp(8));
+        image.setBackground(bg);
+        // 让圆角真的把图片裁掉（API 21 起可用）
+        image.setClipToOutline(true);
+        Bitmap thumb = thumbnail(file);
+        if (thumb != null) {
+            image.setImageBitmap(thumb);
+        }
+        image.setOnClickListener(v -> insertSticker(file));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(56), 1f);
+        params.setMargins(dp(2), dp(2), dp(2), dp(2));
+        image.setLayoutParams(params);
+        return image;
+    }
+
+    /**
+     * 解码一张缩略图。
+     *
+     * <p>表情包是用户从相册挑的，动辄几千万像素；直接 decode 一屏几十张会 OOM，
+     * 所以先只读尺寸、按 2 的幂抽采样再解一次。
+     */
+    private Bitmap thumbnail(File file) {
+        try {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+            int sample = 1;
+            while (options.outWidth / (sample * 2) >= 96) {
+                sample *= 2;
+            }
+            options.inJustDecodeBounds = false;
+            options.inSampleSize = sample;
+            return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+        } catch (OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /** 把图片插进输入框；这个输入框不认图片时退成"放到剪贴板"。 */
+    private void insertSticker(File file) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) {
+            return;
+        }
+        Uri uri = StickerProvider.uriFor(file);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+            try {
+                InputContentInfo info = new InputContentInfo(uri,
+                        new ClipDescription("表情包", new String[]{"image/*"}));
+                // 0x1 = INPUT_CONTENT_GRANT_READ_URI_PERMISSION：接收方靠它临时获得
+                // 读这个 content URI 的权限（没有这个标志它打不开图）
+                if (ic.commitContent(info, 0x1, null)) {
+                    return;
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "commitContent 失败", e);
+            }
+        }
+        try {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newUri(getContentResolver(), "表情包", uri));
+                Toast.makeText(this, "这个输入框不接受图片，已经把它放到剪贴板", Toast.LENGTH_SHORT).show();
+                return;
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "图片放剪贴板失败", e);
+        }
+        Toast.makeText(this, "这个输入框不接受图片", Toast.LENGTH_SHORT).show();
+    }
+
+    /** 面板底色 + 内边距，等下往里塞一个可滚动的格子区。 */
+    private LinearLayout emojiPanelFrame() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(theme.panelBackground);
+        panel.setPadding(dp(8), dp(8), dp(8), dp(8));
+        return panel;
+    }
+
+    /** 把一堆格子按每行 columns 个铺满面板，多的在里面滚动。 */
+    private View panelWithGrid(List<View> cells, int columns) {
+        LinearLayout panel = emojiPanelFrame();
+        panel.addView(gridScroll(cells, columns), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return wrapToKeyboardHeight(panel);
+    }
+
+    private ScrollView gridScroll(List<View> cells, int columns) {
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout row = null;
+        for (int i = 0; i < cells.size(); i++) {
+            if (i % columns == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                grid.addView(row, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+            View cell = cells.get(i);
+            if (cell.getLayoutParams() == null) {
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(48), 1f);
+                params.setMargins(dp(2), dp(2), dp(2), dp(2));
+                cell.setLayoutParams(params);
+            }
+            row.addView(cell);
+        }
+        // 最后一行不满就补空位，格子宽度才不会被拉得不一样
+        if (row != null) {
+            int remainder = cells.size() % columns;
+            if (remainder != 0) {
+                for (int i = remainder; i < columns; i++) {
+                    View spacer = new View(this);
+                    spacer.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1f));
+                    row.addView(spacer);
+                }
+            }
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(grid, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return scroll;
+    }
+
+    /** 面板里的一格：和 {@link #panelKey} 同一个外观，只是字号和内容由调用方定。 */
+    private TextView panelCell(String text, int sizeSp) {
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
+        view.setTextColor(theme.panelText);
+        view.setSingleLine(true);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(dp(2), dp(2), dp(2), dp(2));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(theme.panelKey);
+        bg.setCornerRadius(dp(8));
+        view.setBackground(bg);
+        return view;
+    }
+
     // ------------------------------------------------------ 剪贴板长按菜单 ----
 
     /**
@@ -4140,6 +4425,30 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 剪贴板和粘贴不参与粘滞，就是两个普通按钮
         stylePlainKey(clipboardKeyView);
         stylePlainKey(pasteKeyView);
+        stylePlainKey(emojiKeyView);
+        stylePlainKey(kaomojiKeyView);
+        stylePlainKey(stickerKeyView);
+    }
+
+    /**
+     * 修饰键条按当前键盘页换那三个键：字母页是 Ctrl/Alt/Shift，符号页是表情入口。
+     *
+     * 六个键一直都在条里，只切换显示 —— 换视图比重建控件省事，也不会把修饰键的
+     * "点亮 / 持续"状态弄丢（那两个状态存在字段里，重建之后还得再刷一遍）。
+     */
+    private void refreshModifierKeys() {
+        if (modifierBar == null) {
+            return;
+        }
+        boolean gridPage = keyboard != null && keyboard.page() == KeyboardView.PAGE_GRID;
+        int modifiers = gridPage ? View.GONE : View.VISIBLE;
+        int panels = gridPage ? View.VISIBLE : View.GONE;
+        ctrlKeyView.setVisibility(modifiers);
+        altKeyView.setVisibility(modifiers);
+        shiftKeyView.setVisibility(modifiers);
+        emojiKeyView.setVisibility(panels);
+        kaomojiKeyView.setVisibility(panels);
+        stickerKeyView.setVisibility(panels);
     }
 
     /**
@@ -4715,9 +5024,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 就等于白按了，还得回头去用光标面板那个"选择"开关。
      *
      * 发完跟字母键一样把"点亮"清掉（持续长按不清，见 {@link #clearModifiers}）。
+     *
+     * 上箭头走的是同一个口子：它同样是把一个方向键连同修饰位送给输入框，只是换了个
+     * 键码（DPAD_UP，光标上移一行）。
      */
-    private void moveCursor(int direction) {
-        int keyCode = direction < 0 ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
+    private void sendCursorKey(int keyCode) {
         int meta = modifierMeta();
         if (meta == 0) {
             sendKey(keyCode);
@@ -5454,6 +5765,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
                 return "cursor";
             case PANEL_CLIPBOARD:
                 return "clipboard";
+            case PANEL_EMOJI:
+                return "emoji";
+            case PANEL_KAOMOJI:
+                return "kaomoji";
+            case PANEL_STICKER:
+                return "sticker";
             default:
                 return "keyboard";
         }
@@ -5797,6 +6114,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         for (int i = 0; i < modifierBar.getChildCount(); i++) {
             View child = modifierBar.getChildAt(i);
+            // 只算露着的：Ctrl/Alt/Shift 和三个表情入口常驻同一条里，靠可见性切换
+            if (child.getVisibility() != View.VISIBLE) {
+                continue;
+            }
             if (child instanceof TextView) {
                 out.add(((TextView) child).getText().toString());
             }
@@ -5817,6 +6138,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         for (int i = 0; i < modifierBar.getChildCount(); i++) {
             View child = modifierBar.getChildAt(i);
+            if (child.getVisibility() != View.VISIBLE) {
+                continue;
+            }
             if (!(child instanceof TextView)) {
                 continue;
             }

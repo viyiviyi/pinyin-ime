@@ -2009,7 +2009,7 @@ public class PinyinImeAndroidTest {
         // 这几个下滑出的不是上滑的另一个宽度，必须写出来。
         // h 上滑是 &、下滑是破折号，x 上滑是 -、下滑是下划线，z 上滑是 +、下滑是 =，
         // 都不是"另一个宽度"，猜不出来。
-        for (String key : new String[]{"o", "p", "x", "f", "g", "j", "h", "z"}) {
+        for (String key : new String[]{"o", "p", "x", "f", "g", "j", "h", "z", "，"}) {
             assertTrue("「" + key + "」的下滑提示该写出来（下滑是「"
                             + view.shownSwipeDownForTest(key) + "」，上滑是「"
                             + view.shownSwipeForTest(key) + "」）",
@@ -2018,7 +2018,7 @@ public class PinyinImeAndroidTest {
 
         // 这几个的下滑只是上滑的另一个宽度（或者压根没有下滑），右下角留空
         for (String key : new String[]{"a", "s", "d", "k", "l", "c", "v", "b", "n",
-                "，", ".", "。", "/"}) {
+                ".", "。", "/"}) {
             assertFalse("「" + key + "」的下滑猜得出来，右下角不该再写一遍",
                     view.downHintNeededForTest(key));
         }
@@ -3521,7 +3521,7 @@ public class PinyinImeAndroidTest {
 
         assertTrue("没在拼拼音时不该有候选", service.visibleCandidatesForTest().isEmpty());
         assertEquals("工具按钮该是这几个，实际：" + service.visibleToolsForTest(),
-                java.util.Arrays.asList("设置", "Tab", "←", "→", "光标", "收起键盘"),
+                java.util.Arrays.asList("设置", "Tab", "←", "↑", "→", "光标", "收起键盘"),
                 service.visibleToolsForTest());
     }
 
@@ -3626,7 +3626,7 @@ public class PinyinImeAndroidTest {
         assertEquals(View.VISIBLE, toolBar.getVisibility());
 
         ViewGroup group = (ViewGroup) toolBar;
-        assertEquals("六个按钮", 6, group.getChildCount());
+        assertEquals("七个按钮", 7, group.getChildCount());
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
             LinearLayout.LayoutParams params =
@@ -3646,9 +3646,10 @@ public class PinyinImeAndroidTest {
         assertTrue("设置该是图标", group.getChildAt(0) instanceof ImageView);
         assertTrue("Tab 该是符号按钮，摆在箭头前面", group.getChildAt(1) instanceof TextView);
         assertTrue("← 该是符号按钮", group.getChildAt(2) instanceof TextView);
-        assertTrue("→ 该是符号按钮", group.getChildAt(3) instanceof TextView);
-        assertTrue("光标该是图标，排在箭头后面", group.getChildAt(4) instanceof ImageView);
-        assertTrue("收起键盘该是图标", group.getChildAt(5) instanceof ImageView);
+        assertTrue("↑ 该是符号按钮，夹在左右中间", group.getChildAt(3) instanceof TextView);
+        assertTrue("→ 该是符号按钮", group.getChildAt(4) instanceof TextView);
+        assertTrue("光标该是图标，排在箭头后面", group.getChildAt(5) instanceof ImageView);
+        assertTrue("收起键盘该是图标", group.getChildAt(6) instanceof ImageView);
     }
 
     @Test
@@ -3782,7 +3783,7 @@ public class PinyinImeAndroidTest {
         LinearLayout.LayoutParams restored = (LinearLayout.LayoutParams)
                 service.toolBarForTest().getLayoutParams();
         assertEquals("该恢复平铺", 1f, restored.weight, 0.001f);
-        assertEquals("六个工具按钮", 6,
+        assertEquals("七个工具按钮", 7,
                 ((ViewGroup) service.toolBarForTest()).getChildCount());
     }
 
@@ -5932,16 +5933,16 @@ public class PinyinImeAndroidTest {
     @Config(qualifiers = "land")
     public void 横屏工具栏多出悬浮按钮() throws Exception {
         PinyinInputMethod service = startService();
-        assertEquals("这一排该是七个，悬浮按钮紧挨着设置：" + service.visibleToolsForTest(),
-                java.util.Arrays.asList("设置", "悬浮键盘", "Tab", "←", "→", "光标", "收起键盘"),
+        assertEquals("这一排该是八个，悬浮按钮紧挨着设置：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("设置", "悬浮键盘", "Tab", "←", "↑", "→", "光标", "收起键盘"),
                 service.visibleToolsForTest());
     }
 
     @Test
     public void 竖屏没有悬浮按钮() throws Exception {
         PinyinInputMethod service = startService();
-        assertEquals("竖屏这一排还是六个：" + service.visibleToolsForTest(),
-                java.util.Arrays.asList("设置", "Tab", "←", "→", "光标", "收起键盘"),
+        assertEquals("竖屏这一排是七个：" + service.visibleToolsForTest(),
+                java.util.Arrays.asList("设置", "Tab", "←", "↑", "→", "光标", "收起键盘"),
                 service.visibleToolsForTest());
     }
 
@@ -6489,5 +6490,97 @@ public class PinyinImeAndroidTest {
         assertTrue("要有屏幕尺寸：" + diag, diag.contains("屏幕(横x竖):"));
         assertTrue("要有根布局那一段：" + diag, diag.contains("根布局:"));
         assertTrue("要有键盘那一段（含按键内缩）：" + diag, diag.contains("按键内缩"));
+    }
+
+    /**
+     * 符号页底下那三个键换成表情入口，回到字母页换回修饰键。
+     *
+     * 用户的口径是"符号键盘界面下方的 ctrl、alt、shift 换成 Emoji、颜文字、表情包"。
+     * 实现上六个键都常驻同一条里，靠可见性切换 —— 这条钉的就是切换真的发生了。
+     */
+    @Test
+    public void 符号页底部三个键换成表情入口() throws Exception {
+        PinyinInputMethod service = startService();
+
+        assertEquals("字母页该是修饰键", java.util.Arrays.asList("Ctrl", "Alt", "Shift", "剪贴板", "粘贴"),
+                service.visibleModifiersForTest());
+
+        service.keyboardForTest().setPage(KeyboardView.PAGE_GRID);
+        assertEquals("符号页该换成三个表情入口",
+                java.util.Arrays.asList("Emoji", "颜文字", "表情包", "剪贴板", "粘贴"),
+                service.visibleModifiersForTest());
+
+        service.keyboardForTest().setPage(KeyboardView.PAGE_LETTERS);
+        assertEquals("回到字母页该换回修饰键",
+                java.util.Arrays.asList("Ctrl", "Alt", "Shift", "剪贴板", "粘贴"),
+                service.visibleModifiersForTest());
+    }
+
+    /** 三个表情入口各开各的面板，面板标题也跟着换。 */
+    @Test
+    public void 三个表情入口各开一个面板() throws Exception {
+        PinyinInputMethod service = startService();
+        service.keyboardForTest().setPage(KeyboardView.PAGE_GRID);
+
+        ViewGroup bar = (ViewGroup) service.modifierBarForTest();
+        assertNotNull("该找到 Emoji 键", bar.findViewWithTag("panelEmoji"));
+        bar.findViewWithTag("panelEmoji").performClick();
+        assertEquals("emoji", service.activePanelForTest());
+
+        service.keyboardForTest().setPage(KeyboardView.PAGE_GRID);
+        bar.findViewWithTag("panelKaomoji").performClick();
+        assertEquals("kaomoji", service.activePanelForTest());
+
+        bar.findViewWithTag("panelSticker").performClick();
+        assertEquals("sticker", service.activePanelForTest());
+    }
+
+    /** Emoji 面板里真有格子，末尾那个「＋」在颜文字 / 表情包面板里都在。 */
+    @Test
+    public void 表情面板里有内容() throws Exception {
+        PinyinInputMethod service = startService();
+        service.keyboardForTest().setPage(KeyboardView.PAGE_GRID);
+        ViewGroup bar = (ViewGroup) service.modifierBarForTest();
+
+        bar.findViewWithTag("panelEmoji").performClick();
+        assertNotNull("Emoji 面板该有格子", service.findInKeyboardAreaForTest("emojiItem"));
+        assertTrue("Emoji 面板不该只有空格子提示",
+                EmojiStore.emoji().size() > 100);
+
+        bar.findViewWithTag("panelKaomoji").performClick();
+        assertNotNull("颜文字面板该有格子", service.findInKeyboardAreaForTest("kaomojiItem"));
+        assertNotNull("颜文字面板末尾该有「＋」", service.findInKeyboardAreaForTest("kaomojiAdd"));
+
+        bar.findViewWithTag("panelSticker").performClick();
+        assertNotNull("表情包面板末尾该有「＋」", service.findInKeyboardAreaForTest("stickerAdd"));
+    }
+
+    /** 逗号下滑：中文模式半角逗号，英文模式全角逗号。 */
+    @Test
+    public void 逗号下滑是半角逗号() {
+        KeyboardView view = newKeyboard();
+        assertEquals("中文模式下滑该出半角逗号", ",", view.shownSwipeDownForTest("，"));
+
+        view.setEnglish(true);
+        assertEquals("英文模式下滑该出全角逗号", "，", view.shownSwipeDownForTest("，"));
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+        view.setEnglish(false);
+        swipeDown(view, view.centerXForTest("，"), view.centerYForTest("，"));
+        assertEquals("swipe:,", events.get(0));
+    }
+
+    /** 符号页的九个分类都得比原来厚：至少三类超过四十个，再没有只剩二十个的。 */
+    @Test
+    public void 符号分类都补厚了() {
+        int thin = 0;
+        for (int i = 0; i < 9; i++) {
+            int size = KeyboardView.symbolCategorySizeForTest(i);
+            if (size < 30) {
+                thin++;
+            }
+        }
+        assertEquals("不该还有一屏就到底的分类（每个分类都该 >= 30）", 0, thin);
     }
 }
