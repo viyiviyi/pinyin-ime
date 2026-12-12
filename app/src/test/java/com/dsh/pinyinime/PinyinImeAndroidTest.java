@@ -1774,29 +1774,59 @@ public class PinyinImeAndroidTest {
      * 半角 —— 整个字母排上找不到一个「！」，只能去符号页翻。
      */
     /**
-     * m 的下滑，两个模式给的**不是同一个字符**：中文一个反引号（Markdown 行内代码），
-     * 英文三个（代码块围栏）。它不是"同一个字符的另一个宽度"，所以不走宽度规则，
-     * 而是 KeySpec.downEnglish 这个口子。
+     * 反引号在 s 的下滑，管道符在 m 的下滑。
+     *
+     * 反引号原来是 m 的中文下滑，后来挪到 s：m 的下滑改成管道符 `|`，英文模式给
+     * 三个反引号（代码块围栏）。反引号本身是半角 ASCII，两个模式都该给同一个字符，
+     * 所以 s 那条走的是"不配下滑列、只做全角转半角"的老路 —— 中文模式下
+     * `\uFF40（全角反引号）` 转半角正好是反引号，英文模式原样。
      */
     @Test
-    public void m键下滑给反引号() {
+    public void 反引号在s下滑_管道符在m下滑() {
         KeyboardView view = newKeyboard();
-        assertEquals("中文模式 m 下滑该是一个反引号", "`", view.shownSwipeDownForTest("m"));
+        assertEquals("中文模式 s 下滑该是反引号", "`", view.shownSwipeDownForTest("s"));
+        assertEquals("中文模式 m 下滑该是管道符", "|", view.shownSwipeDownForTest("m"));
 
         view.setEnglish(true);
+        assertEquals("英文模式 s 下滑还是反引号", "`", view.shownSwipeDownForTest("s"));
         assertEquals("英文模式 m 下滑该是三个反引号", "```", view.shownSwipeDownForTest("m"));
 
-        // 真滑一次，确认送出去的就是这两个
+        // 真滑一次，确认送出去的就是这几个
         List<String> events = new ArrayList<>();
         view.setListener(new RecordingListener(events));
 
         view.setEnglish(false);
-        swipeDown(view, view.centerXForTest("m"), view.centerYForTest("m"));
+        swipeDown(view, view.centerXForTest("s"), view.centerYForTest("s"));
         assertEquals("swipe:`", events.get(0));
+        swipeDown(view, view.centerXForTest("m"), view.centerYForTest("m"));
+        assertEquals("swipe:|", events.get(1));
 
         view.setEnglish(true);
         swipeDown(view, view.centerXForTest("m"), view.centerYForTest("m"));
-        assertEquals("swipe:```", events.get(1));
+        assertEquals("swipe:```", events.get(2));
+    }
+
+    /**
+     * 常用分类里得有写代码最常用的那几个 ASCII。
+     *
+     * 分两批断言：括号、下划线、管道、反引号这些是"在中文状态下写代码"最高频的，
+     * 少了任何一个都算没补全。
+     */
+    @Test
+    public void 常用分类里有写代码的符号() {
+        String common = KeyboardView.symbolCategoryForTest(0);
+        for (String must : new String[]{"(", ")", "[", "]", "{", "}", "<", ">",
+                "_", "|", "\\", "/", "`", "~", "^", "=", "+", "-", "*",
+                "&", "%", "#", "@", "!", "$", "\""}) {
+            assertEquals("常用分类里该有「" + must + "」",
+                    1, must.length());
+            assertTrue("常用分类里该有「" + must + "」", common.contains(must));
+        }
+        // 原来的中文标点一个都不能少
+        for (char c : "，。、；：？！…—“”‘’（）《》【】「」".toCharArray()) {
+            assertTrue("常用分类里原来就有的「" + c + "」不该被挤掉",
+                    common.indexOf(c) >= 0);
+        }
     }
 
     @Test
@@ -2016,8 +2046,11 @@ public class PinyinImeAndroidTest {
                     view.downHintNeededForTest(key));
         }
 
+        // s 的下滑是反引号，跟它的上滑 @ 没有关系，也得写出来（2026-12 从 m 挪过来的）
+        assertTrue("「s」的下滑是反引号，得写出来", view.downHintNeededForTest("s"));
+
         // 这几个的下滑只是上滑的另一个宽度（或者压根没有下滑），右下角留空
-        for (String key : new String[]{"a", "s", "d", "k", "l", "c", "v", "b", "n",
+        for (String key : new String[]{"a", "d", "k", "l", "c", "v", "b", "n",
                 ".", "。", "/"}) {
             assertFalse("「" + key + "」的下滑猜得出来，右下角不该再写一遍",
                     view.downHintNeededForTest(key));

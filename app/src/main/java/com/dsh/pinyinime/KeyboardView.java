@@ -178,9 +178,9 @@ public class KeyboardView extends View {
         /**
          * 英文模式下下滑换用的内容；null 表示"就出 {@link #downLabel}"。
          *
-         * <p>只有 m 用得上：中文模式下滑给一个反引号（写 Markdown 的行内代码），
-         * 英文模式给三个（代码块的围栏）。这两个不是"同一个字符的两种宽度"，
-         * 宽度规则表达不出来，所以单开一个口子。
+         * <p>只有 m 用得上：中文模式下它本来就没下滑，英文模式下滑给管道符 `|`。
+         * 这里留着的意义是"两个模式下的下滑不是同一个字符"时有个口子，
+         * 别把宽度规则硬套进去。
          */
         final String downEnglish;
 
@@ -315,7 +315,11 @@ public class KeyboardView extends View {
                     // 上滑这一排是「～@#$%&*（）」，正好九个符号对九个键。
                     // 除了 ～ （ ） 是中文标点，其余都是半角 ASCII —— 见类头那段说明。
                     new KeySpec("a", "～", 1.3f, 'a').withDown("～"),
-                    new KeySpec("s", "@", 's'),
+                    // s 的下滑是反引号（Markdown 的行内代码、命令行里的 $(...)）。
+                    // 它原来是半角 ASCII，两个模式都该给反引号，所以**不配下滑列**：
+                    // 半角形在中文模式下经 toHalfWidth 之后原样就是 `，换成全角反而
+                    // 打不出想要的那个字符 —— 和方括号、@ # $ % & 同一类。
+                    new KeySpec("s", "@", 's').withDown("`"),
                     new KeySpec("d", "#", 'd'),
                     // $ 和 % 两个键的下滑给的不是"另一个宽度"，而是中文里真正会打的
                     // 那两个字符：人民币号和省略号。它们猜不出来，所以键角上要写出来。
@@ -349,11 +353,10 @@ public class KeyboardView extends View {
                             .withQuote(QUOTE_DOUBLE),
                     new KeySpec("b", "：", 'b').withDown("："),
                     new KeySpec("n", "；", 'n').withDown("；"),
-                    // m 的下滑是反引号：中文模式给一个（写 Markdown 的行内代码），
-                    // 英文模式给三个（代码块的围栏）。顿号没有半角形，本来这里
-                    // 空着，正好给写代码的人用 —— 这也是唯一一个"两个模式下滑
-                    // 不是同一个字符"的键，见 KeySpec.downEnglish。
-                    new KeySpec("m", "、", 'm').withDown("`", "```"),
+                    // m 的中文模式下滑给管道符 `|`，英文模式给**三个**（代码块围栏）。
+                    // 这两个不是"同一个字符的两种宽度"，宽度规则表达不出来，
+                    // 所以走 KeySpec.downEnglish 这个口子。
+                    new KeySpec("m", "、", 'm').withDown("|", "```"),
                     new KeySpec("⌫", 1.6f, CODE_BACKSPACE),
             },
             {
@@ -463,10 +466,18 @@ public class KeyboardView extends View {
      */
     private static final String[][] SYMBOL_CATEGORIES = {
             {
-                    // 常用：日常最高频的那一批
+                    // 常用：日常最高频的那一批，**外加写代码最常用的那几个 ASCII**。
+                    //
+                    // 加分的那一段是给"中文状态下写代码"用的：打括号、下划线、管道、
+                    // 反引号时最不想做的事是先切英文模式、再去符号页翻分类。
+                    // 中文标点保持原样在最前面，代码符号排在它们后面 —— 用这个输入法
+                    // 的人绝大多数时候还是在打字，不是写代码。
                     "，", "。", "、", "；", "：", "？", "！", "…", "—", "～",
                     "·", "“", "”", "‘", "’", "（", "）", "《", "》", "【",
                     "】", "「", "」", "『", "』", "〈", "〉", "〔", "〕", "——",
+                    "(", ")", "[", "]", "{", "}", "<", ">",
+                    "`", "|", "\\", "/", "~", "^", "=", "+", "-", "*",
+                    "&", "%", "#", "@", "!", "$", "_", "'", "\"",
             },
             {
                     // 中文：一整套全角标点。比「常用」多出收尾的那几个和竖排那几组
@@ -531,6 +542,11 @@ public class KeyboardView extends View {
     /** 第 index 个符号分类里摆了几个符号（测试用：防止某个分类又瘦回一屏）。 */
     static int symbolCategorySizeForTest(int index) {
         return SYMBOL_CATEGORIES[index].length;
+    }
+
+    /** 第 index 个分类里都有哪些符号，拼成一个串（测试用：断言某个符号收没收进来）。 */
+    static String symbolCategoryForTest(int index) {
+        return String.join("", SYMBOL_CATEGORIES[index]);
     }
 
     /** 布局算好之后的一个按键。 */
