@@ -16,7 +16,7 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.141**（`versionCode 142`） |
+| 当前版本 | **1.0.142**（`versionCode 143`） |
 | 测试 | **510 个**（engine 209 + Android 层 301），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
@@ -253,6 +253,25 @@ Jev 是决策模型：一次前向在「选项」位置上给出分布和**校�
   `DecisionHead.java`（7.6KB 源码），不需要额外的模型文件，也不增加 APK 体积。
 - **没做**：自动上屏没有接进界面。这是体验上的大改变（错一次要退格重来），
   等用户拍板阈值和开关。
+
+### 1.0.142：英文模式 m 的上滑是三个反引号，下滑还是 `|`
+
+用户：「英文模式m键上滑```，下滑还是要|」。上一版把三个反引号放在了英文**下滑**，
+这一版换成英文**上滑**，下滑两个模式都是 `|`。
+
+1. 给 `KeySpec` 加了 `swipeEnglish` 字段和 `withSwipeInEnglish(...)`，
+   `swipeOutputOf` 在英文模式下优先用它；`downEnglish` 保留（m 的下滑两个模式都是
+   `|`，填同一个值就够，留着是因为"英文下滑是另一个字符"以后可能还有键要用）。
+2. 表里 m 的 `swipeLabel` 仍然是中文的「、」—— **不能**改存三个全角反引号：
+   `｀` 不在 `FULL_PUNCT` 里，`toHalfWidth` 转不回来，英文模式会原样打出全角反引号
+   （"上滑字符要么是半角要么进过全角表"那条测试拦下来了）。所以两个模式的上滑
+   必须靠字段分开，不能靠宽度规则。
+3. 顺带修掉一个**我这次引入的坑**：给构造函数加重载时写出了两个签名完全一样的
+   8 参版本，编译报"已在 KeySpec 中定义了构造器"；而且 `withDown`/`withQuote`/
+   `withWeight` 那几个拷贝方法一开始没带 `swipeEnglish`，`withSwipeInEnglish` 之后再
+   链式调用就会把字段丢掉。两处都改了。
+4. 测试：`反引号在s下滑_管道符在m上下滑` 改成断言 m 的四个格（中文上滑「、」、
+   中文下滑 `|`、英文上滑 ```` ``` ````、英文下滑 `|`），真滑四次核对送出去的字符。
 
 ### 1.0.141：反引号挪到 s 的下滑，m 的下滑改成 `|`，常用分类补写代码的符号
 

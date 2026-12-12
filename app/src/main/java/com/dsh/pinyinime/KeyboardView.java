@@ -164,6 +164,15 @@ public class KeyboardView extends View {
          */
         final int quoteKind;
         /**
+         * 英文模式下上滑换用的字符；null 表示"就出 {@link #swipeLabel}"。
+         *
+         * <p>只有 m 用得上：中文模式上滑「、」，英文模式上滑三个反引号（代码块
+         * 围栏）。表里 {@link #swipeLabel} 存的必须是**半角** —— 全角 `｀` 不在
+         * FULL_PUNCT 里，toHalfWidth 转不回来，英文模式会原样打出全角反引号。
+         * 所以两个模式靠这个字段分开，而不是靠"中文存全角"那套宽度规则。
+         */
+        final String swipeEnglish;
+        /**
          * 英文模式下换用的主字符；null 表示只做"全角转半角"。
          *
          * 需要它的原因：中文的「。」转半角就是「.」，而底排本来就有一个「.」键
@@ -185,7 +194,8 @@ public class KeyboardView extends View {
         final String downEnglish;
 
         KeySpec(String label, String swipeLabel, String downLabel, float weight, int code,
-                int swipeCode, String englishLabel, int quoteKind, String downEnglish) {
+                int swipeCode, String englishLabel, int quoteKind, String downEnglish,
+                String swipeEnglish) {
             this.label = label;
             this.swipeLabel = swipeLabel;
             this.downLabel = downLabel;
@@ -195,12 +205,13 @@ public class KeyboardView extends View {
             this.englishLabel = englishLabel;
             this.quoteKind = quoteKind;
             this.downEnglish = downEnglish;
+            this.swipeEnglish = swipeEnglish;
         }
 
         KeySpec(String label, String swipeLabel, String downLabel, float weight, int code,
                 int swipeCode, String englishLabel, int quoteKind) {
             this(label, swipeLabel, downLabel, weight, code, swipeCode, englishLabel, quoteKind,
-                    null);
+                    null, null);
         }
 
         KeySpec(String label, String swipeLabel, String downLabel, float weight, int code,
@@ -242,7 +253,7 @@ public class KeyboardView extends View {
          */
         KeySpec withDown(String down) {
             return new KeySpec(label, swipeLabel, down, weight, code, swipeCode, englishLabel,
-                    quoteKind, downEnglish);
+                    quoteKind, downEnglish, swipeEnglish);
         }
 
         /**
@@ -252,13 +263,23 @@ public class KeyboardView extends View {
          */
         KeySpec withDown(String down, String downInEnglish) {
             return new KeySpec(label, swipeLabel, down, weight, code, swipeCode, englishLabel,
-                    quoteKind, downInEnglish);
+                    quoteKind, downInEnglish, swipeEnglish);
+        }
+
+        /**
+         * 照抄一份，给英文模式换一个上滑字符（见 {@link #swipeEnglish}）。
+         *
+         * m 用：中文上滑「、」，英文上滑三个反引号。
+         */
+        KeySpec withSwipeInEnglish(String swipeInEnglish) {
+            return new KeySpec(label, swipeLabel, downLabel, weight, code, swipeCode,
+                    englishLabel, quoteKind, downEnglish, swipeInEnglish);
         }
 
         /** 照抄一份，标记成引号键（值为 {@link #QUOTE_SINGLE} 或 {@link #QUOTE_DOUBLE}）。 */
         KeySpec withQuote(int kind) {
             return new KeySpec(label, swipeLabel, downLabel, weight, code, swipeCode,
-                    englishLabel, kind, downEnglish);
+                    englishLabel, kind, downEnglish, swipeEnglish);
         }
 
         /**
@@ -269,7 +290,7 @@ public class KeyboardView extends View {
          */
         KeySpec withWeight(float newWeight) {
             return new KeySpec(label, swipeLabel, downLabel, newWeight, code, swipeCode,
-                    englishLabel, quoteKind, downEnglish);
+                    englishLabel, quoteKind, downEnglish, swipeEnglish);
         }
     }
 
@@ -339,6 +360,7 @@ public class KeyboardView extends View {
                     // 是最该宽的那一个。
                     new KeySpec("⇧", 1.0f, CODE_SHIFT),
                     // 上滑这一排是「+-'"：；、」，七个符号对七个键
+                    // （m 例外：英文模式下它的上滑换成三个反引号，见下面那条）
                     // 等号原来占着底排一格，现在挪到 z 的下滑（同 h 上的下划线）
                     new KeySpec("z", "+", 'z').withDown("="),
                     // 下划线从底排那一格搬到了 x 的下滑。它是打密码、写代码要用的
@@ -353,10 +375,16 @@ public class KeyboardView extends View {
                             .withQuote(QUOTE_DOUBLE),
                     new KeySpec("b", "：", 'b').withDown("："),
                     new KeySpec("n", "；", 'n').withDown("；"),
-                    // m 的中文模式下滑给管道符 `|`，英文模式给**三个**（代码块围栏）。
-                    // 这两个不是"同一个字符的两种宽度"，宽度规则表达不出来，
-                    // 所以走 KeySpec.downEnglish 这个口子。
-                    new KeySpec("m", "、", 'm').withDown("|", "```"),
+                    // m：中文模式上滑「、」、下滑 `|`。英文模式更特殊 ——
+                    // **上滑三个反引号**（代码块围栏），下滑还是一个 `|`。
+                    //
+                    // 上下两层都要单独给英文一个值，走 KeySpec 的两个口子
+                    // （swipeEnglish / downEnglish）。不能靠"表里存全角、英文转半角"
+                    // 那套：全角 `｀` 不在 FULL_PUNCT 里，toHalfWidth 转不回来，
+                    // 英文模式会原样打出全角反引号（那条"上滑字符要么是半角要么
+                    // 进过全角表"的测试就是这么拦下来的）。
+                    new KeySpec("m", "、", 'm').withDown("|", "|")
+                            .withSwipeInEnglish("```"),
                     new KeySpec("⌫", 1.6f, CODE_BACKSPACE),
             },
             {
@@ -1415,6 +1443,10 @@ public class KeyboardView extends View {
             // 引号键：中文出下一个中文引号，英文出半角那一个
             return english ? asciiQuote(key.spec.quoteKind)
                     : quoteOutputOf(key.spec.quoteKind);
+        }
+        if (english && key.spec != null && key.spec.swipeEnglish != null) {
+            // 英文模式下上滑压根是另一个字符（目前只有 m 的三个反引号）
+            return key.spec.swipeEnglish;
         }
         return displayText(key.swipeLabel);
     }

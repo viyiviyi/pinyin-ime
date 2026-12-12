@@ -1774,22 +1774,28 @@ public class PinyinImeAndroidTest {
      * 半角 —— 整个字母排上找不到一个「！」，只能去符号页翻。
      */
     /**
-     * 反引号在 s 的下滑，管道符在 m 的下滑。
+     * 反引号在 s 的下滑，管道符在 m 的下滑，英文模式 m 的**上滑**是三个反引号。
      *
-     * 反引号原来是 m 的中文下滑，后来挪到 s：m 的下滑改成管道符 `|`，英文模式给
-     * 三个反引号（代码块围栏）。反引号本身是半角 ASCII，两个模式都该给同一个字符，
-     * 所以 s 那条走的是"不配下滑列、只做全角转半角"的老路 —— 中文模式下
-     * `\uFF40（全角反引号）` 转半角正好是反引号，英文模式原样。
+     * 演变：反引号原来放在 m 的中文下滑；后来挪到 s，m 的下滑改成 `|`，
+     * 英文模式下滑给三个反引号；用户随后纠正 —— **三个反引号该在 m 的英文上滑**，
+     * 下滑永远是一个 `|`。所以现在 m 的英文是"上滑 ```、下滑 |"，和中文模式
+     * 正好上下颠倒。
+     *
+     * 反引号本身是半角 ASCII，两个模式都该给同一个字符，所以 s 那条走的是
+     * "不配下滑列、只做全角转半角"的老路 —— 中文模式下全角反引号转半角正好是
+     * 反引号，英文模式原样。
      */
     @Test
-    public void 反引号在s下滑_管道符在m下滑() {
+    public void 反引号在s下滑_管道符在m上下滑() {
         KeyboardView view = newKeyboard();
         assertEquals("中文模式 s 下滑该是反引号", "`", view.shownSwipeDownForTest("s"));
+        assertEquals("中文模式 m 上滑该是顿号", "、", view.shownSwipeForTest("m"));
         assertEquals("中文模式 m 下滑该是管道符", "|", view.shownSwipeDownForTest("m"));
 
         view.setEnglish(true);
         assertEquals("英文模式 s 下滑还是反引号", "`", view.shownSwipeDownForTest("s"));
-        assertEquals("英文模式 m 下滑该是三个反引号", "```", view.shownSwipeDownForTest("m"));
+        assertEquals("英文模式 m 上滑该是三个反引号", "```", view.shownSwipeForTest("m"));
+        assertEquals("英文模式 m 下滑还是管道符", "|", view.shownSwipeDownForTest("m"));
 
         // 真滑一次，确认送出去的就是这几个
         List<String> events = new ArrayList<>();
@@ -1802,8 +1808,10 @@ public class PinyinImeAndroidTest {
         assertEquals("swipe:|", events.get(1));
 
         view.setEnglish(true);
-        swipeDown(view, view.centerXForTest("m"), view.centerYForTest("m"));
+        swipeUp(view, view.centerXForTest("m"), view.centerYForTest("m"));
         assertEquals("swipe:```", events.get(2));
+        swipeDown(view, view.centerXForTest("m"), view.centerYForTest("m"));
+        assertEquals("swipe:|", events.get(3));
     }
 
     /**
