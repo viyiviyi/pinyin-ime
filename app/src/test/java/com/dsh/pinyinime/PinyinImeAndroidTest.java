@@ -1822,7 +1822,7 @@ public class PinyinImeAndroidTest {
      */
     @Test
     public void 常用分类里有写代码的符号() {
-        String common = KeyboardView.symbolCategoryForTest(0);
+        String common = KeyboardView.symbolCategoryNamedForTest("常用");
         for (String must : new String[]{"(", ")", "[", "]", "{", "}", "<", ">",
                 "_", "|", "\\", "/", "`", "~", "^", "=", "+", "-", "*",
                 "&", "%", "#", "@", "!", "$", "\""}) {
@@ -6610,16 +6610,60 @@ public class PinyinImeAndroidTest {
         assertEquals("swipe:,", events.get(0));
     }
 
-    /** 符号页的九个分类都得比原来厚：至少三类超过四十个，再没有只剩二十个的。 */
+    /** 符号页每个分类都得够厚：一屏就到底的分类至少要 30 个符号。 */
     @Test
     public void 符号分类都补厚了() {
-        int thin = 0;
-        for (int i = 0; i < 9; i++) {
-            int size = KeyboardView.symbolCategorySizeForTest(i);
+        java.util.List<String> thin = new java.util.ArrayList<>();
+        for (String tab : new String[]{"常用", "中文", "英文", "括号", "数学",
+                "货币", "箭头", "序号", "特殊"}) {
+            int size = KeyboardView.symbolCategoryNamedForTest(tab).length();
             if (size < 30) {
-                thin++;
+                thin.add(tab + "=" + size);
             }
         }
-        assertEquals("不该还有一屏就到底的分类（每个分类都该 >= 30）", 0, thin);
+        assertEquals("不该还有一屏就到底的分类（每个分类都该 >= 30）", 
+                java.util.Collections.emptyList(), thin);
+    }
+
+    /**
+     * 1.0.143 加的六个语言分类：平假、片假、希腊、希俄、拉丁、罗马。
+     *
+     * 按 tab 名字取，不按下标 —— 分类会往后加，按下标写的断言一加就错位
+     * （这次就踩到了：原来用 index 0 取「常用」）。
+     */
+    @Test
+    public void 符号页有六种语言符号() {
+        // 每个分类都得有东西，而且不能太少
+        for (String tab : new String[]{"平假", "片假", "希腊", "希俄", "拉丁", "罗马"}) {
+            String content = KeyboardView.symbolCategoryNamedForTest(tab);
+            assertTrue("「" + tab + "」分类该有内容", content.length() >= 30);
+        }
+        // 抽几个必需的进去对一眼：{分类, 必须有的符号...}
+        String[][] checks = {
+                {"平假", "あ", "ん", "っ"},
+                {"片假", "ア", "ン", "ー"},
+                {"希腊", "α", "Ω", "ω"},
+                {"希俄", "А", "я", "ё"},
+                {"拉丁", "é", "ß", "ø"},
+                {"罗马", "Ⅰ", "Ⅹ", "ⅻ"},
+        };
+        for (String[] row : checks) {
+            String content = KeyboardView.symbolCategoryNamedForTest(row[0]);
+            for (int k = 1; k < row.length; k++) {
+                assertTrue("「" + row[0] + "」里该有「" + row[k] + "」", content.contains(row[k]));
+            }
+        }
+    }
+
+    /** 六个新 tab 真的进到了网格页的 tab 列里。 */
+    @Test
+    public void 语言分类出现在tab列() {
+        KeyboardView view = newKeyboard();
+        view.setPage(KeyboardView.PAGE_GRID);
+        relayout(view);
+        java.util.List<String> tabs = view.tabLabelsForTest();
+        for (String tab : new String[]{"平假", "片假", "希腊", "希俄", "拉丁", "罗马"}) {
+            assertTrue("tab 列里该有「" + tab + "」：" + tabs, tabs.contains(tab));
+        }
     }
 }
