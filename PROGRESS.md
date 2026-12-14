@@ -16,7 +16,7 @@
 | 构建 | `powershell -File tools\build.ps1`（跑 `:engine:test`、`:app:testDebugUnitTest`，再打 release 包） |
 | 只编译不打测试 | `powershell -File tools\build.ps1 -SkipTest` |
 | 连词库一起重建 | `powershell -File tools\build.ps1 -RegenDict` |
-| 当前版本 | **1.0.144**（`versionCode 145`） |
+| 当前版本 | **1.0.146**（`versionCode 146`） |
 | 测试 | **518 个**（engine 209 + Android 层 309），全绿 |
 | 产物 | `dist\pinyin-ime-<版本>-release.apk`，每版都复制一份到 `X:\apks` |
 | 设计文档 | `README.md` |
@@ -254,7 +254,7 @@ Jev 是决策模型：一次前向在「选项」位置上给出分布和**校�
 - **没做**：自动上屏没有接进界面。这是体验上的大改变（错一次要退格重来），
   等用户拍板阈值和开关。
 
-### 1.0.144：高低不对称 —— 拇指一高一低时把够不着的那一侧垫起来
+### 1.0.146：高低不对称 —— 拇指一高一低时把够不着的那一侧垫起来
 
 用户的原话：「两只手拿着手机打字只有两个拇指，且因为拿手机的姿势两个拇指高度
 不一样，如果键盘高度一样很容易按错一点点高度导致输错字母。」
