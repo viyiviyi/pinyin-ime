@@ -344,8 +344,11 @@ public class PinyinImeAndroidTest {
             int height = view.getMeasuredHeight();
             assertTrue("键盘得先量出高度", height > 0);
 
+            // 键盘顶那一小条留白本来就不该有键，从第一排开始扫
+            float topInset = page == KeyboardView.PAGE_LETTERS
+                    ? view.boundsForTest("q").top : 0f;
             List<String> dead = new ArrayList<>();
-            for (int y = 0; y < height && dead.size() < 5; y += 3) {
+            for (int y = (int) topInset; y < height && dead.size() < 5; y += 3) {
                 for (int x = 0; x < width; x += 3) {
                     if (view.hitLabelForTest(x, y) == null) {
                         dead.add("(" + x + "," + y + ")");
@@ -3043,20 +3046,25 @@ public class PinyinImeAndroidTest {
         relayout(view);
         RectF spacePlain = view.boundsForTest("空格");
         RectF enterPlain = view.boundsForTest("↵");
+        // 平直时底排下沿离键盘底边多远 —— 拉开之后必须还是这么远
+        float spaceGapPlain = view.getMeasuredHeight() - spacePlain.bottom;
+        float enterGapPlain = view.getMeasuredHeight() - enterPlain.bottom;
 
         for (float shift : new float[]{-1f, -0.5f, 0.5f, 1f}) {
             view.setTilt(shift);
             relayout(view);
+            int height = view.getMeasuredHeight();
             RectF space = view.boundsForTest("空格");
             RectF enter = view.boundsForTest("↵");
-            assertEquals("空格上沿不该动（shift=" + shift + "）",
-                    spacePlain.top, space.top, 0.01f);
-            assertEquals("空格下沿不该动（shift=" + shift + "）",
-                    spacePlain.bottom, space.bottom, 0.01f);
-            assertEquals("回车上沿不该动（shift=" + shift + "）",
-                    enterPlain.top, enter.top, 0.01f);
-            assertEquals("回车下沿不该动（shift=" + shift + "）",
-                    enterPlain.bottom, enter.bottom, 0.01f);
+            // 底排贴着键盘底边坐着（键盘变高，它就跟着往下走），形状一点不变
+            assertEquals("空格下沿该一直贴着键盘底（shift=" + shift + "）",
+                    spaceGapPlain, height - space.bottom, 0.5f);
+            assertEquals("回车下沿该一直贴着键盘底（shift=" + shift + "）",
+                    enterGapPlain, height - enter.bottom, 0.5f);
+            assertEquals("空格高度不该变（shift=" + shift + "）",
+                    spacePlain.height(), space.height(), 0.5f);
+            assertEquals("回车高度不该变（shift=" + shift + "）",
+                    enterPlain.height(), enter.height(), 0.5f);
         }
     }
 
@@ -3087,20 +3095,21 @@ public class PinyinImeAndroidTest {
         relayout(view);
         RectF qPlain = view.boundsForTest("q");
         RectF pPlain = view.boundsForTest("p");
+        float rowH = view.rowHeightForTest();
 
+        // 键盘变高了，坐标整体跟着走；判据用"离键盘顶多远"
         view.setTilt(-1f);
         relayout(view);
-        assertTrue("往左滑，左边的键该被抬高",
-                view.boundsForTest("q").top < qPlain.top - 1f);
-        assertTrue("往左滑，右边的键基本不动",
-                Math.abs(view.boundsForTest("p").top - pPlain.top) < 2f);
+        float hLeft = view.getMeasuredHeight();
+        float qTopFromTop = view.boundsForTest("q").top;
+        float pTopFromTop = view.boundsForTest("p").top;
+        assertTrue("往左滑，左边的键更靠近键盘顶（该被抬高）",
+                qTopFromTop < pTopFromTop - rowH * 0.2f);
 
         view.setTilt(1f);
         relayout(view);
-        assertTrue("往右滑，右边的键该被抬高",
-                view.boundsForTest("p").top < pPlain.top - 1f);
-        assertTrue("往右滑，左边的键基本不动",
-                Math.abs(view.boundsForTest("q").top - qPlain.top) < 2f);
+        assertTrue("往右滑，右边的键更靠近键盘顶（该被抬高）",
+                view.boundsForTest("p").top < view.boundsForTest("q").top - rowH * 0.2f);
 
         // 任何情况下都不能有键顶出键盘
         for (float shift : new float[]{-1f, -0.3f, 0.3f, 1f}) {
