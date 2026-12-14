@@ -3009,6 +3009,139 @@ public class PinyinImeAndroidTest {
         assertEquals("空格该是字母键的 1.5625 倍", 1.5625f, ratio, 0.001f);
     }
 
+    // -------------------------------------------- 高低不对称（拇指高低不同） ----
+
+    /** 居中时和平直一模一样：一个像素都不许动。 */
+    @Test
+    public void 高低不对称居中时完全平直() {
+        KeyboardView view = newKeyboard();
+        relayout(view);
+        int plainHeight = view.getMeasuredHeight();
+        RectF qPlain = view.boundsForTest("q");
+        RectF aPlain = view.boundsForTest("a");
+        RectF zPlain = view.boundsForTest("z");
+        RectF spacePlain = view.boundsForTest("空格");
+
+        view.setTilt(0f);
+        relayout(view);
+        assertEquals("居中时高度不该变", plainHeight, view.getMeasuredHeight(), 0.5f);
+        assertEquals("q 位置不该变", qPlain.top, view.boundsForTest("q").top, 0.01f);
+        assertEquals("a 位置不该变", aPlain.top, view.boundsForTest("a").top, 0.01f);
+        assertEquals("z 位置不该变", zPlain.top, view.boundsForTest("z").top, 0.01f);
+        assertEquals("空格不该变", spacePlain.top, view.boundsForTest("空格").top, 0.01f);
+    }
+
+    /**
+     * 底排（空格、回车）钉死不动 —— 这是这个功能最硬的一条。
+     *
+     * <p>用户的原话：最低下那排完全不变。加到中间那几排的键高、拉开它们之间
+     * 的缝，**不能把底排跟着推下去**。
+     */
+    @Test
+    public void 高低不对称时底排一动不动() {
+        KeyboardView view = newKeyboard();
+        relayout(view);
+        RectF spacePlain = view.boundsForTest("空格");
+        RectF enterPlain = view.boundsForTest("↵");
+
+        for (float shift : new float[]{-1f, -0.5f, 0.5f, 1f}) {
+            view.setTilt(shift);
+            relayout(view);
+            RectF space = view.boundsForTest("空格");
+            RectF enter = view.boundsForTest("↵");
+            assertEquals("空格上沿不该动（shift=" + shift + "）",
+                    spacePlain.top, space.top, 0.01f);
+            assertEquals("空格下沿不该动（shift=" + shift + "）",
+                    spacePlain.bottom, space.bottom, 0.01f);
+            assertEquals("回车上沿不该动（shift=" + shift + "）",
+                    enterPlain.top, enter.top, 0.01f);
+            assertEquals("回车下沿不该动（shift=" + shift + "）",
+                    enterPlain.bottom, enter.bottom, 0.01f);
+        }
+    }
+
+    /** 只有 z、a 两排的键加高；q 排和空格排不加高。 */
+    @Test
+    public void 高低不对称只加高za两排() {
+        KeyboardView view = newKeyboard();
+        relayout(view);
+        RectF qPlain = view.boundsForTest("q");
+        RectF aPlain = view.boundsForTest("a");
+        RectF zPlain = view.boundsForTest("z");
+        RectF spacePlain = view.boundsForTest("空格");
+
+        view.setTilt(-1f);
+        relayout(view);
+        assertTrue("z 排该加高", view.boundsForTest("z").height() > zPlain.height() + 1f);
+        assertTrue("a 排该加高", view.boundsForTest("a").height() > aPlain.height() + 1f);
+        assertEquals("q 排不该加高", qPlain.height(),
+                view.boundsForTest("q").height(), 0.01f);
+        assertEquals("空格排不该加高", spacePlain.height(),
+                view.boundsForTest("空格").height(), 0.01f);
+    }
+
+    /** 往左滑左边高、往右滑右边高，而且抬得最高的那一列不出键盘。 */
+    @Test
+    public void 高低不对称往两边滑() {
+        KeyboardView view = newKeyboard();
+        relayout(view);
+        RectF qPlain = view.boundsForTest("q");
+        RectF pPlain = view.boundsForTest("p");
+
+        view.setTilt(-1f);
+        relayout(view);
+        assertTrue("往左滑，左边的键该被抬高",
+                view.boundsForTest("q").top < qPlain.top - 1f);
+        assertTrue("往左滑，右边的键基本不动",
+                Math.abs(view.boundsForTest("p").top - pPlain.top) < 2f);
+
+        view.setTilt(1f);
+        relayout(view);
+        assertTrue("往右滑，右边的键该被抬高",
+                view.boundsForTest("p").top < pPlain.top - 1f);
+        assertTrue("往右滑，左边的键基本不动",
+                Math.abs(view.boundsForTest("q").top - qPlain.top) < 2f);
+
+        // 任何情况下都不能有键顶出键盘
+        for (float shift : new float[]{-1f, -0.3f, 0.3f, 1f}) {
+            view.setTilt(shift);
+            relayout(view);
+            int height = view.getMeasuredHeight();
+            for (String label : new String[]{"q", "w", "a", "z", "空格", "↵"}) {
+                RectF r = view.boundsForTest(label);
+                assertTrue("「" + label + "」顶出去了：" + r, r.top >= -0.5f);
+                assertTrue("「" + label + "」底出去了：" + r, r.bottom <= height + 0.5f);
+            }
+        }
+    }
+
+    /** 拉开之后键还能点（触摸走的就是这份几何）。 */
+    @Test
+    public void 高低不对称之后键还能点() {
+        KeyboardView view = newKeyboard();
+        view.setTilt(-1f);
+        relayout(view);
+
+        List<String> events = new ArrayList<>();
+        view.setListener(new RecordingListener(events));
+        tap(view, view.centerXForTest("q"), view.centerYForTest("q"));
+        assertEquals("letter:q", events.get(0));
+        tap(view, view.centerXForTest("p"), view.centerYForTest("p"));
+        assertEquals("letter:p", events.get(1));
+    }
+
+    /** 设置面板里有那条滑块。 */
+    @Test
+    public void 设置面板里有高低不对称滑块() throws Exception {
+        PinyinInputMethod service = startService();
+        service.clickToolForTest("设置");
+        layoutRoot(service);
+
+        View bar = service.findInKeyboardAreaForTest("tiltShift");
+        assertNotNull("设置面板里该有高低不对称的滑块", bar);
+        assertTrue("滑块该是个 SeekBar", bar instanceof android.widget.SeekBar);
+    }
+
     private static KeyboardView newKeyboard() {
         KeyboardView view = new KeyboardView(app());
         relayout(view);

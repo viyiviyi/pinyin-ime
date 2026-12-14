@@ -794,6 +794,24 @@ public class KeyboardView extends View {
     /** 行间距相对键间距的比例：竖屏 1，横屏 0.5（排与排之间的空隙正好减半）。 */
     private float rowGapScale = 1f;
 
+    /**
+     * 高低不对称：滑块位置，-1 最左、0 居中（完全平直）、1 最右。
+     *
+     * <p>往左边滑，左边那几排就被抬高加高；往右边滑，右边那几排。抬多少、
+     * 高多少都由 {@link #tiltCurve} 算出来的权重乘上一个封顶的量。居中时
+     * 权重全是 0，布局和平直时**逐像素一致**。
+     */
+    private float tiltShift;
+
+    /** 每一排的键最多加高到原来的几倍。 */
+    private static final float MAX_KEY_RATIO = 1.5f;
+    /** 每一排下面那道缝最多加宽到原来的几倍。 */
+    private static final float MAX_GAP_RATIO = 2f;
+
+    /** 正在摆第几排、一共几排。 */
+    private int currentRow;
+    private int currentRowCount;
+
     /** 网格页那一次触摸：按下的位置和"往哪边推出了多远"，用来判断上滑 / 下滑。 */
     private float downY;
     /** 网格页那次手势已经判成了哪一边。见 {@link #SWIPE_NONE} 那几个常量。 */
@@ -1048,7 +1066,8 @@ public class KeyboardView extends View {
         keyGap = rowHeight * 0.09f;
         rowGap = keyGap * rowGapScale;
         swipeThreshold = rowHeight * SWIPE_THRESHOLD_RATIO;
-        int height = Math.round(rowHeight * rows);
+        float extra = page == PAGE_GRID ? 0f : tiltExtraHeight();
+        int height = Math.round(rowHeight * rows + extra);
         setMeasuredDimension(width, height);
         layoutKeys(width, height);
     }
@@ -1058,7 +1077,8 @@ public class KeyboardView extends View {
         super.onSizeChanged(w, h, oldw, oldh);
         if (rowHeight <= 0) {
             int rows = page == PAGE_GRID ? GRID_CONTENT_ROWS : activeLayout.length;
-            rowHeight = h / (float) rows;
+            float extra = page == PAGE_GRID ? 0f : tiltExtraHeight() * Math.abs(tiltShift);
+            rowHeight = h / (rows + extra / Math.max(1f, rowHeight));
             keyGap = rowHeight * 0.09f;
             rowGap = keyGap * rowGapScale;
             swipeThreshold = rowHeight * SWIPE_THRESHOLD_RATIO;
@@ -1120,6 +1140,119 @@ public class KeyboardView extends View {
         return sideInsetRight;
     }
 
+    /**
+     * 曲线：横向位置 {@code x}（0..1）处拿到多大的加高权重（0..1）。
+     *
+     * <p>往左滑时左边最高，权重从左边 1 平滑降到右边 0；往右滑反过来。
+     * 用二次曲线，中间凹、两边陡 —— 这正是"键盘上边缘是一条下凹的弧"。
+     * 返回值夹在 0 和 1 之间，所以拿它乘上任何封顶的量都不会越界。
+     */
+    private float tiltCurve(float x) {
+        float t = Math.max(0f, Math.min(1f, x));
+        float raw = tiltShift < 0f ? (1f - t) * (1f - t) : t * t;
+        // 滑块越往边上推，这一侧的抬升越满；居中时全为 0
+        return raw * Math.abs(tiltShift);
+    }
+
+    /**
+     * 抬得最高的那一列（曲线权重 = 1）最上面那条边落在哪里。
+     *
+     * <p>就是逐层相加：从底排下沿往上，把每一排的高度、每一道缝加起来。结果
+     * 是负数说明它顶出了键盘，需要整体下移这么多。
+     */
+    private float topmostLine() {
+        if (tiltShift == 0f) {
+            return rowGap;
+        }
+        int rows = activeLayout.length;
+        float y = rows * rowHeight - rowGap;
+        for (int r = rows - 1; r >= 0; r--) {
+            float h = (r + 1) * rowHeight - rowGap - (r * rowHeight + rowGap);
+            if (rowGrows(r)) {
+                h += keyGrowMax();
+            }
+            y -= h;
+            if (r > 0) {
+                float g = rowGap * 2f;
+                if (r == rows - 2 || r == rows - 3) {
+                    g += gapGrowMax();
+                }
+                y -= g;
+            }
+        }
+        return y;
+    }
+
+    /** 这一排的键最多能加高多少像素（滑块拉到底、权重满额时）。 */
+    private float keyGrowMax() {
+        return keyHeight() * (MAX_KEY_RATIO - 1f);
+    }
+
+    /** 这一排下面那道缝最多能加宽多少像素（滑块拉到底、权重满额时）。 */
+    private float gapGrowMax() {
+        return rowGap * 2f * (MAX_GAP_RATIO - 1f);
+    }
+
+    /**
+     * 这一排参不参与加高。
+     *
+     * <p>用户口径：**只有 z 排和 a 排加高**。空格那排不加高（只被下面的
+     * 加高顶上去），q 排也不加高（它坐在 a 排上面，跟着一起被顶上去）。
+     *
+     * @param r 排号，0 是最上面一排
+     */
+    private boolean rowGrows(int r) {
+        int rows = activeLayout.length;
+        return r == rows - 2 || r == rows - 3;
+    }
+
+    /** 一排按键的高度（不含上下留的缝）。 */
+    private float keyHeight() {
+        return rowHeight - rowGap * 2f;
+    }
+
+    /** 设置滑块位置：-1 最左、0 居中（平直）、1 最右。 */
+    public void setTilt(float shift) {
+        float bounded = Math.max(-1f, Math.min(1f, shift));
+        if (Math.abs(bounded - tiltShift) < 0.001f) {
+            return;
+        }
+        tiltShift = bounded;
+        requestLayout();
+        invalidate();
+    }
+
+    /** 当前滑块位置。 */
+    public float tiltShift() {
+        return tiltShift;
+    }
+
+    /**
+     * 键盘整体要多高。
+     *
+     * <p>平直是 {@code rowHeight × rows}。拉开之后，抬得最高的那一列多长出来
+     * 多少，键盘就长多少 —— 这里只加不缩，底边永远在最后一行下面。
+     */
+    private float tiltExtraHeight() {
+        if (tiltShift == 0f) {
+            return 0f;
+        }
+        // 最高那一列（曲线权重满额 = 1）往上长出来多少，键盘就加多高。
+        // 算法和 liftBelow 用的是同一套：把各排加的高、各道缝加的宽加起来。
+        // 只加不缩，键盘只会变高，底边始终在最后一行下面。
+        int rows = activeLayout.length;
+        float extra = 0f;
+        for (int r = rows - 1; r >= 0; r--) {
+            if (rowGrows(r)) {
+                extra += keyGrowMax();
+            }
+            if (r == rows - 2 || r == rows - 3) {
+                extra += gapGrowMax();
+            }
+        }
+        return extra * Math.abs(tiltShift);
+    }
+
     private void layoutKeys(int width, int height) {
         keys.clear();
         tabKeys.clear();
@@ -1132,8 +1265,10 @@ public class KeyboardView extends View {
         }
         // 两端留白之后，真正能摆键的是中间那一段
         int usable = Math.max(0, width - sideInsetLeft - sideInsetRight);
+        currentRowCount = activeLayout.length;
         for (int r = 0; r < activeLayout.length; r++) {
             KeySpec[] row = activeLayout[r];
+            currentRow = r;
             // 底排的宽度是照着它上面那一排反推的，不能直接用表里的权重
             if (r > 0 && r == activeLayout.length - 1) {
                 row = bottomRowSpecs(row, activeLayout[r - 1], usable);
@@ -1213,10 +1348,53 @@ public class KeyboardView extends View {
         for (int i = from; i < to; i++) {
             float w = usable * (row[i].weight / totalWeight);
             Key key = new Key(row[i], AREA_MAIN);
-            key.bounds.set(x, top, x + w, bottom);
+            // 这个键在横向上的位置（0..1），用它到曲线上取权重
+            float t = (x + w / 2f - sideInsetLeft)
+                    / Math.max(1f, getWidth() - sideInsetLeft - sideInsetRight);
+            float curve = tiltCurve(t);
+            float g = rowGrows(currentRow) ? curve : 0f;
+            // 高度：这一排自己加高多少
+            float h = (bottom - top) + keyGrowMax() * g;
+            // 位置：从底排往上，把下面每一排加的高、每一道缝加的宽加起来，
+            // 这一排就整体被顶上去这么多。平直时 lift 恰好是 0，上下沿就等于
+            // 传进来的 top / bottom，逐像素和没有这个功能时一致。
+            float lift = liftBelow(currentRow, t);
+            key.bounds.set(x, top - (h - (bottom - top)) - lift, x + w, bottom - lift);
             keys.add(key);
             x += w + keyGap;
         }
+    }
+
+    /**
+     * 第 {@code r} 排下面（含自己）累计被顶高了多高。
+     *
+     * <p>就是加法：从底排往上，把每一排自己加的高和它下面那道缝加的宽加起来。
+     * 一排被加高了，它上面所有排就一起被顶上去 —— 和摞积木一样。
+     *
+     * @param r     要算的是第几排
+     * @param g     这一排在当前位置的曲线权重
+     * @param t     当前位置的横向比例（0..1）
+     */
+    private float liftBelow(int r, float t) {
+        // 底排自己：底边钉死，不挪
+        if (r >= currentRowCount - 1) {
+            return 0f;
+        }
+        float w = tiltCurve(t);
+        float lift = 0f;
+        // 从底排（下标 currentRowCount-1）往上数，到 r 的下一排为止
+        for (int i = currentRowCount - 1; i > r; i--) {
+            // 第 i 排自己加的高（只有 z、a 两排加）
+            if (rowGrows(i)) {
+                lift += keyGrowMax() * w;
+            }
+            // 第 i 排与它上面那一排之间的缝加宽（z、a 两排下面那道缝）
+            if (i == currentRowCount - 2 || i == currentRowCount - 3) {
+                lift += gapGrowMax() * w;
+            }
+        }
+        // 顶到键盘顶边就得停：平直时最上面那排在 y=rowGap，往上最多只能再走这么远
+        return Math.min(lift, rowGap);
     }
 
     /**

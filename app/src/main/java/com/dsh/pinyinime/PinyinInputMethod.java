@@ -152,6 +152,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private static final String KEY_FUZZY = "fuzzy";
     private static final String KEY_DARK = "dark";
     private static final String KEY_KEYBOARD_HEIGHT = "keyboardHeight";
+    /** 高低不对称：滑块位置，-1 最左、0 平直、1 最右。 */
+    private static final String KEY_TILT_SHIFT = "tiltShift";
     private static final String KEY_SUGGEST = "suggest";
     /**
      * 是否让模型参与候选排序。
@@ -373,6 +375,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     private ImeTheme theme = ImeTheme.of(ImeTheme.LIGHT);
     private float keyboardHeight = KeyboardMetrics.scaleForStep(KeyboardMetrics.DEFAULT_STEP);
+    /** 高低不对称滑块位置：-1 最左、0 平直、1 最右。 */
+    private float tiltShift;
 
     private LinearLayout rootView;
     private LinearLayout topBar;
@@ -640,6 +644,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         keyboardHeight = KeyboardMetrics.sanitize(
                 prefs.getFloat(KEY_KEYBOARD_HEIGHT,
                         KeyboardMetrics.scaleForStep(KeyboardMetrics.DEFAULT_STEP)));
+        tiltShift = prefs.getFloat(KEY_TILT_SHIFT, 0f);
+        tiltShift = Math.max(-1f, Math.min(1f, tiltShift));
         suggestEnabled = prefs.getBoolean(KEY_SUGGEST, true);
         modelEnabled = prefs.getBoolean(KEY_MODEL_ENABLED, true);
         bigramRanking = prefs.getBoolean(KEY_BIGRAM_RANKING, false);
@@ -850,6 +856,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         keyboard.setOnPageChanged(this::refreshModifierKeys);
         keyboard.setTheme(theme);
         keyboard.setHeightScale(keyboardHeight);
+        keyboard.setTilt(tiltShift);
         keyboardArea.addView(keyboard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         rootView.addView(keyboardArea, new LinearLayout.LayoutParams(
@@ -2473,7 +2480,41 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private void applyKeyboardHeight() {
         if (keyboard != null) {
             keyboard.setHeightScale(keyboardHeight);
+            keyboard.setTilt(tiltShift);
         }
+    }
+
+    /**
+     * 把高低不对称的滑块位置落到键盘上。
+     *
+     * <p>只改键盘自己的几何，**不重建设置面板** —— 否则正在拖的那条滑块
+     * 会被换掉，手一松就断了。
+     */
+    private void applyTilt() {
+        if (keyboard == null) {
+            return;
+        }
+        keyboard.setTilt(tiltShift);
+        if (keyboardArea != null) {
+            keyboardArea.requestLayout();
+        }
+        if (rootView != null) {
+            rootView.requestLayout();
+        }
+        keyboard.invalidate();
+    }
+
+    private void persistTilt() {
+        prefs().edit().putFloat(KEY_TILT_SHIFT, tiltShift).apply();
+    }
+
+    /** 滑块位置的文字说明。 */
+    private String tiltDescribe() {
+        if (tiltShift == 0f) {
+            return "平直";
+        }
+        int percent = Math.round(Math.abs(tiltShift) * 100);
+        return (tiltShift < 0 ? "左边高 " : "右边高 ") + percent + "%";
     }
 
     // ------------------------------------------------------- 横屏三种方案 ----
@@ -2785,6 +2826,56 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         ticks.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(16)));
         panel.addView(ticks);
+
+        // 高低不对称：居中平直，往左滑左边那几排被抬高，往右滑右边
+        panel.addView(panelLabel("高低不对称（拇指高低不一样时用）"));
+        final TextView tiltValue = new TextView(this);
+        tiltValue.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tiltValue.setTextColor(theme.barSubText);
+        tiltValue.setText(tiltDescribe());
+
+        SeekBar tiltBar = new SeekBar(this);
+        tiltBar.setTag("tiltShift");
+        // -1..1 映射成 0..200，中间点 100 就是平直
+        tiltBar.setMax(200);
+        tiltBar.setProgress(Math.round((tiltShift + 1f) * 100f));
+        tiltBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser) {
+                    return;
+                }
+                tiltShift = Math.max(-1f, Math.min(1f, (progress - 100f) / 100f));
+                tiltValue.setText(tiltDescribe());
+                applyTilt();
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                // 松手吸附回正中间：平直是常用状态，不能拖出一格半格的偏差
+                if (Math.abs(tiltShift) < 0.06f) {
+                    tiltShift = 0f;
+                }
+                persistTilt();
+                seekBar.setProgress(Math.round((tiltShift + 1f) * 100f));
+                tiltValue.setText(tiltDescribe());
+                applyTilt();
+            }
+        });
+
+        LinearLayout tiltRow = new LinearLayout(this);
+        tiltRow.setOrientation(LinearLayout.HORIZONTAL);
+        tiltRow.setGravity(Gravity.CENTER_VERTICAL);
+        addWithWeight(tiltRow, tiltBar, 1f);
+        tiltRow.addView(tiltValue, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        tiltRow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        panel.addView(tiltRow);
 
         panel.addView(panelLabel("横屏键盘"));
         panel.addView(panelChoiceRow(
