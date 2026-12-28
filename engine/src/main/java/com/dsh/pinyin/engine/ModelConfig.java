@@ -173,4 +173,76 @@ public final class ModelConfig {
         long finalNorm = 2L * DIM;
         return embed + out + perLayer * LAYERS + finalNorm;
     }
+
+    // ==================================================================
+    // 候选打分器（SCORER_*）：和上面两个语言模型完全不同的一套结构
+    //
+    // 职责分离（用户口径）：
+    //   词**是什么**      → 词的 token（字义 + 拼音），静态算好
+    //   **和上文搭不搭**   → 模型这次前向算出来的分
+    //   **有多常用**       → 词库里的静态词频，模型不学
+    //   **用户偏好**       → LearningStore 的账本，模型不学
+    //
+    // 所以模型**不输出整个词表的分布**，只给"上文 × 候选"打一个标量。
+    // 上文只编码一次，300 个候选各自和它做一次点积。
+    //
+    // 形状（定在手机 100ms 以内、4GB 显存能训）：
+    //   上文编码器   3 层 / d=128 / ffn=512 / 4 头  = 约 1.2M
+    //   词的 token   64 维
+    //       ├── 0..31   字义：6870 字 × 32        = 219,840  （可训练）
+    //       └── 32..63  拼音：声母 24×16 + 韵母 34×16 = 928  （**冻结**）
+    //   打分          上文向量(128) · 词向量(64) + 偏置
+    // ==================================================================
+
+    /** 打分器上文编码器的维度。 */
+    public static final int SCORER_DIM = 128;
+
+    /** 打分器上文编码器的前馈宽度。 */
+    public static final int SCORER_FFN = 512;
+
+    /** 打分器上文编码器的层数。 */
+    public static final int SCORER_LAYERS = 3;
+
+    /** 打分器的注意力头数。 */
+    public static final int SCORER_HEADS = 4;
+
+    /** 每个头的维度。 */
+    public static final int SCORER_HEAD_DIM = 32;
+
+    /** 词 token 的总维度。 */
+    public static final int WORD_DIM = 64;
+
+    /** 词 token 里字义那一段的维度（可训练）。 */
+    public static final int WORD_SENSE_DIM = 32;
+
+    /** 词 token 里拼音那一段的维度（冻结，训练不改）。 */
+    public static final int WORD_PINYIN_DIM = 32;
+
+    /** 拼音段里声母占的维度。 */
+    public static final int PINYIN_INITIAL_DIM = 16;
+
+    /** 拼音段里韵母占的维度。 */
+    public static final int PINYIN_FINAL_DIM = 16;
+
+    /** 声母的种数：b p m f d t n l g k h j q x zh ch sh r z c s y w + 零声母。 */
+    public static final int INITIAL_COUNT = 24;
+
+    /** 韵母的种数。 */
+    public static final int FINAL_COUNT = 34;
+
+    /**
+     * 打分器的参数量。
+     *
+     * 字义表 + 拼音表 + 上文编码器 + 打分头，合计约 1.2M。
+     */
+    public static long scorerParamCount() {
+        long sense = (long) CHARS * WORD_SENSE_DIM;
+        long pinyin = (long) INITIAL_COUNT * PINYIN_INITIAL_DIM
+                + (long) FINAL_COUNT * PINYIN_FINAL_DIM;
+        long perLayer = 4L * SCORER_DIM * SCORER_DIM
+                + 2L * SCORER_DIM * SCORER_FFN + 2L * 2L * SCORER_DIM;
+        long head = (long) SCORER_DIM * WORD_DIM + 1L;
+        long finalNorm = 2L * SCORER_DIM;
+        return sense + pinyin + perLayer * SCORER_LAYERS + head + finalNorm;
+    }
 }

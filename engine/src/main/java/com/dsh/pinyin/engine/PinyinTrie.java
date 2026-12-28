@@ -373,6 +373,7 @@ public final class PinyinTrie {
                         maxErrors, errors, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);
             }
+
         }
 
         if (errors >= maxErrors) {
@@ -393,7 +394,21 @@ public final class PinyinTrie {
             // 打错了一个键：长度一样、只差一位，而且那一对字母在键盘上是**挨着**的
             // （或者是最常见的混淆音 n/l、f/h、r/l）。见 plausibleTypo 的说明：
             // 认任意一个字母等于把所有同长度的音节都收进来。
-            if (len >= MIN_SUBSTITUTION_LEN && plausibleTypoApart(syllable, input, pos)) {
+            // **两字母音节也要能救**（ni→mi、de→se 这种），它们占了词库音节的
+            // 三成 —— 全排除掉等于三成的常用词打错一个字就找不回来（实测 23%）。
+            //
+            // 但要防"假切法"：输入片段本身已经是一个**完整音节**时（打 zhe 想要
+            // 「这」），不能再把它当成"前一段音节 + 一个被打错的两字母音节"来拆。
+            // 实测的坏例子：zhe 被拆成 z + he，而 he 又被当成 ge（h/g 是邻键，
+            // he 是合法音节，两道检查都过），于是「这个」在输入 zhe 时就以
+            // "错 1 个"冒出来 —— 用户还没打 ge 呢。这条由 PinyinTrieTest
+            // 的「输入用完时不再往深处走」守着。
+            boolean fragmentIsWholeSyllable =
+                    pos + len <= remaining && PinyinSyllables.isValid(input.substring(pos, pos + len));
+            boolean substitutionOkay = len >= MIN_SUBSTITUTION_LEN
+                    || (len == 2 && !fragmentIsWholeSyllable && plausibleTypoApart(syllable, input, pos)
+                        && PinyinSyllables.isValid(input.substring(pos, pos + len)));
+            if (substitutionOkay && plausibleTypoApart(syllable, input, pos)) {
                 walk(child, input, pos + len, syllables + 1, abbrev, errors + 1,
                         maxErrors, errors + 1, visited, visitBudget, complete, partial,
                         completeLimit, depthCount);

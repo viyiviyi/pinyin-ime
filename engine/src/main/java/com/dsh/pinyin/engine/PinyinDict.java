@@ -308,6 +308,30 @@ public final class PinyinDict {
     }
 
     /** 整串拼音精确命中，结果按词频降序。 */
+    /**
+     * 查一个词的词频。查不到返回 0。
+     *
+     * <p>给"从索引里捞出来的词"用：索引只存词本身，词频还得回词库拿，
+     * 否则候选池里这些词的权重会是 0，排序时全沉底。
+     */
+    public int freqOf(String pinyinKey, String word) {
+        List<Entry> list = byPinyin.get(pinyinKey);
+        if (list != null) {
+            for (Entry e : list) {
+                if (e.word.equals(word)) {
+                    return e.freq;
+                }
+            }
+        }
+        // 注音对不上（索引里存的可能是不带撇号的写法）就从全表找一次
+        for (Entry e : entries) {
+            if (e.word.equals(word)) {
+                return e.freq;
+            }
+        }
+        return 0;
+    }
+
     public List<Entry> exact(String pinyinKey) {
         List<Entry> list = byPinyin.get(pinyinKey);
         return list == null ? Collections.emptyList() : list;

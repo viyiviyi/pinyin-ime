@@ -353,16 +353,19 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             return;
         }
         candidateExecutor().execute(() -> {
-            CandidateReranker loaded = null;
-            try (InputStream in = getAssets().open("reranker.model")) {
-                loaded = CandidateReranker.load(in);
+            com.dsh.pinyin.engine.ScorerReranker loaded = null;
+            try (InputStream in = getAssets().open("scorer.model")) {
+                com.dsh.pinyin.engine.Vocabulary vocab =
+                        com.dsh.pinyin.engine.Vocabulary.build(loadFactoryDict());
+                com.dsh.pinyin.engine.PinyinDict dict = loadFactoryDict();
+                loaded = com.dsh.pinyin.engine.ScorerReranker.load(in, vocab, dict);
             } catch (Exception e) {
-                Log.w(TAG, "候选重排器加载失败，不重排", e);
+                Log.w(TAG, "候选打分器加载失败，不重排", e);
             }
-            final CandidateReranker ready = loaded;
+            final com.dsh.pinyin.engine.ScorerReranker ready = loaded;
             handler.post(() -> {
                 if (ready != null && engine == target && rerankEnabled) {
-                    target.attachCandidateReranker(ready);
+                    target.attachScorerReranker(ready);
                     refreshCandidates();
                 }
             });
@@ -1185,14 +1188,22 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
      * 一条都不动。权重文件读不出来就当作不重排，不影响打字。
      */
     private void loadCandidateReranker(ImeEngine target) {
-        try (InputStream in = getAssets().open("reranker.model")) {
-            target.attachCandidateReranker(
-                    CandidateReranker.load(in));
-            Log.i(TAG, "候选重排器已挂载");
+        try (InputStream in = getAssets().open("scorer.model")) {
+            com.dsh.pinyin.engine.PinyinDict dict = loadFactoryDict();
+            target.attachScorerReranker(com.dsh.pinyin.engine.ScorerReranker.load(
+                    in, com.dsh.pinyin.engine.Vocabulary.build(dict), dict));
+            Log.i(TAG, "候选打分器已挂载");
         } catch (java.io.FileNotFoundException e) {
-            Log.i(TAG, "没有随包的重排器，不重排第 6 位之后");
+            Log.i(TAG, "没有随包的打分器，不重排");
         } catch (IOException e) {
-            Log.w(TAG, "重排器读不出来，不重排", e);
+            Log.w(TAG, "打分器读不出来，不重排", e);
+        }
+    }
+
+    /** 读随包的词库（打分器要用它把字映射到字表下标、查注音）。 */
+    private com.dsh.pinyin.engine.PinyinDict loadFactoryDict() throws IOException {
+        try (InputStream in = getAssets().open("pinyin.dict")) {
+            return com.dsh.pinyin.engine.PinyinDict.load(in);
         }
     }
 

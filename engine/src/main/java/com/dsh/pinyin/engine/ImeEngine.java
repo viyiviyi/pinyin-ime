@@ -100,6 +100,14 @@ public final class ImeEngine {
          * 只有用户真教过之后，才允许他的习惯覆盖默认。
          */
         public final boolean learnt;
+        /**
+         * 是不是**错误拼音索引**查回来的候选。
+         *
+         * 排在精确匹配之后、容错猜测之前：索引覆盖的是"打错一个键"，
+         * 它比逐字母猜的容错可信（查表命中的是词库里确有其词的条目），
+         * 但不如"用户确实打对了"的精确匹配。
+         */
+        public final boolean indexed;
         /** 模型对这句话的平均对数概率（每字一份，越高越像话）；非解码候选为 0。 */
         public final float modelAverage;
 
@@ -107,6 +115,14 @@ public final class ImeEngine {
                   boolean fromCorrection, boolean appPreferred, boolean complete,
                   boolean fuzzy, int consumed, boolean composed, boolean decoded,
                   boolean learnt, float modelAverage) {
+            this(word, pinyin, score, fromCorrection, appPreferred, complete, fuzzy,
+                    consumed, composed, decoded, learnt, modelAverage, false);
+        }
+
+        Candidate(String word, String pinyin, float score,
+                  boolean fromCorrection, boolean appPreferred, boolean complete,
+                  boolean fuzzy, int consumed, boolean composed, boolean decoded,
+                  boolean learnt, float modelAverage, boolean indexed) {
             this.word = word;
             this.pinyin = pinyin;
             this.score = score;
@@ -118,6 +134,7 @@ public final class ImeEngine {
             this.composed = composed;
             this.decoded = decoded;
             this.learnt = learnt;
+            this.indexed = indexed;
             this.modelAverage = modelAverage;
         }
 
@@ -254,6 +271,21 @@ public final class ImeEngine {
     private PinyinModel pinyinDecoderForSave;
     /** 候选重排器：只排第 6 位之后，没挂就是 null。 */
     private CandidateReranker candidateReranker;
+    /** 错误拼音索引，没挂就是 null（功能缺失，不影响正常打字）。 */
+    private TypoIndex typoIndex;
+
+    /** 一次最多从索引里取几个词。 */
+    private static final int TYPO_INDEX_LIMIT = 5;
+    /**
+     * 索引命中的匹配质量折扣。
+     *
+     * <p>**它不再负责"让索引别插队"** —— 那件事交给档位（见 {@code Match.indexed}）。
+     * 早先靠把它压到 0.45 来降权，既没解决问题（档位没动，索引词照样挤占同档），
+     * 又在真的打错时把正确答案压到分数很低、抢不到候选名额。
+     *
+     * <p>现在它只表示"这不是用户原样打出来的"，给一个和容错切分同量级的折扣。
+     */
+    private static final float TYPO_INDEX_QUALITY = 0.75f;
     /** 文字链（每个字后面最常接什么字），没挂就是 null。 */
     private BigramModel bigram;
     /**
@@ -386,6 +418,31 @@ public final class ImeEngine {
      * 词频、用户学习和现有模型分定，一条都不动。所以就算重排器判断错了，用户
      * 首选的那几个词也不会被它挤下去 —— 这是接入它的前提。
      */
+    private ScorerReranker scorerReranker;
+
+    /** 挂上新的打分器（SCORER_* 结构）。它和 {@link #attachCandidateReranker} 二选一。 */
+    public void attachScorerReranker(ScorerReranker scorer) {
+        this.scorerReranker = scorer;
+    }
+
+    /** 挂上错误拼音索引。{@code null} 表示没有这份数据。 */
+    public void attachTypoIndex(TypoIndex index) {
+        this.typoIndex = index;
+    }
+
+    public TypoIndex typoIndex() {
+        return typoIndex;
+    }
+
+    public ScorerReranker scorerReranker() {
+        return scorerReranker;
+    }
+
+    /** 当前挂着哪个重排器（新的优先）。 */
+    private Object activeReranker() {
+        return scorerReranker != null ? scorerReranker : candidateReranker;
+    }
+
     public void attachCandidateReranker(CandidateReranker reranker) {
         this.candidateReranker = reranker;
     }
@@ -908,6 +965,42 @@ public final class ImeEngine {
                     match.complete, match.fuzzy(), match.consumed);
         }
 
+        // **错误拼音索引**：直接查表，把"打错了的输入"对应的词捞回来。
+        //
+        // 为什么单开这一条：上面音节树那条路是"搜索"，受 search 预算限制，
+        // 简拼错一个键的召回实测是 0；邻键纠错那条虽然也是纠错，但它是把整串
+        // 逐字母替换后再走一遍搜索，代价高、收得也少。
+        //
+        // 索引是 O(1) 哈希查表（实测一次 10 微秒），专门覆盖两种最常见的手滑：
+        // 全打首字母时错一个键（yg → ug）、两字母音节内错一个键（bi'ru → gi'ru）。
+        // 范围是用户定的，别自己扩大：不收多打、不收少打、不收长音节替换。
+        if (typoIndex != null && isAsciiLetters(normalized) && !hasExactInPool(pool)) {
+            List<String> hits = typoIndex.lookup(normalized);
+
+            List<String> hitPinyin = typoIndex.lookupPinyin(normalized);
+            for (int i = 0; i < hits.size() && i < TYPO_INDEX_LIMIT; i++) {
+                String word = hits.get(i);
+                String py = i < hitPinyin.size() ? hitPinyin.get(i) : "";
+                int freq = dict.freqOf(py, word);
+                // **complete 给 true、fuzzy 给 false**，两条都踩过坑。
+                //
+                // complete 是排序的**第一关键字**（complete 的排在没打完的前面），
+                // 比分数还靠前。一开始给 false，结果「一个」算出来的分数 5.886 是
+                // 全场最高，却排在 673 个"打完了"的候选后面，最后被截掉 ——
+                // 索引等于白建。它本来就是打完了的：yf 正是「一个」的完整简拼。
+                //
+                // fuzzy 给 false：那会让 putMadeBehind 把它挪出第一屏，
+                // 而 13 位之后又被段位规则限制成"只有 13~25 能出词"，几十个
+                // 词抢不过来。查表命中的是词库里确有其词的条目，不是"猜"；
+                // 真正"猜"的是容错切分那种。
+                //
+                // quality 仍打折，让它排在人**打对了**的候选之后（档位上见
+                // Match.indexed 与 candidateOrder）。
+                addToPool(pool, word, py, freq, TYPO_INDEX_QUALITY, true, false,
+                        normalized.length(), /*indexed=*/true);
+            }
+        }
+
         // 键盘邻键纠错：短输入时，把每个字母依次换成键盘上挨着的键再试一遍。
         //
         // 打 ww 很可能是想打 we（w 和 e 紧挨着），而 we 能出「为」「位」这一批。
@@ -1207,7 +1300,7 @@ public final class ImeEngine {
             scored.add(new Candidate(match.word, match.pinyin, total,
                     corrBoost > 0f, appBoost > 0.5f, match.complete, match.fuzzy,
                     match.consumed, match.composed, match.decoded,
-                    learntCandidate, match.modelAverage));
+                    learntCandidate, match.modelAverage, match.indexed));
         }
 
         tick(5);
@@ -1528,8 +1621,10 @@ public final class ImeEngine {
         for (int i = 0; i < words.size(); i++) {
             engineScores[i] = list.get(slots.get(i)).score;
         }
-        final float[] scores = candidateReranker.score(
-                context.toString(), pinyin, words, engineScores);
+        // 新的打分器优先；没挂就退回旧的（旧的是负收益，只留作回退）
+        final float[] scores = scorerReranker != null
+                ? scorerReranker.score(context.toString(), pinyin, words, engineScores)
+                : candidateReranker.score(context.toString(), pinyin, words, engineScores);
         Integer[] order = new Integer[words.size()];
         for (int i = 0; i < order.length; i++) {
             order[i] = i;
@@ -2035,6 +2130,17 @@ public final class ImeEngine {
         if (exactA != exactB) {
             return exactA ? -1 : 1;
         }
+        // **索引候选排在精确匹配之后。**
+        //
+        // 位置在"单个汉字的同音精确匹配"之后、任何"拼出来的/猜的"之前。
+        // 索引覆盖的是"打错一个键"，查表命中的是词库里确有其词的条目 ——
+        // 比逐字母猜的容错可信，但用户**确实打对了**的时候，精确匹配一律先行。
+        // 原来这里没有这一档，索引词和精确匹配同标 complete 只比分数，
+        // 实测把「全简拼全对」的首位从 185/300 拖到 47/300。
+        int byIndexed = Boolean.compare(a.indexed, b.indexed);
+        if (byIndexed != 0) {
+            return byIndexed;
+        }
         int byComposed = Boolean.compare(a.composed, b.composed);
         if (byComposed != 0) {
             return byComposed;
@@ -2534,9 +2640,45 @@ public final class ImeEngine {
         addToPool(pool, entry.word, entry.pinyin, entry.freq, quality, complete, false, consumed);
     }
 
+    /**
+     * 候选池里有没有"打完了的精确匹配"。
+     *
+     * <p>这是索引该不该插手的**唯一判据**。实测（engine 探针
+     * TypoRankCheckTest.打对与打错时精确匹配的条数）：
+     * <ul>
+     *   <li>打对（yg / nh / zs）：第一屏 5 条精确匹配，全池 15 条；</li>
+     *   <li>打错（nja / zsa / ug）：第一屏 0 条，全池 0 条。</li>
+     * </ul>
+     * 界线干净。打对的时候用户已经有正确答案了，索引再多塞 40 个词进来，
+     * 只会把后排堵死（实测「通过、一般、用户」把「应该、有个、有关」挤走）。
+     *
+     * <p>不算 {@code fuzzy}（那是猜的）、不算 {@code composed}（拼出来的）。
+     */
+    private static boolean hasExactInPool(Map<String, Match> pool) {
+        for (Match match : pool.values()) {
+            if (match.complete && !match.fuzzy && !match.composed && !match.indexed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void addToPool(Map<String, Match> pool, String word, String pinyin,
                                   int freq, float quality, boolean complete, boolean fuzzy,
                                   int consumed) {
+        addToPool(pool, word, pinyin, freq, quality, complete, fuzzy, consumed, false);
+    }
+
+    /**
+     * 带"是不是索引查回来的"标记的那一版。
+     *
+     * <p>索引候选单独占一档（见 {@link Match#indexed}）。**合并规则要特别当心**：
+     * 同一个词如果也有正常路径命中它，那就以正常路径为准，索引这一条不该把
+     * 它的 indexed 标记粘上去 —— 否则一个本来打对了的词会被自己拖到索引档里。
+     */
+    private static void addToPool(Map<String, Match> pool, String word, String pinyin,
+                                  int freq, float quality, boolean complete, boolean fuzzy,
+                                  int consumed, boolean indexed) {
         Match existing = pool.get(word);
         if (existing != null) {
             if (quality > existing.quality) {
@@ -2574,12 +2716,20 @@ public final class ImeEngine {
                 }
                 existing.fuzzy = false;
             }
+            // **正常路径命中过这个词，就不再算索引候选。**
+            // 索引是兜底：同一个词如果音节树/词库本来就能给出来，它是"打对了"
+            // 的那一批，不该被拖进索引档里排在别人后面。
+            if (!indexed) {
+                existing.indexed = false;
+            }
             return;
         }
         if (pool.size() >= MAX_POOL) {
             return;
         }
-        pool.put(word, new Match(word, pinyin, freq, quality, complete, fuzzy, consumed));
+        Match fresh = new Match(word, pinyin, freq, quality, complete, fuzzy, consumed);
+        fresh.indexed = indexed;
+        pool.put(word, fresh);
     }
 
     /** 候选池里的中间结构，quality / complete / fuzzy 会被后续切法抬高。 */
@@ -2619,6 +2769,16 @@ public final class ImeEngine {
          * 不欠模型什么，所以打分时把模型项跳过。
          */
         boolean english;
+        /**
+         * 是不是**错误拼音索引**查回来的（见 {@link TypoIndex}）。
+         *
+         * <p>它必须单独占一档，排在"打对了的精确匹配"之后：索引的定位是兜底，
+         * 不是插队。原来它和精确匹配同标 complete=true，同档里只比分数，
+         * 结果 40 个索引词把本来对的候选挤掉 —— 实测「全简拼全对」的首位
+         * 从 185/300 掉到 47/300。单独一档之后，打对时精确匹配一律在它前面，
+         * 打错时又没有精确匹配，它自然顶上来。
+         */
+        boolean indexed;
         /**
          * 模型对这条候选的**平均**对数概率（每字一份；非解码候选为 0）。
          *
