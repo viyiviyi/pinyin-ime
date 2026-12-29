@@ -7,10 +7,12 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
+import android.content.res.ColorStateList;
 import android.os.Build;
 import android.inputmethodservice.InputMethodService;
 import android.os.Handler;
@@ -744,15 +746,20 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         // 输入框跟着上下跳一次 —— 还是每打一个字母跳一次。拼音条只是个提示，
         // 不该有这个后果，所以它改成浮在候选栏上方、跟布局高度无关的一层。
         composingView = new TextView(this);
-        composingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        composingView.setTextColor(theme.barText);
-        composingView.setPadding(dp(12), 0, dp(12), 0);
+        // 拼音是"正在拼的字母"，不是候选词：用主色的浅底胶囊把它和下面那排黑字
+        // 候选区分开。原来是一小块和候选栏同色的底、压着候选栏顶边的一条细字，
+        // 看着像从上一屏漏下来的残字。
+        composingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        composingView.setTextColor(theme.accent);
+        composingView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        composingView.setGravity(Gravity.CENTER);
+        composingView.setPadding(dp(12), dp(4), dp(12), dp(4));
         // 折行、最多三行。**折行会让它变高，这没问题** —— 它是浮在窗口外面的
         // 一层，长高只朝屏幕上方长，输入法窗口一个像素都不动，输入框不会跟着跳。
         // （这一点和最早那版正好相反：那版它是根布局里的一行，折行就是撑高窗口。）
         composingView.setMaxLines(COMPOSING_MAX_LINES);
         composingView.setEllipsize(TextUtils.TruncateAt.START);
-        composingView.setBackgroundColor(theme.barBackground);
+        composingView.setBackground(composingPill());
         // 弹层的内容 View 也得有 LayoutParams：手动 measure 它的时候要用到，
         // 没有就是一句 NullPointerException。
         composingView.setLayoutParams(new ViewGroup.LayoutParams(
@@ -764,9 +771,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
         // 面板标题。拼音搬走之后这一格就是它自己的了。
         panelTitleView = new TextView(this);
-        panelTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        panelTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        panelTitleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         panelTitleView.setTextColor(theme.barText);
-        panelTitleView.setPadding(dp(12), 0, dp(6), 0);
+        panelTitleView.setPadding(dp(16), 0, dp(6), 0);
         panelTitleView.setSingleLine(true);
         panelTitleView.setGravity(Gravity.CENTER_VERTICAL);
         panelTitleView.setVisibility(View.GONE);
@@ -1762,7 +1770,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         candidateBar.removeAllViews();
         int shown = Math.min(list.size(), CANDIDATES_SHOWN);
         for (int i = 0; i < shown; i++) {
-            candidateBar.addView(makeCandidateView(list.get(i)));
+            candidateBar.addView(makeCandidateView(list.get(i), i == 0));
         }
         if (candidateScroll != null && scrollX > 0) {
             candidateScroll.post(() -> candidateScroll.scrollTo(scrollX, 0));
@@ -1894,7 +1902,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private View makeSuggestionView(ImeEngine.Suggestion suggestion) {
         TextView view = new TextView(this);
         view.setText(suggestion.word);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
         view.setTextColor(theme.barText);
         // 和候选词同一套尺寸：它们本来就该长得一样，见 makeCandidateView 的说明
         view.setPadding(dp(14), dp(4), dp(14), dp(4));
@@ -2140,6 +2148,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 顶栏右侧那种**固定宽度**的图标按钮（面板页用的就是它，不平铺）。 */
     private View barIconButton(int icon, String name, View.OnClickListener onClick) {
         View view = iconToolButton(icon, name, onClick);
+        // 面板顶栏右侧这几个图标带一块白底圆角：面板底色是浅灰蓝，白块和它分得开，
+        // 也让"这一格能点"有边界。空闲工具栏那边保持裸图标（旧约定：不套方框）。
+        view.setBackground(roundedFill(theme.panelKey, 12));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 dp(58), ViewGroup.LayoutParams.MATCH_PARENT);
         params.setMargins(dp(3), dp(5), dp(3), dp(5));
@@ -2188,8 +2199,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private View toolButton(String label, View.OnClickListener onClick) {
         TextView view = new TextView(this);
         view.setText(label);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         view.setTextColor(theme.barSubText);
+        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         centerKeyText(view);
         view.setContentDescription(label);
         view.setOnClickListener(onClick);
@@ -2224,10 +2236,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         TextView view = new TextView(this);
         view.setText(label);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        view.setTextColor(theme.barSubText);
+        view.setTextColor(theme.accent);
+        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        view.setBackground(roundedFill(theme.candidateHighlight, 14));
         centerKeyText(view);
         view.setContentDescription(label);
-        view.setPadding(dp(10), 0, dp(10), 0);
+        view.setPadding(dp(12), 0, dp(12), 0);
         view.setOnClickListener(onClick);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
@@ -2236,11 +2250,24 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     private View makeCandidateView(ImeEngine.Candidate candidate) {
+        return makeCandidateView(candidate, false);
+    }
+
+    /**
+     * 一个候选词。
+     *
+     * @param primary 是不是第一个候选（直接敲空格上屏的那个）。是的话用主色加粗，
+     *                其余保持主文字色 —— 一屏候选里得有个"默认答案"，但它不能
+     *                靠一块底色抢眼（原来那种浅蓝底只在"当前应用偏好"时才出现，
+     *                看起来像随机染色）。
+     */
+    private View makeCandidateView(ImeEngine.Candidate candidate, boolean primary) {
         TextView view = new TextView(this);
         // 纠错学来的词前面加个记号，用户能看出"这是我教它的"
         view.setText(candidate.fromCorrection ? "★" + candidate.word : candidate.word);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        view.setTextColor(candidate.fromCorrection ? theme.accent : theme.barText);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+        view.setTextColor(candidate.fromCorrection || primary ? theme.accent : theme.barText);
+        view.setTypeface(primary ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         // 上下留 4dp 只当**最小留白**，字的位置交给居中：候选栏高度是定死的，
         // 靠上下 padding 把字顶到中间的话，栏一被压矮字就出界（用户报过这个）。
         centerKeyText(view);
@@ -2287,11 +2314,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
 
         LinearLayout menu = panelColumn();
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.panelBackground);
-        bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), theme.panelKeyPressed);
-        menu.setBackground(bg);
+        menu.setBackground(roundedFill(theme.panelKey, 14, theme.panelKeyPressed, 1));
         menu.setPadding(dp(4), dp(4), dp(4), dp(4));
         // 自造词优先报"移除"：万一某个词既在用户词库里又在词库里，删掉自造的那份
         // 才是用户长按想要的，"还原词频"对他没有意义。
@@ -2457,8 +2480,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
             candidateScroll.setBackgroundColor(theme.barBackground);
         }
         if (composingView != null) {
-            composingView.setTextColor(theme.barText);
-            composingView.setBackgroundColor(theme.barBackground);
+            composingView.setTextColor(theme.accent);
+            composingView.setBackground(composingPill());
         }
         if (panelTitleView != null) {
             // 标题是这一条上的"屏名"，比旁边那些灰按钮重一档
@@ -2731,6 +2754,54 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
     }
 
+    /**
+     * 一个纯色的圆角块，可以带一圈很细的描边。
+     *
+     * <p>界面里几乎所有"面"（胶囊拼音条、工具按钮底、面板键、选中的选项）都是
+     * 这一种画法，只是颜色、圆角和描边不同。统一走这里，省得到处手写
+     * GradientDrawable 时一处一个圆角、一处一个描边粗细，最后看着像七拼八凑。
+     */
+    private GradientDrawable roundedFill(int color, float radiusDp) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(radiusDp));
+        return bg;
+    }
+
+    private GradientDrawable roundedFill(int color, float radiusDp, int strokeColor, float strokeDp) {
+        GradientDrawable bg = roundedFill(color, radiusDp);
+        bg.setStroke(Math.max(1, Math.round(dp(strokeDp))), strokeColor);
+        return bg;
+    }
+
+    /** 拼音浮层那颗胶囊：浅主色底 + 主色文字。 */
+    private GradientDrawable composingPill() {
+        return roundedFill(theme.candidateHighlight, 12);
+    }
+
+    /** 滑块统一用主色：系统默认主题是绿色，和我们的明蓝主色打架。 */
+    private void tintSeekBar(SeekBar bar) {
+        bar.setProgressTintList(ColorStateList.valueOf(theme.accent));
+        bar.setThumbTintList(ColorStateList.valueOf(theme.accent));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(theme.panelKeyPressed));
+    }
+
+    /** 开关也用主色：打开是明蓝，关闭是灰轨 + 灰钮。 */
+    private void tintSwitch(Switch sw) {
+        int[][] states = new int[][]{
+                new int[]{android.R.attr.state_checked},
+                new int[]{}
+        };
+        // 打开：主色轨道 + 白色圆钮；关闭：灰轨 + 灰钮。原来打开时钮和轨都是
+        // 浅蓝，圆钮糊在轨道里看不出是个开关。
+        int uncheckedThumb = theme.dark ? 0xFF8C99AE : 0xFF9AA6B8;
+        int checkedThumb = theme.dark ? 0xFF101827 : 0xFFFFFFFF;
+        sw.setThumbTintList(new ColorStateList(states,
+                new int[]{checkedThumb, uncheckedThumb}));
+        sw.setTrackTintList(new ColorStateList(states,
+                new int[]{theme.accent, theme.panelKeyPressed}));
+    }
+
     /** 只有上半圆角或只有下半圆角的面板底色。 */
     private GradientDrawable roundedPanel(int color, int topRadiusDp, int bottomRadiusDp) {
         GradientDrawable bg = new GradientDrawable();
@@ -2782,6 +2853,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         heightValue.setText(KeyboardMetrics.describe(keyboardHeight));
 
         SeekBar bar = new SeekBar(this);
+        tintSeekBar(bar);
         bar.setTag("keyboardHeight");
         bar.setMax(KeyboardMetrics.PROGRESS_MAX);
         bar.setProgress(KeyboardMetrics.progressFromScale(keyboardHeight));
@@ -2846,6 +2918,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         tiltValue.setText(tiltDescribe());
 
         SeekBar tiltBar = new SeekBar(this);
+        tintSeekBar(tiltBar);
         tiltBar.setTag("tiltShift");
         // -1..1 映射成 0..200，中间点 100 就是平直
         tiltBar.setMax(200);
@@ -2912,8 +2985,9 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         panel.addView(panelLabel("输入习惯"));
         Switch suggestSwitch = new Switch(this);
         suggestSwitch.setText("词语联想（上屏之后接着猜下一个词）");
-        suggestSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        suggestSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         suggestSwitch.setTextColor(theme.panelText);
+        tintSwitch(suggestSwitch);
         suggestSwitch.setChecked(suggestEnabled);
         suggestSwitch.setTag("suggest");
         suggestSwitch.setOnCheckedChangeListener((buttonView, checked) -> {
@@ -3108,6 +3182,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private TextView arrowKey(String label, int keyCode) {
         TextView view = panelKey(label, v -> sendArrow(keyCode));
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        view.setTextColor(theme.accent);
         view.setOnTouchListener(new RepeatTouch(() -> sendArrow(keyCode)));
         return view;
     }
@@ -3133,10 +3208,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     }
 
     private void styleSelectKey(TextView view) {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(selectMode ? theme.accent : theme.panelKey);
-        bg.setCornerRadius(dp(8));
-        view.setBackground(bg);
+        view.setBackground(roundedFill(selectMode ? theme.accent : theme.panelKey, 14));
         view.setTextColor(selectMode ? activeTextColor() : theme.panelText);
     }
 
@@ -3214,11 +3286,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         }
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.panelBackground);
-        bg.setCornerRadius(dp(12));
-        content.setBackground(bg);
-        content.setPadding(dp(10), dp(10), dp(10), dp(10));
+        content.setBackground(roundedFill(theme.panelKey, 18, theme.panelKeyPressed, 1));
+        content.setPadding(dp(12), dp(12), dp(12), dp(12));
 
         replaceFindBox = newReplaceBox("查找内容");
         replaceWithBox = newReplaceBox("替换为");
@@ -3404,12 +3473,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (row == null || box == null) {
             return;
         }
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.panelKey);
-        bg.setCornerRadius(dp(8));
-        // 键盘敲出来的字进哪个框，得一眼看得出来
-        bg.setStroke(dp(active ? 2 : 1), active ? theme.accent : theme.panelKeyPressed);
-        row.setBackground(bg);
+        // 键盘敲出来的字进哪个框，得一眼看得出来：激活的框是 2dp 主色描边，
+        // 另一个是 1dp 淡描边。圆角和整页卡片同一档。
+        row.setBackground(roundedFill(theme.panelKey, 12,
+                active ? theme.accent : theme.panelKeyPressed, active ? 2 : 1));
         // 查找框右边要让出"N 处"那一块，不然用户打的字会钻到它底下。
         // 走的是内边距而不是遮罩：文字自己就会在它左边停下，长文本也是。
         // 上下各留 8dp：多行内容贴着上下描边会显得局促，光标也顶到框边。
@@ -3426,10 +3493,8 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         if (replaceDoButton == null) {
             return;
         }
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(replaceAllowed ? theme.accent : theme.panelKey);
-        bg.setCornerRadius(dp(8));
-        replaceDoButton.setBackground(bg);
+        replaceDoButton.setBackground(roundedFill(
+                replaceAllowed ? theme.accent : theme.panelKeyPressed, 21));
         replaceDoButton.setTextColor(replaceAllowed ? activeTextColor() : theme.barSubText);
         replaceDoButton.setEnabled(replaceAllowed);
     }
@@ -3763,10 +3828,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
         view.setSingleLine(true);
         view.setGravity(Gravity.CENTER);
         view.setPadding(dp(2), dp(2), dp(2), dp(2));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.panelKey);
-        bg.setCornerRadius(dp(8));
-        view.setBackground(bg);
+        view.setBackground(roundedFill(theme.panelKey, 14));
         return view;
     }
 
@@ -3786,11 +3848,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private void showClipboardItemMenu(View anchor, String text) {
         hideClipboardMenu();
         LinearLayout menu = panelColumn();
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.panelBackground);
-        bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), theme.panelKeyPressed);
-        menu.setBackground(bg);
+        menu.setBackground(roundedFill(theme.panelKey, 14, theme.panelKeyPressed, 1));
         menu.setPadding(dp(4), dp(4), dp(4), dp(4));
 
         if (clipboardShowingFavorites) {
@@ -3908,9 +3966,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private TextView panelLabel(String text) {
         TextView view = new TextView(this);
         view.setText(text);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        view.setLetterSpacing(0.04f);
         view.setTextColor(theme.barSubText);
-        view.setPadding(0, dp(10), 0, dp(2));
+        view.setPadding(dp(4), dp(12), 0, dp(4));
         return view;
     }
 
@@ -3942,14 +4002,12 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private TextView panelKey(String label, View.OnClickListener onClick) {
         TextView view = new TextView(this);
         view.setText(label);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         view.setTextColor(theme.panelText);
         centerKeyText(view);
         view.setPadding(dp(8), dp(8), dp(8), dp(8));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.panelKey);
-        bg.setCornerRadius(dp(8));
-        view.setBackground(bg);
+        view.setBackground(roundedFill(theme.panelKey, 14));
         view.setOnClickListener(onClick);
         // 带一圈外边距。挤在一起的话，一整列按钮会贴成一根被切了几刀的长条，
         // 看不出是几个独立的键
@@ -3970,10 +4028,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private View iconPanelKey(int icon, String name, String badge,
                               View.OnClickListener onClick, View.OnTouchListener touch) {
         FrameLayout holder = new FrameLayout(this);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(theme.panelKey);
-        bg.setCornerRadius(dp(8));
-        holder.setBackground(bg);
+        holder.setBackground(roundedFill(theme.panelKey, 14));
 
         ImageView image = new ImageView(this);
         image.setImageDrawable(ImeIcons.of(icon, theme.panelText, dp(22)));
@@ -4053,9 +4108,11 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     /** 设置面板里那种"宽扁的整行"。 */
     private View panelAction(String label, View.OnClickListener onClick) {
         TextView view = panelKey(label, onClick);
+        view.setBackground(roundedFill(theme.accent, 22));
+        view.setTextColor(activeTextColor());
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
-        params.setMargins(0, dp(4), 0, 0);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        params.setMargins(0, dp(6), 0, 0);
         view.setLayoutParams(params);
         return view;
     }
@@ -4078,10 +4135,7 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
 
     /** 主题选择那种左右并排的按钮，选中的那个高亮。 */    private TextView panelChoice(String label, boolean selected, View.OnClickListener onClick) {
         TextView view = panelKey(label, onClick);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(selected ? theme.accent : theme.panelKey);
-        bg.setCornerRadius(dp(8));
-        view.setBackground(bg);
+        view.setBackground(roundedFill(selected ? theme.accent : theme.panelKey, 21));
         view.setTextColor(selected ? activeTextColor() : theme.panelText);
         view.setTag(selected ? "selected" : "unselected");
         return view;
@@ -4467,9 +4521,10 @@ public class PinyinInputMethod extends InputMethodService implements KeyboardVie
     private void paintKey(TextView view, boolean highlighted) {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(highlighted ? theme.accent : theme.panelKey);
-        bg.setCornerRadius(dp(6));
+        bg.setCornerRadius(dp(12));
         view.setBackground(bg);
         view.setTextColor(highlighted ? activeTextColor() : theme.barSubText);
+        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
     }
 
     /** 没在持续长按时那个点的颜色：留着形，但压得很淡，不至于抢眼。 */

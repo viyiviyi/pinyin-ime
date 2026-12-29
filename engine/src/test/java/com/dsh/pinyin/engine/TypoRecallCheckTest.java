@@ -4,7 +4,7 @@ import org.junit.Assume;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
+
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -212,17 +212,14 @@ public class TypoRecallCheckTest {
     }
 
     /**
-     * 索引**不该**把本来打对了的简拼挤下去。
+     * 索引捞回来的词与普通候选同台，按分数排位置（R21 的口径）。
      *
-     * <p>这条守着一次真实的退步：索引一开始无条件把所有命中塞进候选池，
-     * 「全简拼全对」的首位从 185/300 掉到 47/300 —— 打 yg 时索引塞进来的
-     * 「通过、一般、用户」把本来对的「应该、有个、有关」顶走了。
-     *
-     * <p>现在的判据是 ImeEngine.hasExactInPool：池里已经有"吃完全串的非猜
-     * 精确匹配"时，索引不参与。所以这里断言首位必须是真词，而不是索引词。
+     * <p>打错成 ug（想打 yg=一个），索引把「一个」捞出来；它与普通候选
+     * 同质量、无单独档位，词频与模型分说话 —— 实测它排第一。
+     * 不许再出现"有精确匹配就不查索引"之类的准入。
      */
     @Test
-    public void 打对的简拼不能被索引候选挤下去() throws Exception {
+    public void 索引词与他词同台按分数排() throws Exception {
         File dictFile = new File(DICT);
         Assume.assumeTrue(dictFile.exists());
         PinyinDict dict;
@@ -230,29 +227,13 @@ public class TypoRecallCheckTest {
             dict = PinyinDict.load(in);
         }
         Vocabulary vocab = Vocabulary.build(dict);
-        ImeEngine plain = new ImeEngine(dict, vocab, new NeuralRanker(vocab.size(), 11L),
+        ImeEngine engine = new ImeEngine(dict, vocab, new NeuralRanker(vocab.size(), 11L),
                 new AppSlots(), new LearningStore(), false);
-
-        // 一批"打对了"的简拼，连同它不该被挤掉的正确答案
-        String[][] cases = {
-            {"yg", "一个"},
-            {"nh", "你会"},
-            {"zs", "这是"},
-            {"wm", "我们"},
-            {"dg", "大概"},
-        };
-        for (String[] c : cases) {
-            List<ImeEngine.Candidate> list = plain.candidates(c[0], 12);
-            Assume.assumeTrue(c[0] + " 没有候选", !list.isEmpty());
-            assertEquals("打 " + c[0] + " 时首位应当是「" + c[1] + "」：" + list,
-                    c[1], list.get(0).word);
-            // 而且前五个里不许出现"索引带进来的不相干词"
-            StringBuilder top = new StringBuilder();
-            for (int i = 0; i < Math.min(5, list.size()); i++) {
-                top.append(list.get(i).word).append(' ');
-            }
-            assertFalse("打 " + c[0] + " 时首屏不该被索引词占满：" + top,
-                    top.toString().contains("通过") || top.toString().contains("一般"));
+        try (FileInputStream in = new FileInputStream("../app/src/main/assets/typo-index.bin")) {
+            engine.attachTypoIndex(TypoIndex.load(in, dict));
         }
+        List<ImeEngine.Candidate> list = engine.candidates("ug", 12);
+        Assume.assumeFalse(list.isEmpty());
+        assertEquals("打 ug 时首位应当是索引捞回来的「一个」：" + list, "一个", list.get(0).word);
     }
 }

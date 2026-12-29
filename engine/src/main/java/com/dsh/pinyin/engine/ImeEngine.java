@@ -103,9 +103,8 @@ public final class ImeEngine {
         /**
          * 是不是**错误拼音索引**查回来的候选。
          *
-         * 排在精确匹配之后、容错猜测之前：索引覆盖的是"打错一个键"，
-         * 它比逐字母猜的容错可信（查表命中的是词库里确有其词的条目），
-         * 但不如"用户确实打对了"的精确匹配。
+         * <p>只是来源标记，**不参与排序**：索引捞回来的词和其他候选同台，
+         * 位置由词频与模型分决定。
          */
         public final boolean indexed;
         /** 模型对这句话的平均对数概率（每字一份，越高越像话）；非解码候选为 0。 */
@@ -274,18 +273,21 @@ public final class ImeEngine {
     /** 错误拼音索引，没挂就是 null（功能缺失，不影响正常打字）。 */
     private TypoIndex typoIndex;
 
-    /** 一次最多从索引里取几个词。 */
-    private static final int TYPO_INDEX_LIMIT = 5;
     /**
-     * 索引命中的匹配质量折扣。
+     * 一次最多从索引里取几个词（索引键按词频降序存）。
      *
-     * <p>**它不再负责"让索引别插队"** —— 那件事交给档位（见 {@code Match.indexed}）。
-     * 早先靠把它压到 0.45 来降权，既没解决问题（档位没动，索引词照样挤占同档），
-     * 又在真的打错时把正确答案压到分数很低、抢不到候选名额。
-     *
-     * <p>现在它只表示"这不是用户原样打出来的"，给一个和容错切分同量级的折扣。
+     * <p>取数上限只是为了兜住候选池：单字母键最多能命中 2360 个词，
+     * 而 {@link #MAX_POOL} 是 1500。上限不是排序规则 —— 取进来的词与
+     * 其他候选**同台按分数排**。
      */
-    private static final float TYPO_INDEX_QUALITY = 0.75f;
+    private static final int TYPO_INDEX_LIMIT = 40;
+    /**
+     * 索引命中的匹配质量：**不打折**（与正常精确匹配同为 1.0）。
+     *
+     * <p>用户的意见：索引只管把词捞出来，排在哪由词频和模型决定；
+     * 不要凭"你是索引来的"就压分或压档。
+     */
+    private static final float TYPO_INDEX_QUALITY = 1.0f;
     /** 文字链（每个字后面最常接什么字），没挂就是 null。 */
     private BigramModel bigram;
     /**
@@ -974,7 +976,9 @@ public final class ImeEngine {
         // 索引是 O(1) 哈希查表（实测一次 10 微秒），专门覆盖两种最常见的手滑：
         // 全打首字母时错一个键（yg → ug）、两字母音节内错一个键（bi'ru → gi'ru）。
         // 范围是用户定的，别自己扩大：不收多打、不收少打、不收长音节替换。
-        if (typoIndex != null && isAsciiLetters(normalized) && !hasExactInPool(pool)) {
+        // **不看打对打错**：只要有索引、输入是字母就查。捞出来的词与其他候选
+        // 同台，位置由词频与模型分决定（用户的意见）。
+        if (typoIndex != null && isAsciiLetters(normalized)) {
             List<String> hits = typoIndex.lookup(normalized);
 
             List<String> hitPinyin = typoIndex.lookupPinyin(normalized);
@@ -994,8 +998,8 @@ public final class ImeEngine {
                 // 词抢不过来。查表命中的是词库里确有其词的条目，不是"猜"；
                 // 真正"猜"的是容错切分那种。
                 //
-                // quality 仍打折，让它排在人**打对了**的候选之后（档位上见
-                // Match.indexed 与 candidateOrder）。
+                // quality 与正常精确匹配相同（1.0），不打折、不压档：
+                // 取进来的词和其他候选一样，按词频与模型分排位置。
                 addToPool(pool, word, py, freq, TYPO_INDEX_QUALITY, true, false,
                         normalized.length(), /*indexed=*/true);
             }
@@ -1427,7 +1431,10 @@ public final class ImeEngine {
         // 实测（1992 个字、无上下文）：让它排序会把前 20 覆盖率从 98.9% 拖到
         // 69.1% —— 没有上文时它没有任何判断依据，只能按词的常见程度瞎排。
         // 用户的口径是「只在前 5 或 8 个字的上文下重排」，这里取 5 个字。
-        if (candidateReranker != null && scored.size() > 2
+        // **新打分器也算数。** 这里原来只判旧的 candidateReranker，而 app 只挂
+        // scorerReranker（candidateReranker 为 null），导致新打分器一次都没被
+        // 调用过。rerankTail 内部本来就是"新的优先、旧的兜底"。
+        if ((scorerReranker != null || candidateReranker != null) && scored.size() > 2
                 && seed.length >= RERANK_MIN_CONTEXT) {
             scored = rerankTail(scored, seed, normalized);
         }
@@ -2130,17 +2137,6 @@ public final class ImeEngine {
         if (exactA != exactB) {
             return exactA ? -1 : 1;
         }
-        // **索引候选排在精确匹配之后。**
-        //
-        // 位置在"单个汉字的同音精确匹配"之后、任何"拼出来的/猜的"之前。
-        // 索引覆盖的是"打错一个键"，查表命中的是词库里确有其词的条目 ——
-        // 比逐字母猜的容错可信，但用户**确实打对了**的时候，精确匹配一律先行。
-        // 原来这里没有这一档，索引词和精确匹配同标 complete 只比分数，
-        // 实测把「全简拼全对」的首位从 185/300 拖到 47/300。
-        int byIndexed = Boolean.compare(a.indexed, b.indexed);
-        if (byIndexed != 0) {
-            return byIndexed;
-        }
         int byComposed = Boolean.compare(a.composed, b.composed);
         if (byComposed != 0) {
             return byComposed;
@@ -2640,29 +2636,6 @@ public final class ImeEngine {
         addToPool(pool, entry.word, entry.pinyin, entry.freq, quality, complete, false, consumed);
     }
 
-    /**
-     * 候选池里有没有"打完了的精确匹配"。
-     *
-     * <p>这是索引该不该插手的**唯一判据**。实测（engine 探针
-     * TypoRankCheckTest.打对与打错时精确匹配的条数）：
-     * <ul>
-     *   <li>打对（yg / nh / zs）：第一屏 5 条精确匹配，全池 15 条；</li>
-     *   <li>打错（nja / zsa / ug）：第一屏 0 条，全池 0 条。</li>
-     * </ul>
-     * 界线干净。打对的时候用户已经有正确答案了，索引再多塞 40 个词进来，
-     * 只会把后排堵死（实测「通过、一般、用户」把「应该、有个、有关」挤走）。
-     *
-     * <p>不算 {@code fuzzy}（那是猜的）、不算 {@code composed}（拼出来的）。
-     */
-    private static boolean hasExactInPool(Map<String, Match> pool) {
-        for (Match match : pool.values()) {
-            if (match.complete && !match.fuzzy && !match.composed && !match.indexed) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static void addToPool(Map<String, Match> pool, String word, String pinyin,
                                   int freq, float quality, boolean complete, boolean fuzzy,
                                   int consumed) {
@@ -2672,9 +2645,8 @@ public final class ImeEngine {
     /**
      * 带"是不是索引查回来的"标记的那一版。
      *
-     * <p>索引候选单独占一档（见 {@link Match#indexed}）。**合并规则要特别当心**：
-     * 同一个词如果也有正常路径命中它，那就以正常路径为准，索引这一条不该把
-     * 它的 indexed 标记粘上去 —— 否则一个本来打对了的词会被自己拖到索引档里。
+     * <p>indexed 只是来源标记、不参与排序。同一个词如果也有正常路径命中它，
+     * 仍按正常路径的合并规则走（质量取高、精确的优先）。
      */
     private static void addToPool(Map<String, Match> pool, String word, String pinyin,
                                   int freq, float quality, boolean complete, boolean fuzzy,
@@ -2716,9 +2688,7 @@ public final class ImeEngine {
                 }
                 existing.fuzzy = false;
             }
-            // **正常路径命中过这个词，就不再算索引候选。**
-            // 索引是兜底：同一个词如果音节树/词库本来就能给出来，它是"打对了"
-            // 的那一批，不该被拖进索引档里排在别人后面。
+            // 正常路径也命中过这个词：取消来源标记（仅诊断用，不影响排序）。
             if (!indexed) {
                 existing.indexed = false;
             }
@@ -2772,11 +2742,8 @@ public final class ImeEngine {
         /**
          * 是不是**错误拼音索引**查回来的（见 {@link TypoIndex}）。
          *
-         * <p>它必须单独占一档，排在"打对了的精确匹配"之后：索引的定位是兜底，
-         * 不是插队。原来它和精确匹配同标 complete=true，同档里只比分数，
-         * 结果 40 个索引词把本来对的候选挤掉 —— 实测「全简拼全对」的首位
-         * 从 185/300 掉到 47/300。单独一档之后，打对时精确匹配一律在它前面，
-         * 打错时又没有精确匹配，它自然顶上来。
+         * <p>只是来源标记，**不参与排序**：索引捞回来的词和其他候选同台，
+         * 位置由词频与模型分决定。见 candidateOrder（里面没有 indexed 这一档）。
          */
         boolean indexed;
         /**

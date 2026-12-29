@@ -70,45 +70,54 @@ public final class ImeTheme {
         this.panelSelected = panelSelected;
     }
 
+    /**
+     * 亮色：冷调浅灰蓝底 + 纯白键面 + 明蓝主色。
+     *
+     * <p>旧配色是照搬 Material 默认灰（#E8EAED / #F6F7F9 / #202124 / #1A73E8），
+     * 和面板里系统自带的绿色滑块、蓝色选中块各唱各的调，看着像几套没拼好的主题。
+     * 这里统一成一套：底是浅灰蓝、面是纯白、强调色只有一个明蓝，次级文字压到
+     * 同一档灰蓝。键盘的键面与位置一点没动，只是底色、按键按下态和强调色跟着统一。
+     */
     private static final ImeTheme LIGHT_THEME = new ImeTheme(
             LIGHT,
-            0xFFE8EAED, // 键盘底
-            0xFFFFFFFF, // 字母键
-            0xFFD6D9DE, // 功能键
-            0xFFC6CBD1, // 按下
-            0xFFAFD0FE, // 上滑
-            0xFF202124, // 键上文字
-            0xFF80868B, // 上滑提示
-            0xFFF6F7F9, // 候选栏 / 修饰键条
-            0xFF202124,
-            0xFF5F6368,
-            0xFF1A73E8,
-            0xFFEEF3FE,
-            0xFFF1F3F4, // 面板底
-            0xFFFFFFFF,
-            0xFFDADCE0,
-            0xFF202124,
-            0xFFD2E3FC);
+            0xFFE9EDF4, // 键盘底：冷调浅灰蓝
+            0xFFFFFFFF, // 字母键：纯白
+            0xFFDCE2EE, // 功能键：比键盘底深一档
+            0xFFC7D0DF, // 按下
+            0xFFB7CFFF, // 上滑
+            0xFF1B2333, // 键上文字
+            0xFF7B879B, // 上滑提示 / 角标
+            0xFFF5F7FB, // 候选栏 / 修饰键条底
+            0xFF1B2333, // 主文字
+            0xFF6B7790, // 次文字、工具按钮
+            0xFF3366FF, // 主色（唯一强调色）
+            0xFFE1EBFF, // 浅主色底（候选高亮、选中态底）
+            0xFFEEF2F9, // 面板底
+            0xFFFFFFFF, // 面板键 / 卡片
+            0xFFD7DEEB, // 面板按下 / 弱描边
+            0xFF1B2333, // 面板文字
+            0xFFDFE9FF); // 面板选中底色
 
+    /** 暗色：深蓝黑底 + 稍亮的键面 + 亮一档的主色，对照亮色逐项取值。 */
     private static final ImeTheme DARK_THEME = new ImeTheme(
             DARK,
-            0xFF17181A,
-            0xFF3C4043,
-            0xFF2D2E31,
-            0xFF5F6368,
-            0xFF3B5B8C,
-            0xFFE8EAED,
-            0xFF9AA0A6,
-            0xFF202124,
-            0xFFE8EAED,
-            0xFF9AA0A6,
-            0xFF8AB4F8,
-            0xFF2A3B57,
-            0xFF1F2023,
-            0xFF3C4043,
-            0xFF53565A,
-            0xFFE8EAED,
-            0xFF2A3B57);
+            0xFF0F131B,
+            0xFF202736,
+            0xFF171D27,
+            0xFF313B4D,
+            0xFF2B4C8F,
+            0xFFF0F3FA,
+            0xFF8C99AE,
+            0xFF141A24,
+            0xFFF0F3FA,
+            0xFF8C99AE,
+            0xFF8FB0FF,
+            0xFF22324F,
+            0xFF0F141D,
+            0xFF1D2532,
+            0xFF2D394C,
+            0xFFEFF3FB,
+            0xFF223653);
 
     public static ImeTheme of(boolean dark) {
         return dark ? DARK_THEME : LIGHT_THEME;

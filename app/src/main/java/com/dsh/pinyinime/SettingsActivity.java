@@ -2,7 +2,10 @@ package com.dsh.pinyinime;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -60,25 +63,97 @@ public class SettingsActivity extends Activity {
         reloadStats();
     }
 
+    // 和输入法面板同一套色（见 ImeTheme）：冷调浅灰蓝底、白色卡片、唯一明蓝主色。
+    // 原来底色是纯白、正文深灰、强调色偏蓝紫，开关还是系统默认的绿色 —— 和键盘
+    // 里那套蓝白面板对不上，像两个应用拼起来的。
+
     /** 页面底色。 */
     private int background() {
-        return dark ? 0xFF17181A : Color.WHITE;
+        return dark ? 0xFF0F141D : 0xFFEEF2F9;
+    }
+
+    private int cardColor() {
+        return dark ? 0xFF1D2532 : 0xFFFFFFFF;
     }
 
     private int titleColor() {
-        return dark ? 0xFFE8EAED : 0xFF202124;
+        return dark ? 0xFFF0F3FA : 0xFF1B2333;
     }
 
     private int accentColor() {
-        return dark ? 0xFF8AB4F8 : 0xFF1A73E8;
+        return dark ? 0xFF8FB0FF : 0xFF3366FF;
+    }
+
+    private int accentSoft() {
+        return dark ? 0xFF22324F : 0xFFE1EBFF;
     }
 
     private int bodyColor() {
-        return dark ? 0xFFC9CCD1 : 0xFF3C4043;
+        return dark ? 0xFFDDE4F0 : 0xFF344055;
     }
 
     private int hintColor() {
-        return dark ? 0xFF9AA0A6 : 0xFF9AA0A6;
+        return dark ? 0xFF8C99AE : 0xFF6B7790;
+    }
+
+    private int dividerColor() {
+        return dark ? 0xFF2D394C : 0xFFD7DEEB;
+    }
+
+    private GradientDrawable rounded(int color, float radiusDp) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(radiusDp));
+        return bg;
+    }
+
+    /** 把一行开关包进白色圆角卡片里。 */
+    private View card(View child) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(rounded(cardColor(), 16));
+        box.setPadding(dp(14), dp(4), dp(12), dp(4));
+        box.addView(child, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        return box;
+    }
+
+    /** 页面里的主/次按钮，统一成胶囊。 */
+    private Button pill(String text, boolean primary) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setAllCaps(false);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        button.setStateListAnimator(null);
+        button.setMinHeight(0);
+        button.setMinimumHeight(0);
+        button.setPadding(dp(18), dp(12), dp(18), dp(12));
+        if (primary) {
+            button.setBackground(rounded(accentColor(), 24));
+            button.setTextColor(dark ? 0xFF101827 : 0xFFFFFFFF);
+        } else {
+            button.setBackground(rounded(cardColor(), 24));
+            button.setTextColor(accentColor());
+        }
+        return button;
+    }
+
+    /** 开关的配色跟输入法设置面板一致：打开明蓝、关闭灰轨。 */
+    private void tintSwitch(Switch sw) {
+        int[][] states = new int[][]{
+                new int[]{android.R.attr.state_checked},
+                new int[]{}
+        };
+        int uncheckedThumb = dark ? 0xFF8C99AE : 0xFF9AA6B8;
+        int checkedThumb = dark ? 0xFF101827 : 0xFFFFFFFF;
+        sw.setThumbTintList(new ColorStateList(states, new int[]{checkedThumb, uncheckedThumb}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{accentColor(), dividerColor()}));
+        sw.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        sw.setTextColor(bodyColor());
+        sw.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        sw.setPadding(dp(2), dp(8), dp(2), dp(8));
+        sw.setShowText(false);
     }
 
     private View buildUi() {
@@ -102,10 +177,9 @@ public class SettingsActivity extends Activity {
         root.addView(section("输入选项"));
         Switch fuzzy = new Switch(this);
         fuzzy.setText("模糊音（zh/z、ch/c、sh/s、前后鼻音）");
-        fuzzy.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         // Switch 和 Button 不会自动跟随页面配色：默认主题给的是黑字，
         // 暗色主题的深色底上就只剩一片黑，看不见字。
-        fuzzy.setTextColor(bodyColor());
+        tintSwitch(fuzzy);
         fuzzy.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_FUZZY, true));
         fuzzy.setOnCheckedChangeListener((buttonView, checked) ->
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -113,14 +187,13 @@ public class SettingsActivity extends Activity {
         LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         switchParams.topMargin = dp(8);
-        root.addView(fuzzy, switchParams);
+        root.addView(card(fuzzy), switchParams);
         root.addView(hint("模糊音这一项要重新切一次输入法才生效（引擎是按它建的）。"
                 + "下面几个开关改完立刻生效，不用切换输入法。"));
 
         Switch model = new Switch(this);
         model.setText("使用模型（关掉只用词库，候选立刻出）");
-        model.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        model.setTextColor(bodyColor());
+        tintSwitch(model);
         model.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean(KEY_MODEL_ENABLED, true));
         model.setOnCheckedChangeListener((buttonView, checked) -> {
@@ -131,14 +204,13 @@ public class SettingsActivity extends Activity {
         LinearLayout.LayoutParams modelParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         modelParams.topMargin = dp(16);
-        root.addView(model, modelParams);
+        root.addView(card(model), modelParams);
         root.addView(hint("关掉之后不再有模型解码出来的整句候选，也不再按上下文重排；"
                 + "候选就是词库查表加字频，打字不会因为等模型而变慢。"));
 
         Switch bigram = new Switch(this);
         bigram.setText("用文字链排序（每个字后面最常接什么字）");
-        bigram.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        bigram.setTextColor(bodyColor());
+        tintSwitch(bigram);
         bigram.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean(KEY_BIGRAM_RANKING, false));
         bigram.setOnCheckedChangeListener((buttonView, checked) -> {
@@ -149,11 +221,10 @@ public class SettingsActivity extends Activity {
         LinearLayout.LayoutParams bigramParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         bigramParams.topMargin = dp(16);
-        root.addView(bigram, bigramParams);
+        root.addView(card(bigram), bigramParams);
         Switch rerank = new Switch(this);
         rerank.setText("模型接管候选顺序（重排器）");
-        rerank.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        rerank.setTextColor(bodyColor());
+        tintSwitch(rerank);
         rerank.setChecked(getSharedPreferences(PREFS, MODE_PRIVATE)
                 .getBoolean(KEY_RERANK, false));
         rerank.setOnCheckedChangeListener((buttonView, checked) -> {
@@ -164,7 +235,7 @@ public class SettingsActivity extends Activity {
         LinearLayout.LayoutParams rerankParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         rerankParams.topMargin = dp(16);
-        root.addView(rerank, rerankParams);
+        root.addView(card(rerank), rerankParams);
         root.addView(hint("关（默认）：候选顺序全部由词库、词频、用户学习和字频规则决定。"
                 + "开：3M 的重排器按上下文给全部候选排序。实测它会把常用字挤到后面"
                 + "（前 20 覆盖率 98.9% → 69.1%），除非你在特定场景觉得更好，别开。"));
@@ -179,9 +250,7 @@ public class SettingsActivity extends Activity {
         appsView = hint("");
         root.addView(appsView);
 
-        Button reset = new Button(this);
-        reset.setText("清空全部学习数据");
-        reset.setTextColor(accentColor());
+        Button reset = pill("清空全部学习数据", false);
         reset.setOnClickListener(v -> confirmReset());
         LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -192,9 +261,7 @@ public class SettingsActivity extends Activity {
         root.addView(section("语音输入"));
         voiceStatusView = body("");
         root.addView(voiceStatusView);
-        Button voiceButton = new Button(this);
-        voiceButton.setText("下载或重新下载语音模型");
-        voiceButton.setTextColor(accentColor());
+        Button voiceButton = pill("下载或重新下载语音模型", true);
         voiceButton.setOnClickListener(v -> openVoiceSetup());
         LinearLayout.LayoutParams voiceParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -211,13 +278,9 @@ public class SettingsActivity extends Activity {
 
         LinearLayout crashRow = new LinearLayout(this);
         crashRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button shareCrash = new Button(this);
-        shareCrash.setText("导出");
-        shareCrash.setTextColor(accentColor());
+        Button shareCrash = pill("导出", true);
         shareCrash.setOnClickListener(v -> shareCrashLog());
-        Button clearCrash = new Button(this);
-        clearCrash.setText("清空");
-        clearCrash.setTextColor(accentColor());
+        Button clearCrash = pill("清空", false);
         clearCrash.setOnClickListener(v -> {
             CrashLog.clear(this);
             reloadStats();
@@ -376,20 +439,28 @@ public class SettingsActivity extends Activity {
     private TextView title(String text) {
         TextView view = new TextView(this);
         view.setText(text);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         view.setTextColor(titleColor());
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.bottomMargin = dp(10);
+        view.setLayoutParams(params);
         return view;
     }
 
     private TextView section(String text) {
         TextView view = new TextView(this);
         view.setText(text);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        view.setLetterSpacing(0.08f);
         view.setTextColor(accentColor());
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        params.topMargin = dp(24);
-        params.bottomMargin = dp(6);
+        params.topMargin = dp(28);
+        params.bottomMargin = dp(8);
+        params.leftMargin = dp(4);
         view.setLayoutParams(params);
         return view;
     }
@@ -399,19 +470,22 @@ public class SettingsActivity extends Activity {
         view.setText(text);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         view.setTextColor(bodyColor());
-        view.setLineSpacing(dp(4), 1f);
+        view.setLineSpacing(dp(5), 1f);
         return view;
     }
 
     private TextView hint(String text) {
         TextView view = new TextView(this);
         view.setText(text);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         view.setTextColor(hintColor());
+        view.setLineSpacing(dp(3), 1f);
         view.setGravity(Gravity.START);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        params.topMargin = dp(6);
+        params.topMargin = dp(8);
+        params.leftMargin = dp(4);
+        params.rightMargin = dp(4);
         view.setLayoutParams(params);
         return view;
     }
